@@ -4693,6 +4693,29 @@ impl DesktopStudio {
         });
     }
 
+    /// Verifies a Soulbeet Bearer JWT against `/api/client/bootstrap` and connects the studio,
+    /// persisting `config.json` (`0o600` on Unix) on success.
+    pub async fn sign_in_with_bearer_token(
+        &mut self,
+        base_url: &str,
+        token: &str,
+        player: PlayerContext,
+    ) -> Result<(), String> {
+        let normalized_url = crate::oidc::normalize_base_url(base_url)?;
+        let normalized_tok = normalize_auth_token(token, DesktopAuthKind::Bearer);
+        if normalized_tok.is_empty() {
+            return Err("Missing authentication token.".to_string());
+        }
+        let mut next = self.config.peek().clone();
+        next.soulbeet_base_url = Some(normalized_url);
+        next.auth_token = Some(normalized_tok);
+        next.auth_kind = DesktopAuthKind::Bearer;
+        next.navidrome = None;
+        let boot = verify_desktop_config(&next).await?;
+        self.connect_with_config(next, boot, player);
+        Ok(())
+    }
+
     /// Initializes or reloads `Arc<SoulbeetCore>` from `next_config`, saves config with `0o600`
     /// permissions, starts supervised Connect WS + sync, and loads any persisted playback session
     /// paused into `libmpv` at the exact saved position so pressing Play immediately resumes!

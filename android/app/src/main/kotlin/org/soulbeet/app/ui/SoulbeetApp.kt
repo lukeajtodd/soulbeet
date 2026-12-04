@@ -1,5 +1,7 @@
 package org.soulbeet.app.ui
 
+import android.app.Activity
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -56,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,10 +125,28 @@ fun SoulbeetApp(viewModel: MainViewModel) {
             }
 
             !state.config.isConfigured -> {
+                val context = LocalContext.current
                 OnboardingScreen(
                     initialServerUrl = state.config.serverUrl,
                     isConnecting = state.isConnecting,
                     errorMessage = state.connectError,
+                    ssoProvider = state.ssoProvider,
+                    onServerUrlChanged = viewModel::refreshSsoProvider,
+                    onConnectOidc = { serverUrl ->
+                        runCatching {
+                            val uri = viewModel.startOidcLogin(serverUrl)
+                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                if (context !is Activity) {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            }
+                            context.startActivity(intent)
+                        }.onFailure { err ->
+                            viewModel.reportConnectError(
+                                err.localizedMessage ?: "Unable to open browser for sign-in",
+                            )
+                        }
+                    },
                     onConnectPassword = viewModel::connectWithPassword,
                     onConnectToken = viewModel::connectWithToken,
                 )

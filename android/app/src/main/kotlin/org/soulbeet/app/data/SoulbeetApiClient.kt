@@ -29,6 +29,11 @@ data class LoginResult(
     val passwordChangeRequired: Boolean = false,
 )
 
+data class OidcExchangeResult(
+    val token: String,
+    val username: String,
+)
+
 data class ParsedTokenInput(
     val authKind: StoredAuthKind,
     val token: String,
@@ -238,6 +243,61 @@ class SoulbeetApiClient(
                     passwordChangeRequired = false,
                 )
             }
+        }
+    }
+
+    suspend fun fetchSsoProvider(baseUrl: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedBase = normalizeBaseUrl(baseUrl)
+            val request = Request.Builder()
+                .url("$normalizedBase/api/auth/options")
+                .get()
+                .header("Accept", "application/json")
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) return@runCatching null
+                JSONObject(rawBody).optNonNullString("sso_provider")
+            }
+        }.getOrNull()
+    }
+
+    suspend fun exchangeOidcCode(
+        baseUrl: String,
+        code: String,
+        codeVerifier: String,
+        redirectUri: String,
+    ): OidcExchangeResult = withContext(Dispatchers.IO) {
+        val normalizedBase = normalizeBaseUrl(baseUrl)
+        val bodyJson = JSONObject()
+            .put("code", code)
+            .put("code_verifier", codeVerifier)
+            .put("redirect_uri", redirectUri)
+            .toString()
+
+        val request = Request.Builder()
+            .url("$normalizedBase/api/auth/oidc/exchange")
+            .post(bodyJson.toRequestBody(jsonMediaType))
+            .header("Accept", "application/json")
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val rawBody = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = extractErrorMessage(rawBody) ?: "HTTP ${response.code}"
+                throw IOException("OIDC sign-in failed: $detail")
+            }
+
+            val parsedObj = JSONObject(rawBody)
+            val token = parsedObj.optNonNullString("token")
+                ?: throw IOException("Server succeeded but did not return an OIDC session token.")
+            val username = parsedObj.optNonNullString("username").orEmpty()
+
+            OidcExchangeResult(
+                token = token,
+                username = username,
+            )
         }
     }
 

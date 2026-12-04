@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Soulbeet Desktop Studio: native offline-first Linux & Windows music player.
 //!
 //! Combines `dioxus-desktop`, in-process `client-core` (local SQLite mirror + FTS5 + offline
@@ -10,6 +11,7 @@ mod audio_mpv;
 mod desktop_state;
 mod media_controls;
 mod mini_player;
+mod oidc;
 mod views;
 
 use std::collections::HashSet;

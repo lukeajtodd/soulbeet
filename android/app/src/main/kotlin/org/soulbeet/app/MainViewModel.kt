@@ -1,6 +1,7 @@
 package org.soulbeet.app
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.Constraints
@@ -94,7 +95,10 @@ import org.soulbeet.media.SoulbeetMediaRepository
 import org.soulbeet.media.SoulbeetWorkScheduler
 import java.io.File
 import java.lang.ref.WeakReference
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.time.LocalTime
+import java.util.Base64
 
 enum class AppTab(val label: String) {
     HOME("Home"),
@@ -269,6 +273,7 @@ data class AppUiState(
     val liveWeatherLocationEnabled: Boolean = false,
     val isConnecting: Boolean = false,
     val connectError: String? = null,
+    val ssoProvider: String? = null,
     val selectedTab: AppTab = AppTab.HOME,
     val playback: MediaPlaybackUiState = MediaPlaybackUiState(),
     val livePositionMs: Long = 0L,
@@ -466,6 +471,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var coverArtWarmJob: Job? = null
     private var lyricsJob: Job? = null
     private var lyricsFetchSeq: Long = 0L
+    private var ssoProviderJob: Job? = null
+    private val ssoProviderGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val secureRandom = SecureRandom()
+    private var pendingOidcLogin: PendingOidcLogin? = null
     private val pinOperationJobs = mutableMapOf<FfiPinTarget, Job>()
     private var eventListenerAttachedCore: WeakReference<CoreClient>? = null
 
@@ -602,6 +611,138 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // =========================================================================
     // Onboarding & Session Connection (Verify BEFORE Persisting!)
     // =========================================================================
+
+    private data class PendingOidcLogin(
+        val baseUrl: String,
+        val codeVerifier: String,
+        val state: String,
+    )
+
+    fun refreshSsoProvider(serverUrl: String) {
+        ssoProviderJob?.cancel()
+        val trimmed = serverUrl.trim()
+        if (trimmed.isBlank()) {
+            _uiState.update { it.copy(ssoProvider = null) }
+            return
+        }
+        val gen = ssoProviderGen.incrementAndGet()
+        ssoProviderJob = viewModelScope.launch {
+            val provider = apiClient.fetchSsoProvider(trimmed)
+            if (ssoProviderGen.get() == gen) {
+                _uiState.update { it.copy(ssoProvider = provider) }
+            }
+        }
+    }
+
+    fun reportConnectError(message: String) {
+        _uiState.update { it.copy(isConnecting = false, connectError = message) }
+    }
+
+    fun startOidcLogin(serverUrl: String): Uri {
+        val normalizedBase = SoulbeetApiClient.normalizeBaseUrl(serverUrl)
+        val verifierBytes = ByteArray(32)
+        secureRandom.nextBytes(verifierBytes)
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val codeVerifier = encoder.encodeToString(verifierBytes)
+        val challengeBytes = MessageDigest.getInstance("SHA-256")
+            .digest(codeVerifier.toByteArray(Charsets.US_ASCII))
+        val codeChallenge = encoder.encodeToString(challengeBytes)
+        val stateBytes = ByteArray(24)
+        secureRandom.nextBytes(stateBytes)
+        val state = encoder.encodeToString(stateBytes)
+
+        pendingOidcLogin = PendingOidcLogin(
+            baseUrl = normalizedBase,
+            codeVerifier = codeVerifier,
+            state = state,
+        )
+        _uiState.update { it.copy(connectError = null) }
+
+        return Uri.parse("$normalizedBase/api/auth/oidc/login")
+            .buildUpon()
+            .appendQueryParameter("client_redirect_uri", OIDC_REDIRECT_URI)
+            .appendQueryParameter("code_challenge", codeChallenge)
+            .appendQueryParameter("code_challenge_method", "S256")
+            .appendQueryParameter("client_state", state)
+            .build()
+    }
+
+    fun handleOidcCallback(uri: Uri) {
+        val error = uri.getQueryParameter("error")
+        if (!error.isNullOrBlank()) {
+            pendingOidcLogin = null
+            val description = uri.getQueryParameter("error_description")?.trim()
+            _uiState.update {
+                it.copy(
+                    isConnecting = false,
+                    connectError = description?.takeIf { d -> d.isNotEmpty() }
+                        ?: "Sign-in cancelled or denied ($error)",
+                )
+            }
+            return
+        }
+
+        val pending = pendingOidcLogin
+        if (pending == null) {
+            _uiState.update {
+                it.copy(
+                    isConnecting = false,
+                    connectError = "Sign-in session expired. Please try again.",
+                )
+            }
+            return
+        }
+
+        val returnedState = uri.getQueryParameter("state") ?: uri.getQueryParameter("client_state")
+        if (returnedState.isNullOrBlank() || returnedState != pending.state) {
+            pendingOidcLogin = null
+            _uiState.update {
+                it.copy(
+                    isConnecting = false,
+                    connectError = "Invalid OIDC sign-in state. Please try again.",
+                )
+            }
+            return
+        }
+
+        val code = uri.getQueryParameter("code")
+        if (code.isNullOrBlank()) {
+            pendingOidcLogin = null
+            _uiState.update {
+                it.copy(
+                    isConnecting = false,
+                    connectError = "Missing authorization code in sign-in callback.",
+                )
+            }
+            return
+        }
+
+        pendingOidcLogin = null
+        viewModelScope.launch {
+            _uiState.update { it.copy(isConnecting = true, connectError = null) }
+            try {
+                val exchanged = apiClient.exchangeOidcCode(
+                    baseUrl = pending.baseUrl,
+                    code = code,
+                    codeVerifier = pending.codeVerifier,
+                    redirectUri = OIDC_REDIRECT_URI,
+                )
+                completeSessionSetup(
+                    serverUrl = pending.baseUrl,
+                    authKind = StoredAuthKind.BEARER,
+                    authToken = exchanged.token,
+                    username = exchanged.username,
+                )
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isConnecting = false,
+                        connectError = e.localizedMessage ?: "Unable to complete OIDC sign-in",
+                    )
+                }
+            }
+        }
+    }
 
     fun connectWithPassword(serverUrl: String, username: String, password: String) {
         if (serverUrl.isBlank() || username.isBlank() || password.isBlank()) {
@@ -4582,6 +4723,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        private const val OIDC_REDIRECT_URI = "soulbeet://auth/callback"
         private const val IMMEDIATE_PIN_DOWNLOAD_CAP = 25
         private const val INFO_NOTICE_DURATION_MS = 3_000L
         private const val ERROR_NOTICE_DURATION_MS = 4_500L

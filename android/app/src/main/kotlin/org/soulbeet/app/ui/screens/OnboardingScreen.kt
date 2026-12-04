@@ -24,14 +24,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,16 +44,22 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
 import org.soulbeet.app.theme.SoulbeetShapes
 import org.soulbeet.app.ui.components.SoulbeetPixelLogo
+
+private const val DEFAULT_SERVER_URL = "https://beats.hawkz.uk"
 
 @Composable
 fun OnboardingScreen(
     initialServerUrl: String,
     isConnecting: Boolean,
     errorMessage: String?,
+    ssoProvider: String? = null,
+    onServerUrlChanged: (String) -> Unit = {},
+    onConnectOidc: (serverUrl: String) -> Unit,
     onConnectPassword: (serverUrl: String, username: String, password: String) -> Unit,
     onConnectToken: (serverUrl: String, token: String, isBearer: Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -58,12 +67,30 @@ fun OnboardingScreen(
     val colors = LocalSoulbeetColors.current
     val type = LocalSoulbeetTypography.current
 
-    var serverUrl by rememberSaveable { mutableStateOf(initialServerUrl) }
+    var serverUrl by rememberSaveable {
+        mutableStateOf(initialServerUrl.ifBlank { DEFAULT_SERVER_URL })
+    }
     var username by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var token by rememberSaveable { mutableStateOf("") }
     var authMode by rememberSaveable { mutableIntStateOf(0) } // 0 = Password, 1 = Session Token
     var tokenIsBearer by rememberSaveable { mutableStateOf(false) }
+    var connectingWithCredentials by rememberSaveable { mutableStateOf(false) }
+
+    val latestOnServerUrlChanged by rememberUpdatedState(onServerUrlChanged)
+    LaunchedEffect(serverUrl) {
+        delay(350)
+        latestOnServerUrlChanged(serverUrl)
+    }
+    LaunchedEffect(isConnecting) {
+        if (!isConnecting) {
+            connectingWithCredentials = false
+        }
+    }
+
+    val oidcButtonLabel = ssoProvider?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        "Sign in with $it"
+    } ?: "Sign in with Pocket ID"
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = colors.leafSolid,
@@ -104,42 +131,6 @@ fun OnboardingScreen(
             )
         }
 
-        // Auth Mode Segmented Selector
-        Surface(
-            color = colors.surfaceLow,
-            shape = SoulbeetShapes.full,
-            border = BorderStroke(1.dp, colors.borderSubtle),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                listOf("Account Sign-In", "Session Token").forEachIndexed { idx, label ->
-                    val selected = authMode == idx
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(SoulbeetShapes.full)
-                            .background(
-                                color = if (selected) colors.surfaceHigh else colors.surfaceLow,
-                                shape = SoulbeetShapes.full,
-                            )
-                            .clickable { authMode = idx },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            style = type.bodySm,
-                            color = if (selected) colors.textPrimary else colors.textMuted,
-                        )
-                    }
-                }
-            }
-        }
-
         Surface(
             color = colors.surface,
             shape = SoulbeetShapes.lg,
@@ -155,7 +146,7 @@ fun OnboardingScreen(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
                     label = { Text("Soulbeet Server URL") },
-                    placeholder = { Text("https://music.example.com", color = colors.textDisabled) },
+                    placeholder = { Text(DEFAULT_SERVER_URL, color = colors.textDisabled) },
                     singleLine = true,
                     colors = fieldColors,
                     shape = SoulbeetShapes.sm,
@@ -165,6 +156,104 @@ fun OnboardingScreen(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                Button(
+                    onClick = {
+                        connectingWithCredentials = false
+                        onConnectOidc(serverUrl)
+                    },
+                    enabled = !isConnecting,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.leafSolid,
+                        contentColor = colors.leafInk,
+                    ),
+                    shape = SoulbeetShapes.full,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                ) {
+                    if (isConnecting && !connectingWithCredentials) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.leafInk,
+                        )
+                    } else {
+                        Text(text = oidcButtonLabel, style = type.body)
+                    }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Surface(
+                        color = colors.crimsonSurface,
+                        shape = SoulbeetShapes.sm,
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = type.bodySm,
+                            color = colors.crimsonText,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
+                        color = colors.borderSubtle,
+                    )
+                    Text(
+                        text = "OR",
+                        style = type.monoXs,
+                        color = colors.textMuted,
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
+                        color = colors.borderSubtle,
+                    )
+                }
+
+                // Auth Mode Segmented Selector
+                Surface(
+                    color = colors.surfaceLow,
+                    shape = SoulbeetShapes.full,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf("Account Sign-In", "Session Token").forEachIndexed { idx, label ->
+                            val selected = authMode == idx
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(SoulbeetShapes.full)
+                                    .background(
+                                        color = if (selected) colors.surfaceHigh else colors.surfaceLow,
+                                        shape = SoulbeetShapes.full,
+                                    )
+                                    .clickable { authMode = idx },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = type.bodySm,
+                                    color = if (selected) colors.textPrimary else colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 if (authMode == 0) {
                     OutlinedTextField(
@@ -190,7 +279,10 @@ fun OnboardingScreen(
                             imeAction = ImeAction.Done,
                         ),
                         keyboardActions = KeyboardActions(
-                            onDone = { onConnectPassword(serverUrl, username, password) },
+                            onDone = {
+                                connectingWithCredentials = true
+                                onConnectPassword(serverUrl, username, password)
+                            },
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -241,30 +333,18 @@ fun OnboardingScreen(
                         shape = SoulbeetShapes.sm,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(
-                            onDone = { onConnectToken(serverUrl, token, tokenIsBearer) },
+                            onDone = {
+                                connectingWithCredentials = true
+                                onConnectToken(serverUrl, token, tokenIsBearer)
+                            },
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
 
-                if (!errorMessage.isNullOrBlank()) {
-                    Surface(
-                        color = colors.crimsonSurface,
-                        shape = SoulbeetShapes.sm,
-                    ) {
-                        Text(
-                            text = errorMessage,
-                            style = type.bodySm,
-                            color = colors.crimsonText,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                        )
-                    }
-                }
-
                 Button(
                     onClick = {
+                        connectingWithCredentials = true
                         if (authMode == 0) {
                             onConnectPassword(serverUrl, username, password)
                         } else {
@@ -273,19 +353,20 @@ fun OnboardingScreen(
                     },
                     enabled = !isConnecting,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.leafSolid,
-                        contentColor = colors.leafInk,
+                        containerColor = colors.surfaceHigh,
+                        contentColor = colors.textPrimary,
                     ),
+                    border = BorderStroke(1.dp, colors.borderDefault),
                     shape = SoulbeetShapes.full,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 52.dp),
                 ) {
-                    if (isConnecting) {
+                    if (isConnecting && connectingWithCredentials) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
-                            color = colors.leafInk,
+                            color = colors.textPrimary,
                         )
                     } else {
                         Text(text = "Connect & Sync Library", style = type.body)
