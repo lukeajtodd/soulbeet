@@ -6,7 +6,7 @@ use shared::download::AcquireAndPlayStage;
 use crate::{
     IconCheck, IconChevronDown, IconChevronUp, IconClock, IconDisc3, IconHeart, IconInfo,
     IconListMusic, IconListPlus, IconLoader, IconMoreHorizontal, IconMusic, IconPlay, IconPlus,
-    IconRefreshCw, IconShare2, IconSlidersHorizontal, IconStar, IconThumbsDown,
+    IconRadio, IconRefreshCw, IconShare2, IconSlidersHorizontal, IconStar, IconThumbsDown,
     IconTrash2, IconUser, IconWifiOff, StarStrip, StarStripSize,
 };
 
@@ -199,6 +199,7 @@ pub fn TrackRow(
     #[props(default)] on_play_next: Option<EventHandler<()>>,
     #[props(default)] on_add_to_queue: Option<EventHandler<()>>,
     #[props(default)] on_add_to_playlist: Option<EventHandler<()>>,
+    #[props(default)] on_add_to_jam: Option<EventHandler<()>>,
     #[props(default)] on_move_up: Option<EventHandler<()>>,
     #[props(default)] on_move_down: Option<EventHandler<()>>,
     #[props(default)] on_remove_from_playlist: Option<EventHandler<()>>,
@@ -270,11 +271,16 @@ pub fn TrackRow(
         .map(str::to_string);
 
     let can_share = matches!(state, TrackRowState::Owned { .. }) && on_share.is_some();
+    let can_add_to_jam = matches!(
+        state,
+        TrackRowState::Owned { .. } | TrackRowState::PendingDiscovery { .. }
+    ) && on_add_to_jam.is_some();
     let can_delete_from_library = matches!(state, TrackRowState::Owned { .. }) && on_drop.is_some();
 
     let has_overflow_menu = on_play_next.is_some()
         || on_add_to_queue.is_some()
         || on_add_to_playlist.is_some()
+        || can_add_to_jam
         || can_share
         || on_move_up.is_some()
         || on_move_down.is_some()
@@ -833,6 +839,22 @@ pub fn TrackRow(
                                                 },
                                                 IconListPlus { size: 14, class: "text-beet-text-secondary".to_string() }
                                                 span { "Add to Playlist" }
+                                            }
+                                        }
+
+                                        if can_add_to_jam {
+                                            if let Some(jam_cb) = on_add_to_jam {
+                                                button {
+                                                    r#type: "button",
+                                                    role: "menuitem",
+                                                    class: "w-full min-h-[38px] flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] text-[13px] text-beet-text-primary hover:bg-beet-surface-highest text-left cursor-pointer transition-colors",
+                                                    onclick: move |_| {
+                                                        jam_cb.call(());
+                                                        close_menu();
+                                                    },
+                                                    IconRadio { size: 14, class: "text-beet-leaf-text".to_string() }
+                                                    span { "Add to Jam" }
+                                                }
                                             }
                                         }
 

@@ -28,11 +28,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.WebSocket
 import org.soulbeet.app.data.AcquireAndPlayOutcome
 import org.soulbeet.app.data.AcquireWsEvent
 import org.soulbeet.app.data.AlbumDeleteGuardPreviewUi
@@ -42,10 +44,19 @@ import org.soulbeet.app.data.CoarseLocationProvider
 import org.soulbeet.app.data.ContextualMixUi
 import org.soulbeet.app.data.CultureSteeringOption
 import org.soulbeet.app.data.DeleteGuardPreviewUi
+import org.soulbeet.app.data.JamClientMessage
+import org.soulbeet.app.data.JamPlaybackAction
+import org.soulbeet.app.data.JamPlaybackStateUi
+import org.soulbeet.app.data.JamQueueItemInputUi
+import org.soulbeet.app.data.JamRoomUi
+import org.soulbeet.app.data.JamServerEvent
+import org.soulbeet.app.data.JamSummaryUi
+import org.soulbeet.app.data.JamWsListener
 import org.soulbeet.app.data.PendingDropAction
 import org.soulbeet.app.data.PendingDropMode
 import org.soulbeet.app.data.PendingDropUndoController
 import org.soulbeet.app.data.PersistedAppConfig
+import org.soulbeet.app.data.SeedRadioTrackUi
 import org.soulbeet.app.data.ShareController
 import org.soulbeet.app.data.SoulbeetApiClient
 import org.soulbeet.app.data.StoredAuthKind
@@ -335,6 +346,12 @@ data class AppUiState(
     val showQueueSheet: Boolean = false,
     val showConnectSheet: Boolean = false,
     val connectState: FfiConnectState? = null,
+    val showJamSheet: Boolean = false,
+    val activeJams: List<JamSummaryUi> = emptyList(),
+    val jamRoom: JamRoomUi? = null,
+    val jamListeningLocally: Boolean = false,
+    val jamLoading: Boolean = false,
+    val jamError: String? = null,
     val showSettingsSheet: Boolean = false,
     val showTransfersSheet: Boolean = false,
     val transferSnapshot: FfiTransferSnapshot? = null,
@@ -487,6 +504,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingOidcLogin: PendingOidcLogin? = null
     private val pinOperationJobs = mutableMapOf<FfiPinTarget, Job>()
     private var eventListenerAttachedCore: WeakReference<CoreClient>? = null
+    private var radioPrefetchJob: Job? = null
+    private val radioGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var jamWebSocket: WebSocket? = null
+    private var jamPingJob: Job? = null
+    private var jamReconnectJob: Job? = null
+    private var jamDriftCheckJob: Job? = null
+    private var jamHostSyncJob: Job? = null
+    private var jamClockOffsetMs: Long = 0L
+    private var jamReconnectAttempt: Int = 0
+    private var jamUserLeftOrEnded: Boolean = false
+    private var jamLoadedQueueSignature: String? = null
+    private var jamLoadedIndex: Int = -1
+    private var jamSuppressHostSyncUntilMs: Long = 0L
+    private var jamHostPlayingActive: Boolean = false
+    private var jamWsGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val shareController = ShareController(
         scope = viewModelScope,
@@ -527,6 +559,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 SoulbeetMediaRepository.shared.setOfflineOnly(cfg.offlineOnly)
                 SoulbeetMediaRepository.shared.setLibrarySecondaryAction(cfg.librarySecondaryAction)
                 SoulbeetMediaRepository.shared.setAudioQualityProfile(cfg.toQualityProfile())
+                SoulbeetMediaRepository.shared.setSoulbeetAuthHeaders(
+                    SoulbeetApiClient.buildAuthHeadersMap(cfg),
+                )
                 val core = SoulbeetCoreProvider.getOrNull()
                 core?.setOfflineOnly(cfg.offlineOnly)
                 if (cfg.isConfigured && !cfg.offlineOnly) {
@@ -559,6 +594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (trackChanged || playStateChanged) {
                     pushConnectPlaybackSnapshot(pb)
+                    pushJamHostStateIfActive(pb)
                 }
             }
         }
@@ -587,6 +623,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Boot core & load initial data (await persisted config first to avoid cold-start race).
         viewModelScope.launch {
             val snapshotCfg = withContext(Dispatchers.IO) { prefsStore.getSnapshot() }
+            SoulbeetMediaRepository.shared.setSoulbeetAuthHeaders(
+                SoulbeetApiClient.buildAuthHeadersMap(snapshotCfg),
+            )
             _uiState.update {
                 it.copy(
                     config = snapshotCfg,
@@ -609,6 +648,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         // Flush any in-flight 5-second Undo drop on application scope using identical PendingDropMode logic.
+        radioPrefetchJob?.cancel()
+        closeJamWebSocket(userInitiated = true)
         shareController.cancelAll()
         pinOperationJobs.values.forEach { it.cancel() }
         pinOperationJobs.clear()
@@ -915,6 +956,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             coverArtWarmJob = null
             pinOperationJobs.values.forEach { it.cancel() }
             pinOperationJobs.clear()
+            radioPrefetchJob?.cancel()
+            radioGen.incrementAndGet()
+            closeJamWebSocket(userInitiated = true)
+            SoulbeetMediaRepository.shared.setSoulbeetAuthHeaders(emptyMap())
             shareController.reset()
             _uiState.update {
                 it.copy(
@@ -1002,6 +1047,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleOfflineOnly() {
         val next = !_uiState.value.config.offlineOnly
         if (next) {
+            radioPrefetchJob?.cancel()
+            radioGen.incrementAndGet()
+            closeJamWebSocket(userInitiated = true)
             remoteSearchJob?.cancel()
             remoteSearchGen.incrementAndGet()
             remoteAlbumJob?.cancel()
@@ -1025,6 +1073,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 config = state.config.copy(offlineOnly = next),
                 connectState = if (next) null else state.connectState,
+                jamRoom = if (next) null else state.jamRoom,
+                jamListeningLocally = if (next) false else state.jamListeningLocally,
+                activeJams = if (next) emptyList() else state.activeJams,
+                showJamSheet = if (next) false else state.showJamSheet,
                 transferSnapshot = if (next) null else state.transferSnapshot,
                 matchPickerState = if (next) null else state.matchPickerState,
                 isSearchingRemote = if (next) false else state.isSearchingRemote,
@@ -1468,6 +1520,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showNotice("Not cached offline")
             return
         }
+        jamHostPlayingActive = false
+        jamLoadedQueueSignature = null
+        jamLoadedIndex = -1
         mediaBridge.playTrack(
             track = track,
             isOfflineCached = offlineIds.contains(track.id),
@@ -1492,6 +1547,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             0
         }
+        jamHostPlayingActive = false
+        jamLoadedQueueSignature = null
+        jamLoadedIndex = -1
         mediaBridge.playQueue(
             tracks = playable,
             startIndex = adjustedStart,
@@ -1550,6 +1608,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playContainer(mediaId: String, title: String? = null) {
+        jamHostPlayingActive = false
+        jamLoadedQueueSignature = null
+        jamLoadedIndex = -1
         mediaBridge.playContainer(mediaId, title)
     }
 
@@ -1655,10 +1716,930 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleShuffle() = mediaBridge.toggleShuffle()
     fun cycleRepeatMode() = mediaBridge.cycleRepeatMode()
     fun startTrackRadio() {
-        viewModelScope.launch {
-            mediaBridge.sendCustomActionAndAwait(AutoCustomActions.ACTION_START_RADIO)
+        val state = _uiState.value
+        val activeTrack = state.currentTrackDetails
+            ?: state.queueTracks.getOrNull(state.playback.currentIndex)
+            ?: state.playback.currentTrackId?.takeIf { it.isNotBlank() }?.let { id ->
+                FfiTrack(
+                    id = id,
+                    title = state.playback.title,
+                    artistId = null,
+                    artistName = state.playback.artist,
+                    albumId = null,
+                    albumName = state.playback.album,
+                    trackNumber = null,
+                    discNumber = null,
+                    durationSecs = (state.playback.durationMs / 1_000L).coerceAtLeast(0L),
+                    year = null,
+                    genre = null,
+                    bitRate = null,
+                    suffix = null,
+                    contentType = null,
+                    sizeBytes = null,
+                    coverArtId = state.playback.coverArtId,
+                    path = null,
+                    starred = state.playback.isStarred,
+                    userRating = state.playback.userRating.toLong(),
+                    playCount = 0L,
+                    lastPlayedAt = null,
+                    musicbrainzId = null,
+                    isDiscovery = state.playback.isPendingDiscovery,
+                    updatedAt = 0L,
+                )
+            }
+        if (activeTrack != null) {
+            startTrackRadio(activeTrack)
+        } else {
+            viewModelScope.launch {
+                mediaBridge.sendCustomActionAndAwait(AutoCustomActions.ACTION_START_RADIO)
+            }
+            showNotice("Starting track radio…")
         }
-        showNotice("Starting track radio…")
+    }
+
+    /**
+     * Starts Hybrid Track Radio seeded from [track]:
+     * - Offline / unconfigured: builds a local library radio queue around [track.artistName].
+     * - Online: calls `POST /api/radio/start`, starts immediate zero-wait playback of `owned_tracks`,
+     *   and acquires `prefetch_candidates` in the background, interleaving ready tracks into the active queue.
+     */
+    fun startTrackRadio(track: FfiTrack) {
+        radioPrefetchJob?.cancel()
+        val gen = radioGen.incrementAndGet()
+        val cfg = _uiState.value.config
+        val offlineIds = _uiState.value.offlineTrackIds
+
+        if (cfg.offlineOnly || !cfg.isConfigured) {
+            viewModelScope.launch {
+                startLocalArtistRadio(track, cfg.offlineOnly, offlineIds)
+            }
+            return
+        }
+
+        showNotice("Building Track Radio from ${track.artistName.ifBlank { track.title }}…")
+        viewModelScope.launch {
+            val core = SoulbeetCoreProvider.getOrNull()
+            val result = apiClient.startSeedRadio(
+                config = cfg,
+                seedSongId = track.id.takeIf { it.isNotBlank() },
+                seedArtist = track.artistName.takeIf { it.isNotBlank() },
+                seedTrack = track.title.takeIf { it.isNotBlank() },
+                limit = 25,
+            )
+            if (radioGen.get() != gen) return@launch
+
+            result.fold(
+                onSuccess = { response ->
+                    val ownedIds = response.ownedTracks.map { it.songId }
+                    val localById = if (core != null && ownedIds.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { core.getTracksByIds(ownedIds) }
+                                .getOrDefault(emptyList())
+                                .associateBy { it.id }
+                        }
+                    } else {
+                        emptyMap()
+                    }
+                    val resolvedOwned = response.ownedTracks.map { seedItem ->
+                        localById[seedItem.songId] ?: seedRadioTrackToFfi(seedItem)
+                    }
+                    val sourceLabel = "${response.seedLabel.ifBlank { track.artistName }} Radio"
+                    var startedQueue = false
+
+                    if (resolvedOwned.isNotEmpty()) {
+                        playQueue(
+                            tracks = resolvedOwned,
+                            startIndex = 0,
+                            sourceLabel = sourceLabel,
+                        )
+                        startedQueue = true
+                    } else if (response.prefetchCandidates.isEmpty()) {
+                        startLocalArtistRadio(track, offlineOnly = false, offlineIds = offlineIds)
+                        return@fold
+                    }
+
+                    showNotice(
+                        "Track Radio: ${resolvedOwned.size} library + ${response.prefetchCandidates.size} discovery tracks",
+                    )
+
+                    if (response.prefetchCandidates.isNotEmpty()) {
+                        val seenIds = resolvedOwned.mapTo(HashSet()) { it.id }
+                        radioPrefetchJob = viewModelScope.launch {
+                            var interleaveOffset = 1
+                            for (candidate in response.prefetchCandidates) {
+                                if (!isActive || radioGen.get() != gen) break
+                                val liveCfg = _uiState.value.config
+                                if (liveCfg.offlineOnly || !liveCfg.isConfigured) break
+
+                                val acquiredId = acquireCandidateSongId(
+                                    cfg = liveCfg,
+                                    artist = candidate.artist,
+                                    title = candidate.track,
+                                    album = candidate.album,
+                                    mbid = candidate.mbid,
+                                ) ?: continue
+
+                                if (!isActive || radioGen.get() != gen) break
+                                if (!seenIds.add(acquiredId)) continue
+
+                                val acquiredTrack = resolveAcquiredRadioTrack(
+                                    core = SoulbeetCoreProvider.getOrNull(),
+                                    songId = acquiredId,
+                                    artist = candidate.artist,
+                                    title = candidate.track,
+                                    album = candidate.album,
+                                )
+                                if (!isActive || radioGen.get() != gen) break
+
+                                withContext(Dispatchers.Main) {
+                                    if (radioGen.get() != gen) return@withContext
+                                    if (!startedQueue) {
+                                        playQueue(
+                                            tracks = listOf(acquiredTrack),
+                                            startIndex = 0,
+                                            sourceLabel = sourceLabel,
+                                        )
+                                        startedQueue = true
+                                    } else if (_uiState.value.playback.sourceLabel == sourceLabel) {
+                                        val insertAt = (mediaBridge.currentMediaItemIndex + interleaveOffset)
+                                            .coerceAtMost(mediaBridge.mediaItemCount)
+                                        mediaBridge.insertTrackIntoQueue(
+                                            index = insertAt,
+                                            track = acquiredTrack,
+                                            isOfflineCached = _uiState.value.offlineTrackIds.contains(acquiredTrack.id),
+                                            sourceLabel = sourceLabel,
+                                        )
+                                        interleaveOffset += 2
+                                    }
+                                }
+                            }
+                            refreshLibrarySnapshot()
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    val startedLocal = startLocalArtistRadio(track, cfg.offlineOnly, offlineIds)
+                    if (!startedLocal) {
+                        showNotice(
+                            err.localizedMessage ?: "Failed to start Track Radio",
+                            isError = true,
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    private suspend fun startLocalArtistRadio(
+        seedTrack: FfiTrack,
+        offlineOnly: Boolean,
+        offlineIds: Set<String>,
+    ): Boolean {
+        val core = SoulbeetCoreProvider.getOrNull() ?: return false
+        val artistQuery = seedTrack.artistName.trim()
+        val matches = withContext(Dispatchers.IO) {
+            val page = if (artistQuery.isNotEmpty()) {
+                runCatching {
+                    core.listTracks(
+                        query = artistQuery,
+                        sort = FfiTrackSort.TITLE,
+                        ascending = true,
+                        offlineOnly = offlineOnly,
+                        starredOnly = false,
+                        limit = 50u,
+                        offset = 0u,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            val artistTracks = page?.tracks.orEmpty()
+                .filter { t ->
+                    t.id != seedTrack.id &&
+                        (!offlineOnly || offlineIds.contains(t.id))
+                }
+                .shuffled()
+                .take(24)
+            buildList {
+                if (!offlineOnly || offlineIds.contains(seedTrack.id)) {
+                    add(seedTrack)
+                }
+                addAll(artistTracks)
+            }
+        }
+        if (matches.isEmpty()) {
+            showNotice("No offline-cached tracks by ${seedTrack.artistName} found")
+            return false
+        }
+        val label = "${seedTrack.artistName.ifBlank { seedTrack.title }} Radio"
+        playQueue(matches, startIndex = 0, sourceLabel = label)
+        showNotice("Local Radio: ${matches.size} library tracks")
+        return true
+    }
+
+    private suspend fun acquireCandidateSongId(
+        cfg: PersistedAppConfig,
+        artist: String,
+        title: String,
+        album: String?,
+        mbid: String?,
+    ): String? {
+        return when (val outcome = apiClient.acquireAndPlay(cfg, artist, title, album, mbid, null)) {
+            is AcquireAndPlayOutcome.AlreadyOwned -> outcome.songId.takeIf { it.isNotBlank() }
+            is AcquireAndPlayOutcome.Queued -> {
+                val terminal = apiClient.observeAcquireAndPlay(
+                    config = cfg,
+                    requestId = outcome.requestId,
+                    timeoutMs = 90_000L,
+                    onStage = {},
+                )
+                (terminal as? AcquireWsEvent.Ready)?.songId?.takeIf { it.isNotBlank() }
+            }
+            is AcquireAndPlayOutcome.Failed -> null
+        }
+    }
+
+    private suspend fun resolveAcquiredRadioTrack(
+        core: CoreClient?,
+        songId: String,
+        artist: String,
+        title: String,
+        album: String?,
+    ): FfiTrack {
+        val local = withContext(Dispatchers.IO) {
+            core?.getTrack(songId) ?: run {
+                runCatching { core?.syncNow(forceFull = false) }
+                core?.getTrack(songId)
+            }
+        }
+        return local ?: FfiTrack(
+            id = songId,
+            title = title,
+            artistId = null,
+            artistName = artist,
+            albumId = null,
+            albumName = album.orEmpty(),
+            trackNumber = null,
+            discNumber = null,
+            durationSecs = 0L,
+            year = null,
+            genre = null,
+            bitRate = null,
+            suffix = null,
+            contentType = null,
+            sizeBytes = null,
+            coverArtId = songId,
+            path = null,
+            starred = false,
+            userRating = 0L,
+            playCount = 0L,
+            lastPlayedAt = null,
+            musicbrainzId = null,
+            isDiscovery = true,
+            updatedAt = 0L,
+        )
+    }
+
+    private fun seedRadioTrackToFfi(track: SeedRadioTrackUi): FfiTrack = FfiTrack(
+        id = track.songId,
+        title = track.title,
+        artistId = null,
+        artistName = track.artist,
+        albumId = null,
+        albumName = track.album.orEmpty(),
+        trackNumber = null,
+        discNumber = null,
+        durationSecs = track.durationSecs ?: 0L,
+        year = null,
+        genre = null,
+        bitRate = null,
+        suffix = null,
+        contentType = null,
+        sizeBytes = null,
+        coverArtId = track.songId.takeIf { it.isNotBlank() },
+        path = null,
+        starred = track.starred,
+        userRating = track.rating.toLong(),
+        playCount = 0L,
+        lastPlayedAt = null,
+        musicbrainzId = null,
+        isDiscovery = false,
+        updatedAt = 0L,
+    )
+
+    // =========================================================================
+    // Soulbeet Jams (Collaborative Listening Rooms)
+    // =========================================================================
+
+    fun setShowJamSheet(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showJamSheet = show,
+                jamError = if (show) it.jamError else null,
+            )
+        }
+        if (show) {
+            refreshActiveJams()
+        }
+    }
+
+    fun refreshActiveJams() {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) {
+            _uiState.update { it.copy(activeJams = emptyList()) }
+            return
+        }
+        viewModelScope.launch {
+            apiClient.listActiveJams(cfg).fold(
+                onSuccess = { jams ->
+                    _uiState.update { it.copy(activeJams = jams, jamError = null) }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(jamError = err.localizedMessage ?: "Failed to load active Jams")
+                    }
+                },
+            )
+        }
+    }
+
+    fun createJam(isPublic: Boolean = true, guestsCanControl: Boolean = true) {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) {
+            showNotice("Connect online to start a Jam", isError = true)
+            return
+        }
+        if (_uiState.value.jamLoading) return
+        _uiState.update { it.copy(jamLoading = true, jamError = null) }
+        viewModelScope.launch {
+            apiClient.createJam(cfg, isPublic = isPublic, guestsCanControl = guestsCanControl).fold(
+                onSuccess = { room ->
+                    jamUserLeftOrEnded = false
+                    jamClockOffsetMs = 0L
+                    jamLoadedQueueSignature = null
+                    jamLoadedIndex = -1
+                    jamHostPlayingActive = false
+                    _uiState.update {
+                        it.copy(
+                            jamRoom = room,
+                            jamListeningLocally = false,
+                            jamLoading = false,
+                            jamError = null,
+                        )
+                    }
+                    connectJamWebSocket(room.roomId)
+                    showNotice("Jam started · Code ${room.code}")
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "Could not create Jam"
+                    _uiState.update { it.copy(jamLoading = false, jamError = msg) }
+                    showNotice(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    fun joinJam(code: String) {
+        val cfg = _uiState.value.config
+        val cleanCode = code.trim().uppercase()
+        if (!cfg.isConfigured || cfg.offlineOnly) {
+            showNotice("Connect online to join a Jam", isError = true)
+            return
+        }
+        if (cleanCode.isEmpty()) {
+            _uiState.update { it.copy(jamError = "Enter a Jam join code") }
+            return
+        }
+        if (_uiState.value.jamLoading) return
+        _uiState.update { it.copy(jamLoading = true, jamError = null) }
+        viewModelScope.launch {
+            apiClient.joinJam(cfg, cleanCode).fold(
+                onSuccess = { room ->
+                    jamUserLeftOrEnded = false
+                    jamClockOffsetMs = 0L
+                    jamLoadedQueueSignature = null
+                    jamLoadedIndex = -1
+                    jamHostPlayingActive = false
+                    val isHost = room.isHost(cfg.username)
+                    if (!isHost) {
+                        mediaBridge.pause()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            jamRoom = room,
+                            jamListeningLocally = false,
+                            jamLoading = false,
+                            jamError = null,
+                        )
+                    }
+                    connectJamWebSocket(room.roomId)
+                    showNotice("Joined Jam ${room.code}")
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "Could not join Jam"
+                    _uiState.update { it.copy(jamLoading = false, jamError = msg) }
+                    showNotice(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    fun leaveJam() {
+        val room = _uiState.value.jamRoom ?: return
+        val cfg = _uiState.value.config
+        _uiState.update { it.copy(jamLoading = true, jamError = null) }
+        viewModelScope.launch {
+            apiClient.leaveJam(cfg, room.roomId)
+            closeJamWebSocket(userInitiated = true)
+            _uiState.update {
+                it.copy(
+                    jamRoom = null,
+                    jamListeningLocally = false,
+                    jamLoading = false,
+                    jamError = null,
+                )
+            }
+            refreshActiveJams()
+            showNotice("Left Jam")
+        }
+    }
+
+    fun endJam() {
+        val room = _uiState.value.jamRoom ?: return
+        val cfg = _uiState.value.config
+        _uiState.update { it.copy(jamLoading = true, jamError = null) }
+        viewModelScope.launch {
+            apiClient.endJam(cfg, room.roomId).fold(
+                onSuccess = {
+                    closeJamWebSocket(userInitiated = true)
+                    _uiState.update {
+                        it.copy(
+                            jamRoom = null,
+                            jamListeningLocally = false,
+                            jamLoading = false,
+                            jamError = null,
+                        )
+                    }
+                    refreshActiveJams()
+                    showNotice("Jam ended")
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "Could not end Jam"
+                    _uiState.update { it.copy(jamLoading = false, jamError = msg) }
+                    showNotice(msg, isError = true)
+                },
+            )
+        }
+    }
+
+    fun toggleJamListeningLocally(enabled: Boolean) {
+        val room = _uiState.value.jamRoom ?: return
+        val cfg = _uiState.value.config
+        if (room.isHost(cfg.username)) return
+        _uiState.update { it.copy(jamListeningLocally = enabled) }
+        sendJamClientMessage(JamClientMessage.SetListeningLocally(enabled))
+        if (enabled) {
+            syncGuestListenTogether(room)
+            startJamDriftCheckLoop()
+        } else {
+            jamDriftCheckJob?.cancel()
+            jamDriftCheckJob = null
+            jamLoadedQueueSignature = null
+            jamLoadedIndex = -1
+            mediaBridge.pause()
+        }
+    }
+
+    fun toggleJamGuestsCanControl(enabled: Boolean) {
+        val room = _uiState.value.jamRoom ?: return
+        val cfg = _uiState.value.config
+        if (!room.isHost(cfg.username)) return
+        sendJamClientMessage(JamClientMessage.SetGuestsCanControl(enabled))
+    }
+
+    fun queueCurrentTrackToJam() {
+        val state = _uiState.value
+        val pb = state.playback
+        val songId = pb.currentTrackId?.takeIf { it.isNotBlank() } ?: run {
+            showNotice("No active track to queue")
+            return
+        }
+        val details = state.currentTrackDetails ?: state.queueTracks.getOrNull(pb.currentIndex)
+        val input = JamQueueItemInputUi(
+            songId = songId,
+            title = details?.title?.takeIf { it.isNotBlank() } ?: pb.title,
+            artist = details?.artistName?.takeIf { it.isNotBlank() } ?: pb.artist,
+            album = details?.albumName?.takeIf { it.isNotBlank() } ?: pb.album,
+            durationSecs = details?.durationSecs?.takeIf { it > 0L }
+                ?: (pb.durationMs / 1_000L).takeIf { it > 0L },
+            coverArtUrl = (details?.coverArtId ?: pb.coverArtId)?.takeIf { it.isNotBlank() }
+                ?.let { "/api/cover-art/$it" },
+        )
+        if (sendJamClientMessage(JamClientMessage.QueueAdd(input))) {
+            showNotice("Added \"${input.title}\" to Jam")
+        }
+    }
+
+    fun addTrackToJam(track: FfiTrack) {
+        val room = _uiState.value.jamRoom
+        if (room == null) {
+            showNotice("Join or start a Jam first")
+            return
+        }
+        val input = JamQueueItemInputUi(
+            songId = track.id,
+            title = track.title,
+            artist = track.artistName,
+            album = track.albumName,
+            durationSecs = track.durationSecs.takeIf { it > 0L },
+            coverArtUrl = track.coverArtId?.takeIf { it.isNotBlank() }?.let { "/api/cover-art/$it" },
+        )
+        if (sendJamClientMessage(JamClientMessage.QueueAdd(input))) {
+            showNotice("Added \"${track.title}\" to Jam")
+        }
+    }
+
+    fun removeJamQueueItem(itemId: String) {
+        sendJamClientMessage(JamClientMessage.QueueRemove(itemId))
+    }
+
+    fun sendJamPlaybackAction(action: JamPlaybackAction) {
+        val room = _uiState.value.jamRoom ?: return
+        val cfg = _uiState.value.config
+        if (!room.canControlPlayback(cfg.username)) {
+            showNotice("Host has restricted playback controls")
+            return
+        }
+        if (room.isHost(cfg.username) &&
+            (action is JamPlaybackAction.Play || action is JamPlaybackAction.JumpTo || action is JamPlaybackAction.TogglePlay)
+        ) {
+            jamHostPlayingActive = true
+        }
+        sendJamClientMessage(JamClientMessage.PlaybackControl(action))
+    }
+
+    private fun sendJamClientMessage(message: JamClientMessage): Boolean {
+        val ws = jamWebSocket
+        if (ws == null) {
+            _uiState.update { it.copy(jamError = "Jam WebSocket is disconnected") }
+            return false
+        }
+        return apiClient.sendJamMessage(ws, message)
+    }
+
+    private fun connectJamWebSocket(roomId: String) {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly || jamUserLeftOrEnded) return
+        jamReconnectJob?.cancel()
+        jamPingJob?.cancel()
+        jamWebSocket?.close(1000, "reconnect")
+        jamWebSocket = null
+
+        val gen = jamWsGen.incrementAndGet()
+        val socket = runCatching {
+            apiClient.openJamWebSocket(
+                config = cfg,
+                roomId = roomId,
+                listener = object : JamWsListener {
+                    override fun onOpen() {
+                        if (jamWsGen.get() != gen) return
+                        jamReconnectAttempt = 0
+                        viewModelScope.launch {
+                            _uiState.update { it.copy(jamError = null) }
+                            sendJamClientMessage(JamClientMessage.Ping(System.currentTimeMillis()))
+                            startJamPingLoop(gen)
+                        }
+                    }
+
+                    override fun onEvent(event: JamServerEvent) {
+                        if (jamWsGen.get() != gen) return
+                        viewModelScope.launch {
+                            handleJamServerEvent(event)
+                        }
+                    }
+
+                    override fun onFailure(error: Throwable) {
+                        if (jamWsGen.get() != gen) return
+                        viewModelScope.launch {
+                            jamPingJob?.cancel()
+                            jamWebSocket = null
+                            if (!jamUserLeftOrEnded && _uiState.value.jamRoom?.roomId == roomId) {
+                                scheduleJamReconnect(roomId)
+                            }
+                        }
+                    }
+
+                    override fun onClosed(code: Int, reason: String) {
+                        if (jamWsGen.get() != gen) return
+                        viewModelScope.launch {
+                            jamPingJob?.cancel()
+                            jamWebSocket = null
+                            if (!jamUserLeftOrEnded && _uiState.value.jamRoom?.roomId == roomId) {
+                                scheduleJamReconnect(roomId)
+                            }
+                        }
+                    }
+                },
+            )
+        }.getOrNull()
+        jamWebSocket = socket
+    }
+
+    private fun startJamPingLoop(gen: Long) {
+        jamPingJob?.cancel()
+        jamPingJob = viewModelScope.launch {
+            while (isActive && jamWsGen.get() == gen && _uiState.value.jamRoom != null) {
+                delay(10_000L)
+                sendJamClientMessage(JamClientMessage.Ping(System.currentTimeMillis()))
+            }
+        }
+    }
+
+    private fun scheduleJamReconnect(roomId: String) {
+        if (jamReconnectJob?.isActive == true) return
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly || jamUserLeftOrEnded) return
+        val backoffMs = (1_000L shl jamReconnectAttempt.coerceAtMost(4)).coerceAtMost(15_000L)
+        jamReconnectAttempt++
+        jamReconnectJob = viewModelScope.launch {
+            delay(backoffMs)
+            val activeRoom = _uiState.value.jamRoom
+            if (!jamUserLeftOrEnded && activeRoom?.roomId == roomId && !_uiState.value.config.offlineOnly) {
+                connectJamWebSocket(roomId)
+            }
+        }
+    }
+
+    private fun closeJamWebSocket(userInitiated: Boolean) {
+        if (userInitiated) {
+            jamUserLeftOrEnded = true
+        }
+        jamWsGen.incrementAndGet()
+        jamPingJob?.cancel()
+        jamPingJob = null
+        jamReconnectJob?.cancel()
+        jamReconnectJob = null
+        jamDriftCheckJob?.cancel()
+        jamDriftCheckJob = null
+        jamHostSyncJob?.cancel()
+        jamHostSyncJob = null
+        jamWebSocket?.close(1000, "closed")
+        jamWebSocket = null
+        jamLoadedQueueSignature = null
+        jamLoadedIndex = -1
+        jamHostPlayingActive = false
+    }
+
+    private fun handleJamServerEvent(event: JamServerEvent) {
+        val currentRoom = _uiState.value.jamRoom
+        val cfg = _uiState.value.config
+        when (event) {
+            is JamServerEvent.Pong -> {
+                val nowMs = System.currentTimeMillis()
+                val rttMs = (nowMs - event.clientTsMs).coerceAtLeast(0L)
+                val estimatedServerNow = event.serverTsMs + (rttMs / 2L)
+                jamClockOffsetMs = estimatedServerNow - nowMs
+            }
+
+            is JamServerEvent.RoomSnapshot -> {
+                val room = event.room
+                val me = room.memberForUsername(cfg.username)
+                val listenLocally = if (room.isHost(cfg.username)) {
+                    false
+                } else {
+                    me?.listeningLocally ?: _uiState.value.jamListeningLocally
+                }
+                _uiState.update {
+                    it.copy(
+                        jamRoom = room,
+                        jamListeningLocally = listenLocally,
+                        jamError = null,
+                    )
+                }
+                syncPlayerToJamRoom(room)
+            }
+
+            is JamServerEvent.MemberJoined -> {
+                if (currentRoom == null) return
+                val updatedMembers = currentRoom.members
+                    .filterNot { it.userId == event.member.userId } + event.member
+                _uiState.update { it.copy(jamRoom = currentRoom.copy(members = updatedMembers)) }
+            }
+
+            is JamServerEvent.MemberLeft -> {
+                if (currentRoom == null) return
+                val updatedMembers = currentRoom.members.filterNot { it.userId == event.userId }
+                _uiState.update { it.copy(jamRoom = currentRoom.copy(members = updatedMembers)) }
+            }
+
+            is JamServerEvent.QueueUpdated -> {
+                if (currentRoom == null) return
+                val updated = currentRoom.copy(queue = event.queue)
+                _uiState.update { it.copy(jamRoom = updated) }
+                syncPlayerToJamRoom(updated)
+            }
+
+            is JamServerEvent.PlaybackUpdated -> {
+                if (currentRoom == null) return
+                val updated = currentRoom.copy(playback = event.playback)
+                _uiState.update { it.copy(jamRoom = updated) }
+                syncPlayerToJamRoom(updated)
+            }
+
+            is JamServerEvent.RoomClosed -> {
+                closeJamWebSocket(userInitiated = true)
+                _uiState.update {
+                    it.copy(
+                        jamRoom = null,
+                        jamListeningLocally = false,
+                        jamLoading = false,
+                        jamError = null,
+                    )
+                }
+                refreshActiveJams()
+                showNotice("Jam ended: ${event.reason}")
+            }
+
+            is JamServerEvent.Error -> {
+                _uiState.update { it.copy(jamError = event.message) }
+                showNotice(event.message, isError = true)
+            }
+        }
+    }
+
+    private fun syncPlayerToJamRoom(room: JamRoomUi) {
+        val cfg = _uiState.value.config
+        if (room.isHost(cfg.username)) {
+            syncHostPlayerToJamRoom(room)
+        } else if (_uiState.value.jamListeningLocally) {
+            syncGuestListenTogether(room)
+        }
+    }
+
+    private fun syncHostPlayerToJamRoom(room: JamRoomUi) {
+        if (room.queue.isEmpty()) {
+            if (jamHostPlayingActive) {
+                jamHostPlayingActive = false
+                jamLoadedQueueSignature = null
+                jamLoadedIndex = -1
+                jamHostSyncJob?.cancel()
+                mediaBridge.pause()
+            }
+            return
+        }
+        val playback = room.playback
+        if (!jamHostPlayingActive && !playback.isPlaying) return
+        jamHostPlayingActive = true
+
+        val sig = room.queue.joinToString("|") { "${it.id}:${it.songId}" }
+        val targetIdx = playback.currentIndex.coerceIn(0, room.queue.lastIndex)
+        val baseUrl = _uiState.value.config.serverUrl
+        jamSuppressHostSyncUntilMs = System.currentTimeMillis() + 600L
+
+        if (jamLoadedQueueSignature != sig || jamLoadedIndex != targetIdx || mediaBridge.mediaItemCount != room.queue.size) {
+            val playableItems = room.queue.map { item ->
+                MediaControllerBridge.JamPlayableItem(
+                    songId = item.songId,
+                    title = item.title,
+                    artist = item.artist,
+                    album = item.album,
+                    durationSecs = item.durationSecs,
+                    streamUrl = SoulbeetApiClient.jamStreamUrl(baseUrl, room.roomId, item.songId),
+                    coverArtUrl = resolveJamCoverArtUrl(baseUrl, item.coverArtUrl),
+                )
+            }
+            jamLoadedQueueSignature = sig
+            jamLoadedIndex = targetIdx
+            mediaBridge.playJamQueue(
+                items = playableItems,
+                startIndex = targetIdx,
+                startPositionMs = playback.positionMs.coerceAtLeast(0L),
+                autoPlay = playback.isPlaying,
+            )
+        } else {
+            mediaBridge.setPlaying(playback.isPlaying)
+            val drift = kotlin.math.abs(mediaBridge.currentPositionMs - playback.positionMs)
+            if (drift > 750L) {
+                mediaBridge.seekTo(playback.positionMs)
+            }
+        }
+        ensureJamHostSyncLoop()
+    }
+
+    private fun ensureJamHostSyncLoop() {
+        if (jamHostSyncJob?.isActive == true) return
+        jamHostSyncJob = viewModelScope.launch {
+            while (isActive) {
+                delay(4_000L)
+                val room = _uiState.value.jamRoom ?: break
+                val cfg = _uiState.value.config
+                if (!room.isHost(cfg.username) || !jamHostPlayingActive) break
+                if (mediaBridge.isPlaying) {
+                    sendJamClientMessage(
+                        JamClientMessage.HostStateSync(
+                            currentIndex = mediaBridge.currentMediaItemIndex,
+                            isPlaying = true,
+                            positionMs = mediaBridge.currentPositionMs,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun pushJamHostStateIfActive(pb: MediaPlaybackUiState) {
+        val room = _uiState.value.jamRoom ?: return
+        val cfg = _uiState.value.config
+        if (!room.isHost(cfg.username) || !jamHostPlayingActive) return
+        if (System.currentTimeMillis() < jamSuppressHostSyncUntilMs) return
+        if (room.queue.isEmpty()) return
+        val idx = pb.currentIndex.coerceIn(0, room.queue.lastIndex)
+        jamLoadedIndex = idx
+        sendJamClientMessage(
+            JamClientMessage.HostStateSync(
+                currentIndex = idx,
+                isPlaying = pb.isPlaying,
+                positionMs = _uiState.value.livePositionMs.coerceAtLeast(0L),
+            ),
+        )
+    }
+
+    private fun computeJamTargetPositionMs(playback: JamPlaybackStateUi): Long {
+        if (!playback.isPlaying) return playback.positionMs.coerceAtLeast(0L)
+        val estimatedServerNow = System.currentTimeMillis() + jamClockOffsetMs
+        val elapsed = (estimatedServerNow - playback.serverTimeMs).coerceAtLeast(0L)
+        return (playback.positionMs + elapsed).coerceAtLeast(0L)
+    }
+
+    private fun syncGuestListenTogether(room: JamRoomUi) {
+        if (!_uiState.value.jamListeningLocally) return
+        if (room.queue.isEmpty()) {
+            jamLoadedQueueSignature = null
+            jamLoadedIndex = -1
+            mediaBridge.pause()
+            return
+        }
+        val playback = room.playback
+        val targetIdx = playback.currentIndex.coerceIn(0, room.queue.lastIndex)
+        val targetPosMs = computeJamTargetPositionMs(playback)
+        val sig = room.queue.joinToString("|") { "${it.id}:${it.songId}" }
+        val baseUrl = _uiState.value.config.serverUrl
+
+        if (jamLoadedQueueSignature != sig || jamLoadedIndex != targetIdx || mediaBridge.mediaItemCount != room.queue.size) {
+            val playableItems = room.queue.map { item ->
+                MediaControllerBridge.JamPlayableItem(
+                    songId = item.songId,
+                    title = item.title,
+                    artist = item.artist,
+                    album = item.album,
+                    durationSecs = item.durationSecs,
+                    streamUrl = SoulbeetApiClient.jamStreamUrl(baseUrl, room.roomId, item.songId),
+                    coverArtUrl = resolveJamCoverArtUrl(baseUrl, item.coverArtUrl),
+                )
+            }
+            jamLoadedQueueSignature = sig
+            jamLoadedIndex = targetIdx
+            mediaBridge.playJamQueue(
+                items = playableItems,
+                startIndex = targetIdx,
+                startPositionMs = targetPosMs,
+                autoPlay = playback.isPlaying,
+            )
+        } else {
+            mediaBridge.setPlaying(playback.isPlaying)
+            val actualPosMs = mediaBridge.currentPositionMs
+            if (kotlin.math.abs(actualPosMs - targetPosMs) > 750L) {
+                mediaBridge.seekTo(targetPosMs)
+            }
+        }
+    }
+
+    private fun startJamDriftCheckLoop() {
+        jamDriftCheckJob?.cancel()
+        jamDriftCheckJob = viewModelScope.launch {
+            while (isActive) {
+                delay(2_000L)
+                val state = _uiState.value
+                val room = state.jamRoom ?: break
+                if (room.isHost(state.config.username) || !state.jamListeningLocally) break
+                val playback = room.playback
+                if (!playback.isPlaying || room.queue.isEmpty()) continue
+                val targetPosMs = computeJamTargetPositionMs(playback)
+                val actualPosMs = mediaBridge.currentPositionMs
+                if (kotlin.math.abs(actualPosMs - targetPosMs) > 750L) {
+                    mediaBridge.seekTo(targetPosMs)
+                }
+            }
+        }
+    }
+
+    private fun resolveJamCoverArtUrl(baseUrl: String, raw: String?): String? {
+        val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            return clean
+        }
+        val normalizedBase = runCatching { SoulbeetApiClient.normalizeBaseUrl(baseUrl) }.getOrNull() ?: return null
+        return if (clean.startsWith("/")) "$normalizedBase$clean" else "$normalizedBase/$clean"
     }
 
     /**

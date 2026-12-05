@@ -9,6 +9,7 @@
 mod assets;
 mod audio_mpv;
 mod desktop_state;
+mod jam;
 mod media_controls;
 mod mini_player;
 mod oidc;
@@ -20,13 +21,15 @@ use std::collections::HashSet;
 use client_core::{ShareTrackEntry, ShareTracksRequest, ShareTracksResponse};
 use dioxus::prelude::*;
 use dioxus_desktop::{Config, LogicalSize, WindowBuilder};
+use shared::jam::{JamPlaybackAction, JamRole};
 use tracing_subscriber::EnvFilter;
 use ui::{
-    classify_local_playlist_category, use_player, CommandPalette, DrawerTab, IconCheck, IconDisc3,
-    IconDownload, IconListMusic, IconLoader, IconMusic, IconPlus, IconShare2, Modal,
-    MultiListenerGuardModal, PaletteCategory, PaletteCommand, PlayerTrack, ShareModalTarget,
-    StudioMobileNav, StudioNavSection, StudioPlayerBar, StudioRightDrawer, StudioSidebar,
-    StudioTopBar, UndoSnackbar,
+    classify_local_playlist_category, use_player, CommandPalette, DrawerTab, IconCheck, IconCopy,
+    IconDisc3, IconDownload, IconListMusic, IconLoader, IconMusic, IconPause, IconPlay, IconPlus,
+    IconRadio, IconRefreshCw, IconShare2, IconSkipBack, IconSkipForward, IconUser,
+    IconX, Modal, MultiListenerGuardModal, PaletteCategory, PaletteCommand, PlayerTrack,
+    ShareModalTarget, StudioMobileNav, StudioNavSection, StudioPlayerBar, StudioRightDrawer,
+    StudioSidebar, StudioTopBar, UndoSnackbar,
 };
 
 use crate::assets::StudioAssets;
@@ -119,6 +122,9 @@ fn DesktopShell() -> Element {
     let update_dismissed = (studio.update_dismissed)();
     let update_installing = (studio.update_installing)();
     let update_error = studio.update_error.read().clone();
+    let jam_room_snap = studio.jam_room.read().clone();
+    let jam_member_count = jam_room_snap.as_ref().map(|r| r.members.len());
+    let in_jam = jam_room_snap.is_some();
     let mut save_queue_ids = use_signal(|| None::<Vec<String>>);
 
     let palette_commands = build_palette_commands(offline_only, mini_open, cfg.replaygain);
@@ -240,6 +246,8 @@ fn DesktopShell() -> Element {
                         if !*st.share_submitting.peek() {
                             st.share_modal.set(None);
                         }
+                    } else if *st.jam_modal_open.peek() {
+                        st.jam_modal_open.set(false);
                     } else if st.guard_modal_track.peek().is_some() {
                         st.guard_modal_track.set(None);
                     } else if !dialog_open && st.active_drawer.peek().is_some() {
@@ -381,6 +389,8 @@ fn DesktopShell() -> Element {
                         active_transfers_count: total_active_badge,
                         needs_attention_count: needs_attention_badge,
                         culture_badge: Some(format!("RG {}", cfg.replaygain.label().to_uppercase())),
+                        on_open_jam: Some(EventHandler::new(move |_| studio.open_jam_modal())),
+                        jam_member_count,
                     }
 
                     main { class: "flex-1 overflow-y-auto studio-scrollbar",
@@ -487,6 +497,11 @@ fn DesktopShell() -> Element {
                 on_rate: move |(track, rating)| studio.rate_track(player, track, rating),
                 on_start_radio: move |track| studio.start_local_radio(player, track),
                 on_share: move |track| studio.open_share_track(&track),
+                on_add_to_jam: if in_jam {
+                    Some(EventHandler::new(move |track| studio.jam_queue_track(track)))
+                } else {
+                    None
+                },
                 on_claim_active_device: Some(EventHandler::new(move |_| studio.claim_connect_active())),
                 on_transfer_to_device: Some(EventHandler::new(move |dev_id| {
                     studio.transfer_playback_to(player, dev_id);
@@ -566,6 +581,13 @@ fn DesktopShell() -> Element {
                 }
             }
 
+            // Soulbeet Jams Collaborative Listening Modal
+            if (studio.jam_modal_open)() {
+                DesktopJamModal {
+                    on_close: move |_| studio.jam_modal_open.set(false),
+                }
+            }
+
             // Multi-Listener Delete Guard Sheet for permanent library removals (FAIL-CLOSED while loading/error!)
             if let Some(track) = guard_modal_track {
                 {
@@ -624,6 +646,7 @@ fn DesktopShell() -> Element {
                         "drawer.queue" => studio.toggle_drawer(DrawerTab::Queue),
                         "drawer.lyrics" => studio.toggle_drawer(DrawerTab::Lyrics),
                         "drawer.inspector" => studio.toggle_drawer(DrawerTab::Inspector),
+                        "jam.open" => studio.open_jam_modal(),
                         _ => {}
                     }
                 },
@@ -779,7 +802,467 @@ fn build_palette_commands(
             shortcut: Some("I".into()),
             keywords: vec!["codec".into(), "flac".into()],
         },
+        PaletteCommand {
+            id: "jam.open".into(),
+            label: "Open Soulbeet Jam".into(),
+            subtitle: Some("Start or join a collaborative listening room".into()),
+            category: PaletteCategory::Playback,
+            shortcut: None,
+            keywords: vec!["jam".into(), "listen".into(), "party".into(), "together".into()],
+        },
     ]
+}
+
+#[component]
+fn DesktopJamModal(on_close: EventHandler<()>) -> Element {
+    let mut studio = use_desktop_studio();
+    let player = use_player();
+    let offline_only = player.offline_only();
+    let has_server = studio.has_soulbeet_server();
+    let room_opt = studio.jam_room.read().clone();
+    let active_jams = studio.active_jams.read().clone();
+    let jam_err = studio.jam_status_error.read().clone();
+    let listening_locally = (studio.jam_listening_locally)();
+    let my_user_id = studio.current_user_id();
+    let my_username = studio.current_username();
+    let current_track = player.current_track();
+
+    let mut join_code = use_signal(String::new);
+    let mut create_public = use_signal(|| true);
+    let mut create_guests_control = use_signal(|| true);
+    let mut copied_code = use_signal(|| false);
+
+    rsx! {
+        Modal {
+            on_close: move |_| on_close.call(()),
+            header: rsx! {
+                div { class: "flex items-center justify-between gap-3",
+                    div { class: "min-w-0",
+                        h2 { class: "text-[16px] font-semibold text-beet-text-primary flex items-center gap-2",
+                            IconRadio { size: 16, class: "text-beet-leaf-text shrink-0".to_string() }
+                            if let Some(ref r) = room_opt {
+                                span { "Soulbeet Jam" }
+                                span { class: "w-2 h-2 rounded-full bg-beet-leaf-solid animate-pulse shrink-0" }
+                                span { class: "text-[12px] font-normal text-beet-text-tertiary",
+                                    "({r.members.len()} in room)"
+                                }
+                            } else {
+                                span { "Soulbeet Jams" }
+                            }
+                        }
+                        p { class: "text-[12px] text-beet-text-tertiary mt-0.5",
+                            if room_opt.is_some() {
+                                "Queue tracks together and listen on the speaker or synced on your own device."
+                            } else {
+                                "Start a collaborative listening session or join an active household Jam."
+                            }
+                        }
+                    }
+                }
+            },
+            div { class: "space-y-4",
+                if !has_server {
+                    div { class: "p-3 rounded-[10px] bg-beet-crimson-surface border border-beet-crimson-text/30 text-[12px] text-beet-crimson-text",
+                        "Connect a Soulbeet server in Settings to use Soulbeet Jams."
+                    }
+                } else if offline_only {
+                    div { class: "p-3 rounded-[10px] bg-beet-surface-high border border-beet-border-default text-[12px] text-beet-text-secondary",
+                        "Disable Offline Only mode to join or host a Jam."
+                    }
+                }
+
+                if let Some(err) = jam_err {
+                    div { class: "rounded-[10px] bg-beet-crimson-surface border border-beet-crimson-text/30 px-3.5 py-2.5 text-[12px] text-beet-crimson-text break-words",
+                        "{err}"
+                    }
+                }
+
+                if let Some(room) = room_opt {
+                    {
+                        let is_host = crate::jam::is_user_jam_host(
+                            &room,
+                            my_user_id.as_deref(),
+                            my_username.as_deref(),
+                        );
+                        let can_control = is_host || room.guests_can_control;
+                        let code_for_copy = room.code.clone();
+                        let cur_idx = room.playback.current_index;
+                        let is_playing = room.playback.is_playing;
+
+                        rsx! {
+                            // Room Code + Permissions Header
+                            div { class: "p-3 rounded-[10px] bg-beet-surface border border-beet-border-subtle space-y-3",
+                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                    div { class: "flex items-center gap-2",
+                                        span { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                                            "Room Code"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            title: "Copy room code",
+                                            class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/40 text-beet-leaf-text tabular-nums-mono text-[12px] font-semibold hover:brightness-110 cursor-pointer",
+                                            onclick: move |_| {
+                                                if let Ok(json_code) = serde_json::to_string(&code_for_copy) {
+                                                    document::eval(&format!(
+                                                        "if (navigator.clipboard) {{ navigator.clipboard.writeText({json_code}); }}"
+                                                    ));
+                                                }
+                                                copied_code.set(true);
+                                                studio.status_toast.set(Some(format!("Copied Jam code {}", code_for_copy)));
+                                            },
+                                            span { "{room.code}" }
+                                            if copied_code() {
+                                                IconCheck { size: 12 }
+                                            } else {
+                                                IconCopy { size: 12 }
+                                            }
+                                        }
+                                        span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-beet-surface-high border border-beet-border-subtle text-[11px] text-beet-text-secondary",
+                                            if is_host { "Host" } else { "Guest" }
+                                        }
+                                    }
+
+                                    div { class: "flex items-center gap-2",
+                                        button {
+                                            r#type: "button",
+                                            class: "h-8 px-3 rounded-[8px] bg-beet-surface-high border border-beet-border-default text-[12px] font-medium text-beet-text-secondary hover:text-beet-text-primary cursor-pointer transition-colors",
+                                            onclick: move |_| studio.leave_jam_room(),
+                                            "Leave Jam"
+                                        }
+                                        if is_host {
+                                            button {
+                                                r#type: "button",
+                                                class: "h-8 px-3 rounded-[8px] bg-beet-crimson-surface border border-beet-crimson-text/30 text-[12px] font-semibold text-beet-crimson-text hover:brightness-110 cursor-pointer transition-colors",
+                                                onclick: move |_| studio.end_jam_room(),
+                                                "End Jam"
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Mode / Permission Toggles
+                                div { class: "flex flex-wrap items-center gap-4 pt-1 border-t border-beet-border-subtle",
+                                    if !is_host {
+                                        label { class: "inline-flex items-center gap-2 text-[12px] text-beet-text-secondary cursor-pointer",
+                                            input {
+                                                r#type: "checkbox",
+                                                checked: listening_locally,
+                                                class: "accent-beet-leaf-solid cursor-pointer",
+                                                onchange: move |evt| {
+                                                    studio.jam_set_listening_locally(player, evt.checked());
+                                                },
+                                            }
+                                            span { "Listen on this device (synced)" }
+                                        }
+                                    }
+                                    if is_host {
+                                        label { class: "inline-flex items-center gap-2 text-[12px] text-beet-text-secondary cursor-pointer",
+                                            input {
+                                                r#type: "checkbox",
+                                                checked: room.guests_can_control,
+                                                class: "accent-beet-leaf-solid cursor-pointer",
+                                                onchange: move |evt| {
+                                                    studio.jam_set_guests_can_control(evt.checked());
+                                                },
+                                            }
+                                            span { "Guests can control playback" }
+                                        }
+                                    } else if !room.guests_can_control {
+                                        span { class: "text-[11px] text-beet-text-tertiary",
+                                            "Queue-only mode (host controls playback)"
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Members
+                            div { class: "space-y-1.5",
+                                p { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                                    "Listeners ({room.members.len()})"
+                                }
+                                div { class: "flex flex-wrap gap-1.5",
+                                    for member in room.members.iter() {
+                                        div {
+                                            key: "jam-mem-{member.user_id}",
+                                            class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-beet-surface border border-beet-border-subtle text-[12px] text-beet-text-primary",
+                                            IconUser { size: 12, class: "text-beet-text-tertiary shrink-0".to_string() }
+                                            span { "{member.username}" }
+                                            if member.role == JamRole::Host {
+                                                span { class: "text-[10px] font-semibold text-beet-leaf-text", "HOST" }
+                                            } else if member.listening_locally {
+                                                span { class: "text-[10px] text-beet-accent-text", "SYNC" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Quick Transport + Queue Current Track
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                if let Some(cur) = current_track.clone().filter(|t| !t.id.trim().is_empty()) {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] bg-beet-leaf-solid text-beet-leaf-ink text-[12px] font-semibold hover:brightness-105 cursor-pointer transition-[filter]",
+                                        onclick: move |_| studio.jam_queue_track(cur.clone()),
+                                        IconPlus { size: 13 }
+                                        span { "Queue current track" }
+                                    }
+                                } else {
+                                    div {}
+                                }
+
+                                if can_control && !room.queue.is_empty() {
+                                    div { class: "flex items-center gap-1.5",
+                                        button {
+                                            r#type: "button",
+                                            title: "Previous track",
+                                            class: "w-8 h-8 rounded-[8px] bg-beet-surface border border-beet-border-default inline-flex items-center justify-center text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high cursor-pointer",
+                                            onclick: move |_| studio.jam_playback_control(player, JamPlaybackAction::Previous),
+                                            IconSkipBack { size: 14 }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            title: if is_playing { "Pause Jam" } else { "Play Jam" },
+                                            class: "w-8 h-8 rounded-[8px] bg-beet-leaf-solid text-beet-leaf-ink inline-flex items-center justify-center hover:brightness-105 cursor-pointer",
+                                            onclick: move |_| studio.jam_playback_control(player, JamPlaybackAction::TogglePlay),
+                                            if is_playing {
+                                                IconPause { size: 14 }
+                                            } else {
+                                                IconPlay { size: 14 }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            title: "Next track",
+                                            class: "w-8 h-8 rounded-[8px] bg-beet-surface border border-beet-border-default inline-flex items-center justify-center text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high cursor-pointer",
+                                            onclick: move |_| studio.jam_playback_control(player, JamPlaybackAction::Next),
+                                            IconSkipForward { size: 14 }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Shared Queue
+                            div { class: "space-y-2",
+                                p { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                                    "Shared Queue ({room.queue.len()})"
+                                }
+                                if room.queue.is_empty() {
+                                    div { class: "rounded-[10px] bg-beet-surface border border-beet-border-subtle p-4 text-center text-[12px] text-beet-text-tertiary",
+                                        "Queue is empty. Use \"Queue current track\" or \"Add to Jam\" in any track menu."
+                                    }
+                                } else {
+                                    div { class: "space-y-1.5 max-h-60 overflow-y-auto studio-scrollbar pr-1",
+                                        for (idx, item) in room.queue.iter().enumerate() {
+                                            {
+                                                let is_current_item = idx == cur_idx;
+                                                let can_remove = is_host
+                                                    || my_user_id
+                                                        .as_deref()
+                                                        .is_some_and(|uid| uid == item.added_by_user_id);
+                                                let item_id = item.id.clone();
+                                                let row_cls = if is_current_item {
+                                                    "bg-beet-leaf-surface/50 border-beet-leaf-solid/40"
+                                                } else {
+                                                    "bg-beet-surface border-beet-border-subtle hover:bg-beet-surface-high"
+                                                };
+                                                rsx! {
+                                                    div {
+                                                        key: "jam-q-{item.id}",
+                                                        class: "flex items-center justify-between gap-2 px-3 py-2 rounded-[10px] border transition-colors {row_cls}",
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: !can_control,
+                                                            class: "flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer disabled:cursor-default",
+                                                            onclick: move |_| {
+                                                                if can_control {
+                                                                    studio.jam_jump_to(player, idx);
+                                                                }
+                                                            },
+                                                            div { class: "w-6 h-6 rounded-[6px] bg-beet-surface-high flex items-center justify-center shrink-0 text-beet-text-secondary",
+                                                                if is_current_item && is_playing {
+                                                                    IconPlay { size: 12, class: "text-beet-leaf-text".to_string() }
+                                                                } else {
+                                                                    IconMusic { size: 12 }
+                                                                }
+                                                            }
+                                                            div { class: "min-w-0 flex-1",
+                                                                p { class: "text-[13px] font-medium text-beet-text-primary truncate",
+                                                                    "{item.title}"
+                                                                }
+                                                                p { class: "text-[11px] text-beet-text-secondary truncate",
+                                                                    "{item.artist}"
+                                                                }
+                                                            }
+                                                        }
+                                                        div { class: "flex items-center gap-2 shrink-0",
+                                                            span { class: "px-2 py-0.5 rounded-full bg-beet-surface-high border border-beet-border-subtle text-[10px] text-beet-text-secondary",
+                                                                "Added by {item.added_by_username}"
+                                                            }
+                                                            if can_remove {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    title: "Remove from Jam queue",
+                                                                    aria_label: "Remove from Jam queue",
+                                                                    class: "w-7 h-7 rounded-[6px] inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-crimson-text hover:bg-beet-crimson-surface cursor-pointer transition-colors",
+                                                                    onclick: move |_| studio.jam_remove_item(item_id.clone()),
+                                                                    IconX { size: 13 }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Not in a Jam: Start a Jam / Join by Code / Active Household Jams
+                    div { class: "space-y-4",
+                        div { class: "p-3.5 rounded-[10px] bg-beet-surface border border-beet-border-subtle space-y-3",
+                            div { class: "flex items-center justify-between gap-3",
+                                div {
+                                    p { class: "text-[13px] font-semibold text-beet-text-primary",
+                                        "Start a Jam"
+                                    }
+                                    p { class: "text-[12px] text-beet-text-tertiary",
+                                        "Host a shared room with a 6-character join code."
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: !has_server || offline_only,
+                                    class: "inline-flex items-center gap-1.5 h-9 px-3.5 rounded-[8px] bg-beet-leaf-solid text-beet-leaf-ink text-[12px] font-semibold hover:brightness-105 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0",
+                                    onclick: move |_| {
+                                        studio.start_jam(player, create_public(), create_guests_control());
+                                    },
+                                    IconRadio { size: 14 }
+                                    span { "Start a Jam" }
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center gap-4 pt-1 border-t border-beet-border-subtle",
+                                label { class: "inline-flex items-center gap-2 text-[12px] text-beet-text-secondary cursor-pointer",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: create_public(),
+                                        class: "accent-beet-leaf-solid cursor-pointer",
+                                        onchange: move |evt| create_public.set(evt.checked()),
+                                    }
+                                    span { "Visible to household" }
+                                }
+                                label { class: "inline-flex items-center gap-2 text-[12px] text-beet-text-secondary cursor-pointer",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: create_guests_control(),
+                                        class: "accent-beet-leaf-solid cursor-pointer",
+                                        onchange: move |evt| create_guests_control.set(evt.checked()),
+                                    }
+                                    span { "Guests can control playback" }
+                                }
+                            }
+                        }
+
+                        // Join by 6-char code
+                        div { class: "space-y-1.5",
+                            p { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                                "Join by Code"
+                            }
+                            div { class: "flex items-center gap-2",
+                                input {
+                                    r#type: "text",
+                                    value: "{join_code}",
+                                    placeholder: "Enter 6-char code (e.g. ABC234)",
+                                    disabled: !has_server || offline_only,
+                                    class: "flex-1 h-9 px-3 rounded-[8px] bg-beet-surface border border-beet-border-default text-[13px] text-beet-text-primary placeholder:text-beet-text-disabled focus:border-beet-leaf-solid outline-none disabled:opacity-50",
+                                    oninput: move |evt| join_code.set(evt.value().to_ascii_uppercase()),
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: !has_server || offline_only || join_code().trim().is_empty(),
+                                    class: "h-9 px-4 rounded-[8px] bg-beet-surface-high border border-beet-border-default text-[12px] font-semibold text-beet-text-primary hover:bg-beet-surface-highest disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0",
+                                    onclick: move |_| {
+                                        studio.join_jam_room(player, join_code());
+                                    },
+                                    "Join"
+                                }
+                            }
+                        }
+
+                        // Active Household Jams
+                        div { class: "space-y-2",
+                            div { class: "flex items-center justify-between gap-2",
+                                p { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                                    "Active Household Jams ({active_jams.len()})"
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: !has_server || offline_only,
+                                    class: "inline-flex items-center gap-1 text-[11px] text-beet-text-secondary hover:text-beet-text-primary disabled:opacity-40 cursor-pointer",
+                                    onclick: move |_| studio.refresh_active_jams(),
+                                    IconRefreshCw { size: 12 }
+                                    span { "Refresh" }
+                                }
+                            }
+
+                            if active_jams.is_empty() {
+                                div { class: "rounded-[10px] bg-beet-surface border border-beet-border-subtle p-4 text-center text-[12px] text-beet-text-tertiary",
+                                    "No public household Jams running right now."
+                                }
+                            } else {
+                                div { class: "space-y-1.5 max-h-56 overflow-y-auto studio-scrollbar",
+                                    for summary in active_jams.iter() {
+                                        {
+                                            let code_join = summary.code.clone();
+                                            let now_playing_label = match (
+                                                summary.current_track_title.as_deref(),
+                                                summary.current_track_artist.as_deref(),
+                                            ) {
+                                                (Some(t), Some(a)) => format!("{t} · {a}"),
+                                                (Some(t), None) => t.to_string(),
+                                                _ => "Waiting for tracks".to_string(),
+                                            };
+                                            rsx! {
+                                                div {
+                                                    key: "active-jam-{summary.room_id}",
+                                                    class: "flex items-center justify-between gap-3 px-3 py-2.5 rounded-[10px] bg-beet-surface border border-beet-border-subtle",
+                                                    div { class: "min-w-0 flex-1",
+                                                        div { class: "flex items-center gap-2",
+                                                            span { class: "text-[13px] font-semibold text-beet-text-primary truncate",
+                                                                "{summary.host_username}'s Jam"
+                                                            }
+                                                            span { class: "tabular-nums-mono text-[10px] px-1.5 py-0.5 rounded-[6px] bg-beet-surface-high text-beet-text-secondary",
+                                                                "{summary.code}"
+                                                            }
+                                                            span { class: "text-[11px] text-beet-text-tertiary",
+                                                                "{summary.member_count} listening"
+                                                            }
+                                                        }
+                                                        p { class: "text-[11px] text-beet-text-secondary truncate mt-0.5",
+                                                            "{now_playing_label}"
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: !has_server || offline_only,
+                                                        class: "h-8 px-3 rounded-[8px] bg-beet-leaf-solid text-beet-leaf-ink text-[12px] font-semibold hover:brightness-105 disabled:opacity-40 cursor-pointer shrink-0",
+                                                        onclick: move |_| studio.join_jam_room(player, code_join.clone()),
+                                                        "Join"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[component]

@@ -123,6 +123,7 @@ pub fn LibraryView() -> Element {
     let mut studio = use_desktop_studio();
     let player = use_player();
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
 
     let mut active_tab = use_signal(move || {
         if studio.selected_album_id.peek().is_some() {
@@ -694,6 +695,7 @@ pub fn LibraryView() -> Element {
                                                         let t_share = track.clone();
                                                         let t_inspect = track.clone();
                                                         let t_add_pl = track.clone();
+                                                        let t_jam = track.clone();
                                                         let can_add_playlist = !track.is_discovery;
                                                         let remove_pid = pl_id.clone();
                                                         let remove_tid = track.id.clone();
@@ -735,6 +737,7 @@ pub fn LibraryView() -> Element {
                                                                         on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                         on_share: move |_| studio.open_share_track(&t_share),
                                                                         on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                        on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                     }
                                                                 }
                                                                 if can_add_playlist {
@@ -945,6 +948,7 @@ pub fn LibraryView() -> Element {
                                                         let t_share = track.clone();
                                                         let t_inspect = track.clone();
                                                         let t_pl = track.clone();
+                                                        let t_jam = track.clone();
                                                         let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                                         let row_state = if offline_only && !track.is_offline_cached {
                                                             TrackRowState::OfflineUnavailable
@@ -983,6 +987,7 @@ pub fn LibraryView() -> Element {
                                                                         on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                         on_share: move |_| studio.open_share_track(&t_share),
                                                                         on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                        on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                     }
                                                                 }
                                                                 button {
@@ -1235,6 +1240,7 @@ pub fn LibraryView() -> Element {
                                                             let t_share = track.clone();
                                                             let t_inspect = track.clone();
                                                             let t_pl = track.clone();
+                                                            let t_jam = track.clone();
                                                             let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                                             let row_state = if offline_only && !track.is_offline_cached {
                                                                 TrackRowState::OfflineUnavailable
@@ -1272,6 +1278,7 @@ pub fn LibraryView() -> Element {
                                                                             on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                             on_share: move |_| studio.open_share_track(&t_share),
                                                                             on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                            on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                         }
                                                                     }
                                                                     button {
@@ -1598,6 +1605,7 @@ pub fn LibraryView() -> Element {
                                                 let t_pl_menu = track.clone();
                                                 let t_next = track.clone();
                                                 let t_queue = track.clone();
+                                                let t_jam = track.clone();
                                                 let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                                 let row_state = if offline_only && !track.is_offline_cached {
                                                     TrackRowState::OfflineUnavailable
@@ -1657,6 +1665,7 @@ pub fn LibraryView() -> Element {
                                                                 on_share: move |_| studio.open_share_track(&t_share),
                                                                 on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
                                                                 on_add_to_playlist: move |_| studio.open_add_to_playlist(t_pl_menu.clone()),
+                                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                             }
                                                         }
                                                         button {

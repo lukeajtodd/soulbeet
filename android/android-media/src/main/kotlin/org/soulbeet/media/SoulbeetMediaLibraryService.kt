@@ -376,9 +376,38 @@ internal object MediaLibraryResolver {
         }.getOrDefault(emptySet())
         var cachedDiscoveryTracks: List<FfiDiscoveryTrack>? = null
 
+        val resolvedItems = mutableListOf<MediaItem>()
+
+        fun flushTracks(resolvedTracks: MutableList<Pair<FfiTrack, String?>>) {
+            if (resolvedTracks.isEmpty()) return
+            for ((track, label) in resolvedTracks) {
+                resolvedItems.add(
+                    AutoBrowseTree.mapTrack(
+                        track = track,
+                        artAuthority = artAuthority,
+                        isOfflineCached = offlineIds.contains(track.id),
+                        mediaUri = SoulbeetDataSourceFactory.trackUri(track.id),
+                        sourceLabel = label,
+                        isArtCached = AutoBrowseTree.isArtLocallyCached(core, track.coverArtId),
+                    ),
+                )
+            }
+            resolvedTracks.clear()
+        }
+
         val resolvedTracks = mutableListOf<Pair<FfiTrack, String?>>()
 
         for (item in requestedItems) {
+            val reqUri = item.requestMetadata.mediaUri ?: item.localConfiguration?.uri
+            if (reqUri != null &&
+                reqUri.scheme == SoulbeetDataSourceFactory.SCHEME_SOULBEET &&
+                reqUri.authority == SoulbeetDataSourceFactory.HOST_JAM
+            ) {
+                flushTracks(resolvedTracks)
+                resolvedItems.add(item.buildUpon().setUri(reqUri).build())
+                continue
+            }
+
             val searchQuery = item.requestMetadata.searchQuery?.trim()
             if (!searchQuery.isNullOrBlank()) {
                 val voiceMatch = runCatching { core.voiceSearch(searchQuery) }.getOrNull()
@@ -442,21 +471,20 @@ internal object MediaLibraryResolver {
                         }
                         val label = item.mediaMetadata.extras?.getString(AutoBrowseTree.EXTRA_SOURCE_LABEL)
                         resolvedTracks.add(effectiveTrack to label)
+                    } else if (!item.mediaMetadata.title.isNullOrBlank()) {
+                        flushTracks(resolvedTracks)
+                        resolvedItems.add(
+                            item.buildUpon()
+                                .setUri(SoulbeetDataSourceFactory.trackUri(trackId))
+                                .build(),
+                        )
                     }
                 }
             }
         }
 
-        return resolvedTracks.map { (track, label) ->
-            AutoBrowseTree.mapTrack(
-                track = track,
-                artAuthority = artAuthority,
-                isOfflineCached = offlineIds.contains(track.id),
-                mediaUri = SoulbeetDataSourceFactory.trackUri(track.id),
-                sourceLabel = label,
-                isArtCached = AutoBrowseTree.isArtLocallyCached(core, track.coverArtId),
-            )
-        }
+        flushTracks(resolvedTracks)
+        return resolvedItems
     }
 
     /**
@@ -1214,8 +1242,13 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             }
         }
 
+        val isJamStream = mediaItem.localConfiguration?.uri?.let { uri ->
+            uri.scheme == SoulbeetDataSourceFactory.SCHEME_SOULBEET &&
+                uri.authority == SoulbeetDataSourceFactory.HOST_JAM
+        } ?: false
+
         trackRefreshJob = serviceScope.launch(Dispatchers.IO) {
-            val freshTrack = runCatching { core.getTrack(baseContext.trackId) }.getOrNull()
+            val freshTrack = if (isJamStream) null else runCatching { core.getTrack(baseContext.trackId) }.getOrNull()
             if (freshTrack != null) {
                 val refreshedContext = MediaLibraryResolver.refreshTrackActionContext(
                     core = core,
@@ -1241,18 +1274,20 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                 }
             }
 
-            runCatching {
-                PlaybackSessionStore.saveSession(
-                    core = core,
-                    queueTrackIds = queueIds,
-                    currentIndex = currentIdx,
-                    positionMs = positionMs,
-                    isPlaying = isPlaying,
-                    sourceLabel = sourceLabel,
-                )
+            if (!isJamStream) {
+                runCatching {
+                    PlaybackSessionStore.saveSession(
+                        core = core,
+                        queueTrackIds = queueIds,
+                        currentIndex = currentIdx,
+                        positionMs = positionMs,
+                        isPlaying = isPlaying,
+                        sourceLabel = sourceLabel,
+                    )
+                }
             }
 
-            if (!core.isOfflineOnly()) {
+            if (!core.isOfflineOnly() && !isJamStream) {
                 if (upcomingCoverArtIds.isNotEmpty()) {
                     prefetchCoverArtAsync(core, upcomingCoverArtIds)
                 }

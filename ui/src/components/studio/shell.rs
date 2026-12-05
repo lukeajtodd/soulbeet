@@ -504,6 +504,8 @@ pub fn StudioTopBar(
     #[props(default)] needs_attention_count: usize,
     #[props(default)] culture_badge: Option<String>,
     #[props(default)] hide_search_bar: bool,
+    #[props(default)] on_open_jam: Option<EventHandler<()>>,
+    #[props(default)] jam_member_count: Option<usize>,
 ) -> Element {
     let settings_active = active == StudioNavSection::Settings;
 
@@ -567,6 +569,31 @@ pub fn StudioTopBar(
                             on_toggle: move |next| on_toggle_offline.call(next),
                             compact: true,
                             height_class: Some("min-h-[44px] h-[44px]".to_string()),
+                        }
+                    }
+                }
+
+                if let Some(jam_cb) = on_open_jam {
+                    button {
+                        r#type: "button",
+                        aria_label: "Soulbeet Jam",
+                        title: if let Some(count) = jam_member_count {
+                            format!("Active Jam ({count} listening)")
+                        } else {
+                            "Start or join a Jam".to_string()
+                        },
+                        class: if jam_member_count.is_some() {
+                            "inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-3 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/40 hover:brightness-110 text-beet-leaf-text tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-colors shrink-0"
+                        } else {
+                            "inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-3 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high text-[12px] font-medium cursor-pointer transition-colors shrink-0"
+                        },
+                        onclick: move |_| jam_cb.call(()),
+                        if let Some(count) = jam_member_count {
+                            span { class: "w-2 h-2 rounded-full bg-beet-leaf-solid animate-pulse shrink-0" }
+                            span { "Jam · {count}" }
+                        } else {
+                            IconRadio { size: 14 }
+                            span { class: "hidden sm:inline", "Jam" }
                         }
                     }
                 }

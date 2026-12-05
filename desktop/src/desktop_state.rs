@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,14 @@ use shared::download::{
     AcquireAndPlayEvent, AcquireAndPlayInitialStatus, AcquireAndPlayRequest,
     AcquireAndPlayResponse, AcquireAndPlayStage, ImportChoice, MatchChoices,
 };
+use shared::jam::{
+    JamClientMessage, JamPlaybackAction, JamRoomSnapshot, JamSummary,
+};
 use shared::navidrome::{DiscoveryProgress, GenerationStatus, ProfilePhase};
-use shared::recommendation::{ContextualMixSummary, CultureSteering, SteerSeasonalPackRequest};
+use shared::recommendation::{
+    Candidate, ContextualMixSummary, CultureSteering, SeedRadioRequest, SeedRadioResponse,
+    SeedRadioTrack, SteerSeasonalPackRequest,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 use ui::{
     classify_guard_mode, classify_local_playlist_category, discovery_days_remaining,
@@ -1596,10 +1602,22 @@ pub struct DesktopStudio {
     pub acquiring_tracks: Signal<HashMap<String, AcquireStageBadge>>,
     pub active_acquire_requests: Signal<HashMap<String, (String, RemoteCatalogTrack)>>,
     pub pending_acquire_events: Signal<PendingAcquireEventBuffer>,
+    pub radio_gen: Signal<Arc<AtomicU64>>,
+    pub radio_acquire_requests: Signal<HashSet<String>>,
     pub downloading_albums: Signal<HashMap<String, RemoteAlbumDownloadState>>,
     pub transfers_snapshot: Signal<TransferSnapshot>,
     pub connect_devices: Signal<Vec<ConnectDevice>>,
     pub connect_status: Signal<ui::ConnectHubStatus>,
+    pub active_jams: Signal<Vec<JamSummary>>,
+    pub jam_room: Signal<Option<JamRoomSnapshot>>,
+    pub jam_listening_locally: Signal<bool>,
+    pub jam_modal_open: Signal<bool>,
+    pub jam_status_error: Signal<Option<String>>,
+    pub jam_gen: Signal<Arc<AtomicU64>>,
+    pub jam_outbound_tx: Signal<Option<mpsc::UnboundedSender<JamClientMessage>>>,
+    pub jam_clock_offset_ms: Signal<Arc<AtomicI64>>,
+    pub jam_playback_active: Signal<bool>,
+    pub jam_loaded_key: Signal<Arc<Mutex<Option<(String, String, String)>>>>,
     pub lyrics: Signal<Vec<TrackLyrics>>,
     pub lyrics_loading: Signal<bool>,
     pub lyrics_error: Signal<Option<String>>,
@@ -2245,6 +2263,10 @@ impl DesktopStudio {
     /// Resolves the next upcoming track in the queue (matching `shuffle` and `repeat` identically)
     /// and preloads it into `libmpv` for zero-gap transitions.
     pub fn schedule_gapless_prefetch(&self, player: PlayerContext) {
+        if self.jam_room.peek().is_some() && !self.is_jam_host_peek() {
+            self.send_mpv(MpvCommand::ClearPrefetch);
+            return;
+        }
         let Some(core) = self.core.peek().clone() else {
             return;
         };
@@ -2266,10 +2288,36 @@ impl DesktopStudio {
         let queue_ids: Vec<String> = st.queue.iter().map(|t| t.id.clone()).collect();
         let mpv_tx = self.mpv_cmd_tx.peek().clone();
         let offline_only = core.is_offline_only();
+        let jam_prefetch = if *self.jam_playback_active.peek() {
+            self.jam_room
+                .peek()
+                .as_ref()
+                .and_then(|r| next_track.as_ref().and_then(|nt| r.queue.iter().find(|q| q.song_id == nt.id).map(|q| (r.room_id.clone(), q.clone()))))
+        } else {
+            None
+        };
+        let cfg = self.config.peek().clone();
 
         spawn(async move {
             if let Some(tx) = mpv_tx {
-                if let Some(track) = next_track {
+                if let Some((room_id, jam_item)) = jam_prefetch {
+                    match crate::jam::resolve_jam_mpv_source(
+                        Some(&core),
+                        &cfg,
+                        &room_id,
+                        &jam_item,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(mpv_src) => {
+                            let _ = tx.try_send(MpvCommand::PrefetchNext { source: mpv_src });
+                        }
+                        Err(_) => {
+                            let _ = tx.try_send(MpvCommand::ClearPrefetch);
+                        }
+                    }
+                } else if let Some(track) = next_track {
                     match core
                         .resolve_playback_source(&track.id, &AudioQualityProfile::LosslessFlac)
                         .await
@@ -2347,6 +2395,19 @@ impl DesktopStudio {
             }
         };
 
+        let cfg_now = self.config.peek().clone();
+        let jam_source_item = if *self.jam_playback_active.peek() {
+            self.jam_room.peek().as_ref().and_then(|r| {
+                r.queue
+                    .get(cur_idx)
+                    .filter(|item| item.song_id == track.id)
+                    .or_else(|| r.queue.iter().find(|item| item.song_id == track.id))
+                    .map(|item| (r.room_id.clone(), item.clone()))
+            })
+        } else {
+            None
+        };
+
         spawn(async move {
             if let Some(np) = now_playing {
                 let _ = core.enqueue_mutation(np).await;
@@ -2363,15 +2424,27 @@ impl DesktopStudio {
                 })
                 .await;
 
-            match core
-                .resolve_playback_source(&track.id, &AudioQualityProfile::LosslessFlac)
+            let resolved_mpv = if let Some((room_id, jam_item)) = jam_source_item {
+                crate::jam::resolve_jam_mpv_source(
+                    Some(&core),
+                    &cfg_now,
+                    &room_id,
+                    &jam_item,
+                    false,
+                )
                 .await
-            {
-                Ok(source) => {
+            } else {
+                core.resolve_playback_source(&track.id, &AudioQualityProfile::LosslessFlac)
+                    .await
+                    .map(playback_source_to_mpv)
+                    .map_err(|e| e.to_string())
+            };
+
+            match resolved_mpv {
+                Ok(mpv_src) => {
                     if load_gen_arc.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    let mpv_src = playback_source_to_mpv(source);
                     if let Some(tx) = mpv_tx {
                         let _ = tx.try_send(MpvCommand::LoadTrack {
                             source: mpv_src,
@@ -2426,6 +2499,85 @@ impl DesktopStudio {
 
     /// Central handler for `PlayerCommand` dispatched by any shared Studio UI component.
     pub fn handle_player_command(&mut self, mut player: PlayerContext, cmd: PlayerCommand) {
+        // Intercept transport controls while participating in an active Soulbeet Jam.
+        let jam_room_snap = self.jam_room.peek().clone();
+        if let Some(room) = jam_room_snap {
+            let is_host = self.is_jam_host_for(&room);
+            let listening_locally = *self.jam_listening_locally.peek();
+            if !is_host {
+                match &cmd {
+                    PlayerCommand::TogglePlayPause => {
+                        if room.guests_can_control {
+                            self.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::TogglePlay,
+                            });
+                        } else {
+                            self.status_toast
+                                .set(Some("Host has restricted Jam playback controls.".into()));
+                        }
+                        return;
+                    }
+                    PlayerCommand::Next => {
+                        if room.guests_can_control {
+                            self.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::Next,
+                            });
+                        } else {
+                            self.status_toast
+                                .set(Some("Host has restricted Jam playback controls.".into()));
+                        }
+                        return;
+                    }
+                    PlayerCommand::Previous => {
+                        if room.guests_can_control {
+                            self.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::Previous,
+                            });
+                        } else {
+                            self.status_toast
+                                .set(Some("Host has restricted Jam playback controls.".into()));
+                        }
+                        return;
+                    }
+                    PlayerCommand::Seek(secs) => {
+                        if room.guests_can_control {
+                            let pos_ms = (*secs * 1000.0).max(0.0) as u64;
+                            self.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::Seek { position_ms: pos_ms },
+                            });
+                        } else {
+                            self.status_toast
+                                .set(Some("Host has restricted Jam playback controls.".into()));
+                        }
+                        return;
+                    }
+                    PlayerCommand::TrackEnded if listening_locally => {
+                        // In Listen Together mode, wait for Host's next PlaybackUpdated rather than
+                        // advancing independently.
+                        self.send_mpv(MpvCommand::Pause);
+                        player.state_signal().write().status = PlaybackStatus::Paused;
+                        self.push_mini_snapshot(player);
+                        return;
+                    }
+                    PlayerCommand::PlayTrack(_)
+                    | PlayerCommand::PlayQueue { .. }
+                    | PlayerCommand::LoadQueue { .. }
+                        if listening_locally =>
+                    {
+                        self.jam_set_listening_locally(player, false);
+                    }
+                    _ => {}
+                }
+            } else if matches!(
+                cmd,
+                PlayerCommand::PlayTrack(_)
+                    | PlayerCommand::PlayQueue { .. }
+                    | PlayerCommand::LoadQueue { .. }
+            ) {
+                self.jam_playback_active.set(false);
+            }
+        }
+
         let (prev_track_id, prev_queue_index, prev_status) = {
             let st_sig = player.state_signal();
             let st = st_sig.peek();
@@ -2607,6 +2759,19 @@ impl DesktopStudio {
         if publish_connect_now {
             self.publish_connect_snapshot(player);
         }
+        if *self.jam_playback_active.peek()
+            && self.is_jam_host_peek()
+            && matches!(
+                cmd,
+                PlayerCommand::TogglePlayPause
+                    | PlayerCommand::Next
+                    | PlayerCommand::TrackEnded
+                    | PlayerCommand::Previous
+                    | PlayerCommand::Seek(_)
+            )
+        {
+            self.push_jam_host_state_sync(player);
+        }
     }
 
     /// Handles a seamless gapless transition emitted by `libmpv` without re-issuing `LoadTrack`.
@@ -2685,6 +2850,9 @@ impl DesktopStudio {
 
         self.push_mini_snapshot(player);
         self.publish_connect_snapshot(player);
+        if *self.jam_playback_active.peek() && self.is_jam_host_peek() {
+            self.push_jam_host_state_sync(player);
+        }
     }
 
     pub fn apply_offline_only(&mut self, enabled: bool, player: PlayerContext) {
@@ -2697,7 +2865,10 @@ impl DesktopStudio {
         self.bump_library();
 
         if enabled {
-            // Immediately sever Connect & Transfers WS and cancel reconnect supervisor loops.
+            // Immediately sever Connect, Transfers & Jam WS and cancel background loops.
+            self.radio_gen.peek().fetch_add(1, Ordering::SeqCst);
+            self.radio_acquire_requests.write().clear();
+            self.clear_jam_session();
             self.connect_gen.peek().fetch_add(1, Ordering::SeqCst);
             self.transfers_gen.peek().fetch_add(1, Ordering::SeqCst);
             self.transfers_supervisor_running
@@ -3791,7 +3962,294 @@ impl DesktopStudio {
     }
 
     pub fn start_local_radio(&mut self, player: PlayerContext, seed: PlayerTrack) {
-        let Some(core) = self.core.peek().clone() else {
+        let my_radio_gen = self.radio_gen.peek().fetch_add(1, Ordering::SeqCst) + 1;
+        let radio_gen_arc = self.radio_gen.peek().clone();
+        self.radio_acquire_requests.write().clear();
+
+        let cfg = self.config.peek().clone();
+        let core_opt = self.core.peek().clone();
+        let base_opt = cfg
+            .soulbeet_base_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .filter(|_| {
+                !cfg.offline_only && !core_opt.as_ref().is_some_and(|c| c.is_offline_only())
+            });
+
+        let Some(base) = base_opt else {
+            self.start_local_library_radio(core_opt, player, seed);
+            return;
+        };
+
+        let auth = cfg.soulbeet_auth();
+        let client = self.http_client();
+        let mut studio = *self;
+
+        spawn(async move {
+            let url = format!("{}/api/radio/start", base.trim_end_matches('/'));
+            let payload = SeedRadioRequest {
+                seed_song_id: (!seed.id.trim().is_empty()).then(|| seed.id.clone()),
+                seed_artist: (!seed.artist.trim().is_empty()).then(|| seed.artist.clone()),
+                seed_track: (!seed.title.trim().is_empty()).then(|| seed.title.clone()),
+                seed_artist_mbid: None,
+                limit: Some(25),
+            };
+            let mut req = client
+                .post(&url)
+                .json(&serde_json::json!({ "req": payload }));
+            if let Some(ref a) = auth {
+                let (k, v) = a.header_name_and_value();
+                req = req.header(k, v);
+            }
+
+            let resp = match req.send().await {
+                Ok(r) if r.status().is_success() => match r.json::<SeedRadioResponse>().await {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::warn!("Invalid SeedRadioResponse from /api/radio/start: {err}");
+                        if radio_gen_arc.load(Ordering::SeqCst) == my_radio_gen {
+                            studio.start_local_library_radio(core_opt, player, seed);
+                        }
+                        return;
+                    }
+                },
+                Ok(r) => {
+                    tracing::warn!(
+                        "Seed radio endpoint returned HTTP {}; falling back to local radio",
+                        r.status().as_u16()
+                    );
+                    if radio_gen_arc.load(Ordering::SeqCst) == my_radio_gen {
+                        studio.start_local_library_radio(core_opt, player, seed);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!("Seed radio request failed ({err}); falling back to local radio");
+                    if radio_gen_arc.load(Ordering::SeqCst) == my_radio_gen {
+                        studio.start_local_library_radio(core_opt, player, seed);
+                    }
+                    return;
+                }
+            };
+
+            if radio_gen_arc.load(Ordering::SeqCst) != my_radio_gen {
+                return;
+            }
+
+            if resp.owned_tracks.is_empty() && resp.prefetch_candidates.is_empty() {
+                studio.start_local_library_radio(core_opt, player, seed);
+                return;
+            }
+
+            let owned_count = resp.owned_tracks.len();
+            let prefetch_candidates: Vec<Candidate> =
+                resp.prefetch_candidates.into_iter().take(8).collect();
+            let disc_count = prefetch_candidates.len();
+
+            let queue = build_seed_radio_queue(
+                core_opt.as_deref(),
+                resp.owned_tracks,
+                &seed,
+            )
+            .await;
+
+            if radio_gen_arc.load(Ordering::SeqCst) != my_radio_gen {
+                return;
+            }
+
+            let mut session_ids: HashSet<String> = queue.iter().map(|t| t.id.clone()).collect();
+            player.play_queue(queue, 0);
+            studio.status_toast.set(Some(format!(
+                "Track Radio: {owned_count} library + {disc_count} discovery tracks"
+            )));
+
+            if prefetch_candidates.is_empty() {
+                return;
+            }
+
+            if let Some(ref core) = core_opt {
+                if !studio
+                    .transfers_supervisor_running
+                    .peek()
+                    .load(Ordering::SeqCst)
+                    && !core.is_offline_only()
+                {
+                    studio.start_supervised_transfers(core.clone(), player);
+                }
+            }
+
+            let mut ev_rx = core_opt
+                .as_ref()
+                .map(|c| c.transfers_client().subscribe_events());
+            let mut next_insert_at: usize = 2;
+
+            for (idx, cand) in prefetch_candidates.into_iter().enumerate() {
+                if is_radio_session_cancelled(
+                    &studio,
+                    player,
+                    &radio_gen_arc,
+                    my_radio_gen,
+                    &session_ids,
+                ) {
+                    break;
+                }
+
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    if is_radio_session_cancelled(
+                        &studio,
+                        player,
+                        &radio_gen_arc,
+                        my_radio_gen,
+                        &session_ids,
+                    ) {
+                        break;
+                    }
+                }
+
+                let acq_url = format!("{}/api/acquire-and-play", base.trim_end_matches('/'));
+                let acq_payload = AcquireAndPlayRequest {
+                    artist: cand.artist.clone(),
+                    title: cand.track.clone(),
+                    album: cand.album.clone().filter(|a| !a.trim().is_empty()),
+                    recording_mbid: cand.mbid.clone().filter(|m| !m.trim().is_empty()),
+                    release_mbid: None,
+                    duration_s: None,
+                    prefer_fast: true,
+                };
+                let mut acq_req = client
+                    .post(&acq_url)
+                    .json(&serde_json::json!({ "req": acq_payload }));
+                if let Some(ref a) = auth {
+                    let (k, v) = a.header_name_and_value();
+                    acq_req = acq_req.header(k, v);
+                }
+
+                let acq_resp = match acq_req.send().await {
+                    Ok(r) if r.status().is_success() => {
+                        match r.json::<AcquireAndPlayResponse>().await {
+                            Ok(parsed) => parsed,
+                            Err(_) => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+
+                let ready_meta: Option<(Option<String>, Option<String>)> = match acq_resp.status {
+                    AcquireAndPlayInitialStatus::AlreadyOwned {
+                        navidrome_song_id,
+                        codec,
+                        ..
+                    } => Some((Some(navidrome_song_id), codec)),
+                    AcquireAndPlayInitialStatus::Started { .. } => {
+                        let req_id = acq_resp.request_id.clone();
+                        studio.radio_acquire_requests.write().insert(req_id.clone());
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+                        let mut outcome = None;
+                        if let Some(ref mut rx) = ev_rx {
+                            loop {
+                                if is_radio_session_cancelled(
+                                    &studio,
+                                    player,
+                                    &radio_gen_arc,
+                                    my_radio_gen,
+                                    &session_ids,
+                                ) || tokio::time::Instant::now() >= deadline
+                                {
+                                    break;
+                                }
+                                let wait_for = (deadline - tokio::time::Instant::now())
+                                    .min(Duration::from_secs(2));
+                                match tokio::time::timeout(wait_for, rx.recv()).await {
+                                    Ok(Ok(TransferEvent::AcquireAndPlay(ev)))
+                                        if ev.request_id == req_id =>
+                                    {
+                                        match ev.stage {
+                                            AcquireAndPlayStage::Ready {
+                                                navidrome_song_id,
+                                                codec,
+                                                ..
+                                            } => {
+                                                outcome = Some((navidrome_song_id, codec));
+                                                break;
+                                            }
+                                            AcquireAndPlayStage::Failed { .. }
+                                            | AcquireAndPlayStage::NeedsManualChoice { .. } => {
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                                    Ok(_) | Err(_) => {}
+                                }
+                            }
+                        }
+                        studio.radio_acquire_requests.write().remove(&req_id);
+                        outcome
+                    }
+                };
+
+                let Some((song_id_opt, codec_opt)) = ready_meta else {
+                    continue;
+                };
+
+                if is_radio_session_cancelled(
+                    &studio,
+                    player,
+                    &radio_gen_arc,
+                    my_radio_gen,
+                    &session_ids,
+                ) {
+                    break;
+                }
+
+                let Some(mut pt) = resolve_acquired_radio_track(
+                    core_opt.as_deref(),
+                    &cand,
+                    song_id_opt.as_deref(),
+                    codec_opt,
+                )
+                .await
+                else {
+                    continue;
+                };
+
+                if pt.id.is_empty() || session_ids.contains(&pt.id) {
+                    continue;
+                }
+
+                // Mark acquired discovery tracks so Keep/Drop triage works immediately in the queue.
+                pt.is_discovery = true;
+                if pt.reason_label.is_none() {
+                    pt.reason_label = Some(
+                        cand.reason
+                            .as_ref()
+                            .map(ui::format_candidate_reason)
+                            .unwrap_or_else(|| "Track Radio Discovery".to_string()),
+                    );
+                }
+
+                let cur_idx = player.queue_index().unwrap_or(0);
+                let q_len = player.queue_len();
+                let insert_idx = next_insert_at.max(cur_idx + 1).min(q_len);
+                let inserted_id = pt.id.clone();
+                player.insert_track_at(insert_idx, pt);
+                session_ids.insert(inserted_id);
+                next_insert_at = insert_idx + 3;
+                studio.schedule_gapless_prefetch(player);
+                studio.push_mini_snapshot(player);
+            }
+        });
+    }
+
+    fn start_local_library_radio(
+        &mut self,
+        core_opt: Option<Arc<SoulbeetCore>>,
+        player: PlayerContext,
+        seed: PlayerTrack,
+    ) {
+        let Some(core) = core_opt else {
             return;
         };
         let offline_only = core.is_offline_only();
@@ -3816,6 +4274,379 @@ impl DesktopStudio {
                 seed.title
             )));
         });
+    }
+
+    // --- Soulbeet Jams (Collaborative Multi-User Listening Rooms) ---
+
+    pub fn is_jam_host_for(&self, room: &JamRoomSnapshot) -> bool {
+        let uid = self
+            .bootstrap
+            .peek()
+            .as_ref()
+            .map(|b| b.user_id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let uname = self
+            .bootstrap
+            .peek()
+            .as_ref()
+            .map(|b| b.username.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.config
+                    .peek()
+                    .navidrome
+                    .as_ref()
+                    .map(|n| n.username.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        crate::jam::is_user_jam_host(room, uid.as_deref(), uname.as_deref())
+    }
+
+    pub fn is_jam_host_peek(&self) -> bool {
+        self.jam_room
+            .peek()
+            .as_ref()
+            .is_some_and(|room| self.is_jam_host_for(room))
+    }
+
+    pub fn send_jam_msg(&self, msg: JamClientMessage) {
+        if let Some(tx) = self.jam_outbound_tx.peek().as_ref() {
+            if let Err(err) = tx.send(msg) {
+                tracing::warn!("Failed to queue Jam WS message: {err}");
+            }
+        }
+    }
+
+    pub fn push_jam_host_state_sync(&self, player: PlayerContext) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            return;
+        };
+        if !self.is_jam_host_for(&room) || !*self.jam_playback_active.peek() {
+            return;
+        }
+        let st = player.state_signal().peek().clone();
+        let current_index = st.queue_index.unwrap_or(0);
+        let is_playing = st.status.is_active();
+        let position_ms = (*player.position_signal().peek() * 1000.0).max(0.0) as u64;
+        self.send_jam_msg(JamClientMessage::HostStateSync {
+            current_index,
+            is_playing,
+            position_ms,
+        });
+    }
+
+    pub fn clear_jam_session(&mut self) {
+        self.jam_gen.peek().fetch_add(1, Ordering::SeqCst);
+        self.jam_outbound_tx.set(None);
+        self.jam_room.set(None);
+        self.jam_listening_locally.set(false);
+        self.jam_playback_active.set(false);
+        self.jam_status_error.set(None);
+        self.jam_clock_offset_ms.peek().store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.jam_loaded_key.peek().lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn refresh_active_jams(&mut self) {
+        let cfg = self.config.peek().clone();
+        if cfg.offline_only {
+            self.active_jams.set(Vec::new());
+            return;
+        }
+        let Some(base) = cfg.soulbeet_base_url.clone().filter(|u| !u.trim().is_empty()) else {
+            self.active_jams.set(Vec::new());
+            return;
+        };
+        let auth = cfg.soulbeet_auth();
+        let client = self.http_client();
+        let mut studio = *self;
+        spawn(async move {
+            match crate::jam::list_active_jams(&client, &base, auth.as_ref()).await {
+                Ok(list) => {
+                    studio.active_jams.set(list);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(err));
+                }
+            }
+        });
+    }
+
+    pub fn open_jam_modal(&mut self) {
+        self.jam_modal_open.set(true);
+        self.jam_status_error.set(None);
+        self.refresh_active_jams();
+    }
+
+    pub fn start_jam(
+        &mut self,
+        player: PlayerContext,
+        is_public: bool,
+        guests_can_control: bool,
+    ) {
+        let cfg = self.config.peek().clone();
+        if cfg.offline_only {
+            self.jam_status_error
+                .set(Some("Disable Offline Only mode to start a Jam.".into()));
+            return;
+        }
+        let Some(base) = cfg.soulbeet_base_url.clone().filter(|u| !u.trim().is_empty()) else {
+            self.jam_status_error
+                .set(Some("Connect a Soulbeet server in Settings first.".into()));
+            return;
+        };
+        let auth = cfg.soulbeet_auth();
+        let client = self.http_client();
+        let mut studio = *self;
+        studio.jam_status_error.set(None);
+
+        spawn(async move {
+            if studio.bootstrap.peek().is_none() {
+                if let Ok(Some(boot)) = verify_desktop_config(&cfg).await {
+                    studio.bootstrap.set(Some(boot));
+                }
+            }
+            match crate::jam::create_jam(&client, &base, auth.as_ref(), is_public, guests_can_control)
+                .await
+            {
+                Ok(snapshot) => {
+                    let room_id = snapshot.room_id.clone();
+                    let code = snapshot.code.clone();
+                    studio.jam_listening_locally.set(false);
+                    studio.jam_playback_active.set(false);
+                    studio.jam_room.set(Some(snapshot));
+                    studio
+                        .status_toast
+                        .set(Some(format!("Started Jam ({code})")));
+                    crate::jam::start_jam_ws(studio, player, room_id);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(err));
+                }
+            }
+        });
+    }
+
+    pub fn join_jam_room(&mut self, player: PlayerContext, code: String) {
+        let cfg = self.config.peek().clone();
+        if cfg.offline_only {
+            self.jam_status_error
+                .set(Some("Disable Offline Only mode to join a Jam.".into()));
+            return;
+        }
+        let Some(base) = cfg.soulbeet_base_url.clone().filter(|u| !u.trim().is_empty()) else {
+            self.jam_status_error
+                .set(Some("Connect a Soulbeet server in Settings first.".into()));
+            return;
+        };
+        let auth = cfg.soulbeet_auth();
+        let client = self.http_client();
+        let mut studio = *self;
+        studio.jam_status_error.set(None);
+
+        spawn(async move {
+            if studio.bootstrap.peek().is_none() {
+                if let Ok(Some(boot)) = verify_desktop_config(&cfg).await {
+                    studio.bootstrap.set(Some(boot));
+                }
+            }
+            match crate::jam::join_jam(&client, &base, auth.as_ref(), &code).await {
+                Ok(snapshot) => {
+                    let room_id = snapshot.room_id.clone();
+                    let room_code = snapshot.code.clone();
+                    let is_host = studio.is_jam_host_for(&snapshot);
+                    studio.jam_listening_locally.set(false);
+                    studio.jam_playback_active.set(false);
+                    if !is_host && player.is_playing() {
+                        studio.send_mpv(MpvCommand::Pause);
+                        player.state_signal().write().status = PlaybackStatus::Paused;
+                        studio.push_mini_snapshot(player);
+                    }
+                    studio.jam_room.set(Some(snapshot));
+                    studio
+                        .status_toast
+                        .set(Some(format!("Joined Jam ({room_code})")));
+                    crate::jam::start_jam_ws(studio, player, room_id);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(err));
+                }
+            }
+        });
+    }
+
+    pub fn leave_jam_room(&mut self) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            self.clear_jam_session();
+            return;
+        };
+        let cfg = self.config.peek().clone();
+        let auth = cfg.soulbeet_auth();
+        let client = self.http_client();
+        let base_opt = cfg.soulbeet_base_url.clone();
+        self.clear_jam_session();
+        let mut studio = *self;
+        spawn(async move {
+            if let Some(base) = base_opt.filter(|u| !u.trim().is_empty()) {
+                let _ = crate::jam::leave_jam(&client, &base, auth.as_ref(), &room.room_id).await;
+            }
+            studio.status_toast.set(Some("Left Jam".to_string()));
+            studio.refresh_active_jams();
+        });
+    }
+
+    pub fn end_jam_room(&mut self) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            self.clear_jam_session();
+            return;
+        };
+        let cfg = self.config.peek().clone();
+        let auth = cfg.soulbeet_auth();
+        let client = self.http_client();
+        let Some(base) = cfg.soulbeet_base_url.clone().filter(|u| !u.trim().is_empty()) else {
+            self.clear_jam_session();
+            return;
+        };
+        let mut studio = *self;
+        spawn(async move {
+            match crate::jam::end_jam(&client, &base, auth.as_ref(), &room.room_id).await {
+                Ok(()) => {
+                    studio.clear_jam_session();
+                    studio.status_toast.set(Some("Ended Jam".to_string()));
+                    studio.refresh_active_jams();
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(err));
+                }
+            }
+        });
+    }
+
+    pub fn jam_queue_track(&mut self, track: PlayerTrack) {
+        if self.jam_room.peek().is_none() {
+            self.status_toast
+                .set(Some("Join or start a Jam first.".to_string()));
+            return;
+        }
+        if track.id.trim().is_empty() {
+            self.status_toast
+                .set(Some("This track is not in a playable library yet.".to_string()));
+            return;
+        }
+        let item = crate::jam::player_track_to_jam_input(&track);
+        self.send_jam_msg(JamClientMessage::QueueAdd { item });
+        self.status_toast
+            .set(Some(format!("Queued \"{}\" in Jam", track.title)));
+    }
+
+    pub fn jam_remove_item(&mut self, item_id: String) {
+        self.send_jam_msg(JamClientMessage::QueueRemove { item_id });
+    }
+
+    pub fn jam_set_listening_locally(&mut self, player: PlayerContext, enabled: bool) {
+        self.jam_listening_locally.set(enabled);
+        self.send_jam_msg(JamClientMessage::SetListeningLocally { enabled });
+        let room_opt = self.jam_room.peek().clone();
+        if let Some(room) = room_opt {
+            let is_host = self.is_jam_host_for(&room);
+            if !is_host {
+                if enabled {
+                    let studio = *self;
+                    spawn(async move {
+                        crate::jam::sync_guest_listen_together(studio, player, &room).await;
+                    });
+                } else {
+                    if let Ok(mut guard) = self.jam_loaded_key.peek().lock() {
+                        *guard = None;
+                    }
+                    self.send_mpv(MpvCommand::Pause);
+                    player.state_signal().write().status = PlaybackStatus::Paused;
+                    self.push_mini_snapshot(player);
+                }
+            }
+        }
+    }
+
+    pub fn jam_set_guests_can_control(&mut self, enabled: bool) {
+        self.send_jam_msg(JamClientMessage::SetGuestsCanControl { enabled });
+    }
+
+    pub fn jam_jump_to(&mut self, player: PlayerContext, index: usize) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            return;
+        };
+        if index >= room.queue.len() {
+            return;
+        }
+        if self.is_jam_host_for(&room) {
+            self.jam_playback_active.set(true);
+            let studio = *self;
+            spawn(async move {
+                crate::jam::load_jam_track_into_player(
+                    studio, player, &room, index, false, None, false,
+                )
+                .await;
+                studio.send_jam_msg(JamClientMessage::HostStateSync {
+                    current_index: index,
+                    is_playing: true,
+                    position_ms: 0,
+                });
+            });
+        } else {
+            self.send_jam_msg(JamClientMessage::PlaybackControl {
+                action: JamPlaybackAction::JumpTo { index },
+            });
+        }
+    }
+
+    pub fn jam_playback_control(&mut self, player: PlayerContext, action: JamPlaybackAction) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            return;
+        };
+        if self.is_jam_host_for(&room) {
+            if !*self.jam_playback_active.peek() {
+                if matches!(action, JamPlaybackAction::Play | JamPlaybackAction::TogglePlay)
+                    && !room.queue.is_empty()
+                {
+                    let idx = room.playback.current_index.min(room.queue.len() - 1);
+                    self.jam_jump_to(player, idx);
+                }
+                return;
+            }
+            match action {
+                JamPlaybackAction::Play => {
+                    if !player.is_playing() {
+                        self.handle_player_command(player, PlayerCommand::TogglePlayPause);
+                    }
+                }
+                JamPlaybackAction::Pause => {
+                    if player.is_playing() {
+                        self.handle_player_command(player, PlayerCommand::TogglePlayPause);
+                    }
+                }
+                JamPlaybackAction::TogglePlay => {
+                    self.handle_player_command(player, PlayerCommand::TogglePlayPause);
+                }
+                JamPlaybackAction::Next => {
+                    self.handle_player_command(player, PlayerCommand::Next);
+                }
+                JamPlaybackAction::Previous => {
+                    self.handle_player_command(player, PlayerCommand::Previous);
+                }
+                JamPlaybackAction::Seek { position_ms } => {
+                    self.handle_player_command(
+                        player,
+                        PlayerCommand::Seek(position_ms as f64 / 1000.0),
+                    );
+                }
+                JamPlaybackAction::JumpTo { index } => {
+                    self.jam_jump_to(player, index);
+                }
+            }
+        } else {
+            self.send_jam_msg(JamClientMessage::PlaybackControl { action });
+        }
     }
 
     /// Calls `POST {base}/api/acquire-and-play` (`{"req": AcquireAndPlayRequest}`) to acquire
@@ -4908,6 +5739,11 @@ impl DesktopStudio {
         self.downloading_albums.write().clear();
         self.transfers_snapshot.set(TransferSnapshot::default());
         self.discovery_poll_gen.peek().fetch_add(1, Ordering::SeqCst);
+        self.radio_gen.peek().fetch_add(1, Ordering::SeqCst);
+        self.radio_acquire_requests.write().clear();
+        self.clear_jam_session();
+        self.active_jams.set(Vec::new());
+        self.jam_modal_open.set(false);
         self.discovery_generating.set(false);
         self.discovery_progress_label.set(None);
         self.discovery_progress_pct.set(None);
@@ -5493,6 +6329,9 @@ async fn handle_desktop_acquire_event(
     core: &SoulbeetCore,
     event: AcquireAndPlayEvent,
 ) {
+    if studio.radio_acquire_requests.peek().contains(&event.request_id) {
+        return;
+    }
     let tracked = studio
         .active_acquire_requests
         .peek()
@@ -5738,6 +6577,152 @@ async fn apply_connect_command(
     }
 }
 
+fn is_radio_session_cancelled(
+    studio: &DesktopStudio,
+    player: PlayerContext,
+    radio_gen_arc: &Arc<AtomicU64>,
+    my_radio_gen: u64,
+    session_ids: &HashSet<String>,
+) -> bool {
+    if radio_gen_arc.load(Ordering::SeqCst) != my_radio_gen {
+        return true;
+    }
+    let cfg = studio.config.peek();
+    if cfg.offline_only || cfg.soulbeet_base_url.is_none() {
+        return true;
+    }
+    if studio
+        .core
+        .peek()
+        .as_ref()
+        .is_some_and(|c| c.is_offline_only())
+    {
+        return true;
+    }
+    let st_sig = player.state_signal();
+    let st = st_sig.peek();
+    if st.queue.is_empty() {
+        return true;
+    }
+    if let Some(cur) = st.current_track.as_ref() {
+        if !session_ids.contains(&cur.id) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn build_seed_radio_queue(
+    core_opt: Option<&SoulbeetCore>,
+    owned_tracks: Vec<SeedRadioTrack>,
+    seed: &PlayerTrack,
+) -> Vec<PlayerTrack> {
+    if owned_tracks.is_empty() {
+        return if seed.id.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![seed.clone()]
+        };
+    }
+
+    let mut by_id: HashMap<String, LocalTrack> = HashMap::new();
+    let mut cached = HashSet::new();
+    let mut disc = HashMap::new();
+    if let Some(core) = core_opt {
+        let song_ids: Vec<String> = owned_tracks.iter().map(|t| t.song_id.clone()).collect();
+        if let Ok(rows) = client_core::db::get_tracks_by_ids(core.pool(), &song_ids).await {
+            by_id = rows.into_iter().map(|t| (t.id.clone(), t)).collect();
+        }
+        cached = load_cached_track_ids(core).await;
+        disc = load_pending_discovery_map(core).await;
+    }
+
+    owned_tracks
+        .into_iter()
+        .map(|t| {
+            let reason = ui::format_candidate_reason(&t.reason);
+            if let Some(local) = by_id.get(&t.song_id) {
+                let mut pt = local_track_to_player_track(local, &cached, &disc);
+                if pt.reason_label.is_none() {
+                    pt.reason_label = Some(reason);
+                }
+                pt
+            } else {
+                PlayerTrack {
+                    id: t.song_id.clone(),
+                    title: t.title,
+                    artist: t.artist,
+                    album: t.album,
+                    cover_art_url: desktop_cover_art_url(Some(&t.song_id)),
+                    cover_art_id: Some(t.song_id),
+                    duration_secs: t.duration,
+                    starred: t.starred,
+                    rating: t.rating.unwrap_or(0).min(5),
+                    reason_label: Some(reason),
+                    ..Default::default()
+                }
+            }
+        })
+        .collect()
+}
+
+async fn resolve_acquired_radio_track(
+    core_opt: Option<&SoulbeetCore>,
+    cand: &Candidate,
+    navidrome_song_id: Option<&str>,
+    codec: Option<String>,
+) -> Option<PlayerTrack> {
+    if let Some(core) = core_opt {
+        let _ = core.sync_now(false).await;
+        let cached = load_cached_track_ids(core).await;
+        let disc = load_pending_discovery_map(core).await;
+        if let Some(song_id) = navidrome_song_id {
+            if let Ok(Some(local)) = core.get_track(song_id).await {
+                let mut pt = local_track_to_player_track(&local, &cached, &disc);
+                if pt.codec_badge.is_none() {
+                    pt.codec_badge = codec;
+                }
+                return Some(pt);
+            }
+            return Some(PlayerTrack {
+                id: song_id.to_string(),
+                title: cand.track.clone(),
+                artist: cand.artist.clone(),
+                album: cand.album.clone().filter(|a| !a.trim().is_empty()),
+                cover_art_url: desktop_cover_art_url(Some(song_id)),
+                cover_art_id: Some(song_id.to_string()),
+                codec_badge: codec,
+                is_discovery: true,
+                ..Default::default()
+            });
+        }
+
+        if let Ok(found) = core
+            .search_local(&format!("{} {}", cand.artist, cand.track), 10)
+            .await
+        {
+            if let Some(local) = found.local_tracks.into_iter().find(|t| {
+                acquired_track_matches(&t.artist_name, &t.title, &cand.artist, &cand.track)
+            }) {
+                return Some(local_track_to_player_track(&local, &cached, &disc));
+            }
+        }
+        return None;
+    }
+
+    navidrome_song_id.map(|song_id| PlayerTrack {
+        id: song_id.to_string(),
+        title: cand.track.clone(),
+        artist: cand.artist.clone(),
+        album: cand.album.clone().filter(|a| !a.trim().is_empty()),
+        cover_art_url: desktop_cover_art_url(Some(song_id)),
+        cover_art_id: Some(song_id.to_string()),
+        codec_badge: codec,
+        is_discovery: true,
+        ..Default::default()
+    })
+}
+
 fn playback_source_to_mpv(source: PlaybackSource) -> MpvPlaybackSource {
     match source {
         PlaybackSource::LocalFile { path, .. } => MpvPlaybackSource::LocalFile { path },
@@ -5817,10 +6802,22 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
     let acquiring_tracks = use_signal(HashMap::<String, AcquireStageBadge>::new);
     let active_acquire_requests = use_signal(HashMap::<String, (String, RemoteCatalogTrack)>::new);
     let pending_acquire_events = use_signal(PendingAcquireEventBuffer::default);
+    let radio_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
+    let radio_acquire_requests = use_signal(HashSet::<String>::new);
     let downloading_albums = use_signal(HashMap::<String, RemoteAlbumDownloadState>::new);
     let transfers_snapshot = use_signal(TransferSnapshot::default);
     let connect_devices = use_signal(Vec::<ConnectDevice>::new);
     let connect_status = use_signal(|| ui::ConnectHubStatus::Connecting);
+    let active_jams = use_signal(Vec::<JamSummary>::new);
+    let jam_room = use_signal(|| None::<JamRoomSnapshot>);
+    let jam_listening_locally = use_signal(|| false);
+    let jam_modal_open = use_signal(|| false);
+    let jam_status_error = use_signal(|| None::<String>);
+    let jam_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
+    let jam_outbound_tx = use_signal(|| None::<mpsc::UnboundedSender<JamClientMessage>>);
+    let jam_clock_offset_ms = use_signal(|| Arc::new(AtomicI64::new(0)));
+    let jam_playback_active = use_signal(|| false);
+    let jam_loaded_key = use_signal(|| Arc::new(Mutex::new(None::<(String, String, String)>)));
     let lyrics = use_signal(Vec::<TrackLyrics>::new);
     let lyrics_loading = use_signal(|| false);
     let lyrics_error = use_signal(|| None::<String>);
@@ -5947,10 +6944,22 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
         acquiring_tracks,
         active_acquire_requests,
         pending_acquire_events,
+        radio_gen,
+        radio_acquire_requests,
         downloading_albums,
         transfers_snapshot,
         connect_devices,
         connect_status,
+        active_jams,
+        jam_room,
+        jam_listening_locally,
+        jam_modal_open,
+        jam_status_error,
+        jam_gen,
+        jam_outbound_tx,
+        jam_clock_offset_ms,
+        jam_playback_active,
+        jam_loaded_key,
         lyrics,
         lyrics_loading,
         lyrics_error,
@@ -6085,6 +7094,28 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
                             mc.update_playback(&mapped, pos);
                         }
                         st.push_mini_snapshot(p_ctx);
+                        if matches!(
+                            mpv_st,
+                            MpvPlaybackState::Playing | MpvPlaybackState::Paused
+                        ) {
+                            if let Some(room) = st.jam_room.peek().clone() {
+                                if st.is_jam_host_for(&room) {
+                                    if *st.jam_playback_active.peek() {
+                                        st.push_jam_host_state_sync(p_ctx);
+                                    }
+                                } else if *st.jam_listening_locally.peek()
+                                    && mpv_st == MpvPlaybackState::Playing
+                                {
+                                    let st_clone = st;
+                                    spawn(async move {
+                                        crate::jam::sync_guest_listen_together(
+                                            st_clone, p_ctx, &room,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                        }
                     }
                     MpvEvent::TrackEnded { gapless_advanced } => {
                         if gapless_advanced {
@@ -7071,6 +8102,48 @@ mod tests {
                 "Track 3".to_string(),
             ]),
             "Added 3 tracks to your library"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_seed_radio_queue_maps_seed_tracks_and_falls_back_to_seed() {
+        use shared::recommendation::CandidateReason;
+
+        let seed = PlayerTrack {
+            id: "seed-1".into(),
+            title: "Seed Song".into(),
+            artist: "Seed Artist".into(),
+            ..Default::default()
+        };
+
+        // Empty owned_tracks falls back to the seed track when non-empty.
+        let fallback = build_seed_radio_queue(None, Vec::new(), &seed).await;
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "seed-1");
+
+        // Owned tracks map directly with cover art, rating clamp, and reason label.
+        let owned = vec![SeedRadioTrack {
+            song_id: "s-10".into(),
+            title: "Similar Song".into(),
+            artist: "Similar Artist".into(),
+            album: Some("Great Album".into()),
+            duration: Some(210),
+            rating: Some(7),
+            starred: true,
+            reason: CandidateReason::SimilarArtist {
+                seed_artist: "Seed Artist".into(),
+                artist: "Similar Artist".into(),
+            },
+        }];
+        let mapped = build_seed_radio_queue(None, owned, &seed).await;
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].id, "s-10");
+        assert_eq!(mapped[0].rating, 5);
+        assert!(mapped[0].starred);
+        assert!(mapped[0].reason_label.is_some());
+        assert_eq!(
+            mapped[0].cover_art_url.as_deref(),
+            Some("/cover-art/s-10")
         );
     }
 }

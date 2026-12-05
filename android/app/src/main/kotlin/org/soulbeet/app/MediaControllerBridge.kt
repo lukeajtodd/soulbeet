@@ -2,6 +2,7 @@ package org.soulbeet.app
 
 import android.content.ComponentName
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
@@ -130,6 +131,126 @@ class MediaControllerBridge(
             },
             ContextCompat.getMainExecutor(context),
         )
+    }
+
+    val currentMediaItemIndex: Int
+        get() = controller?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0
+
+    val mediaItemCount: Int
+        get() = controller?.mediaItemCount ?: 0
+
+    val currentPositionMs: Long
+        get() = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+
+    val isPlaying: Boolean
+        get() = controller?.isPlaying ?: false
+
+    data class JamPlayableItem(
+        val songId: String,
+        val title: String,
+        val artist: String,
+        val album: String = "",
+        val durationSecs: Long? = null,
+        val streamUrl: String,
+        val coverArtUrl: String? = null,
+    )
+
+    fun playJamQueue(
+        items: List<JamPlayableItem>,
+        startIndex: Int = 0,
+        startPositionMs: Long = 0L,
+        autoPlay: Boolean = true,
+    ) {
+        val active = controller ?: return
+        if (items.isEmpty()) {
+            active.pause()
+            active.clearMediaItems()
+            SoulbeetMediaRepository.shared.clearActiveTrack()
+            _playbackPositionMs.value = 0L
+            return
+        }
+        val safeIdx = startIndex.coerceIn(0, items.lastIndex)
+        val safePos = startPositionMs.coerceAtLeast(0L)
+        val mediaItems = items.map { item ->
+            val jamUri = SoulbeetDataSourceFactory.jamStreamUri(item.streamUrl)
+            val extras = Bundle().apply {
+                putString(AutoBrowseTree.EXTRA_TRACK_ID, item.songId)
+                putString(AutoBrowseTree.EXTRA_SOURCE_LABEL, "Soulbeet Jam")
+                putBoolean(AutoBrowseTree.EXTRA_IS_DISCOVERY, false)
+                putBoolean(AutoBrowseTree.EXTRA_IS_STARRED, false)
+                putBoolean(AutoBrowseTree.EXTRA_IS_OFFLINE_CACHED, false)
+                putInt(AutoBrowseTree.EXTRA_RATING, 0)
+                if (item.album.isNotBlank()) {
+                    putString(AutoBrowseTree.EXTRA_RAW_ALBUM_NAME, item.album)
+                }
+            }
+            val metadata = MediaMetadata.Builder()
+                .setTitle(item.title)
+                .setArtist(item.artist)
+                .setSubtitle(item.artist)
+                .setAlbumTitle(item.album.ifBlank { "Soulbeet Jam" })
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                .apply {
+                    item.durationSecs?.takeIf { it > 0L }?.let { setDurationMs(it * 1_000L) }
+                    item.coverArtUrl?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        setArtworkUri(Uri.parse(it))
+                    }
+                }
+                .setExtras(extras)
+                .build()
+            MediaItem.Builder()
+                .setMediaId(item.songId)
+                .setUri(jamUri)
+                .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(jamUri).build())
+                .setMediaMetadata(metadata)
+                .build()
+        }
+        active.setMediaItems(mediaItems, safeIdx, safePos)
+        active.prepare()
+        if (autoPlay) {
+            active.play()
+        } else {
+            active.pause()
+        }
+        _playbackPositionMs.value = safePos
+    }
+
+    fun insertTrackIntoQueue(
+        index: Int,
+        track: FfiTrack,
+        isOfflineCached: Boolean = false,
+        sourceLabel: String? = null,
+    ) {
+        val active = controller ?: return
+        val safeIdx = index.coerceIn(0, active.mediaItemCount)
+        val item = AutoBrowseTree.mapTrack(
+            track = track,
+            artAuthority = artAuthority,
+            isOfflineCached = isOfflineCached,
+            mediaUri = SoulbeetDataSourceFactory.trackUri(track.id),
+            sourceLabel = sourceLabel,
+        )
+        active.addMediaItem(safeIdx, item)
+    }
+
+    fun pause() {
+        controller?.pause()
+    }
+
+    fun setPlaying(playing: Boolean) {
+        val active = controller ?: return
+        if (playing) {
+            if (!active.isPlaying) {
+                if (active.playbackState == Player.STATE_IDLE && active.mediaItemCount > 0) {
+                    active.prepare()
+                }
+                active.play()
+            }
+        } else if (active.isPlaying) {
+            active.pause()
+        }
     }
 
     fun playTrack(

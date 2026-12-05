@@ -71,6 +71,8 @@ fun HomeScreen(
     onStarTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
     onShareTrack: (FfiTrack) -> Unit,
+    onStartTrackRadio: (FfiTrack) -> Unit = {},
+    onAddToJam: (FfiTrack) -> Unit = {},
     onTriggerSync: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -335,6 +337,8 @@ fun HomeScreen(
                     onClick = { onPlayTrack(track) },
                     onStarClick = { onStarTrack(track) },
                     onAddToPlaylistClick = { onAddToPlaylist(track) },
+                    onStartRadioClick = { onStartTrackRadio(track) },
+                    onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                     onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                 )
             }

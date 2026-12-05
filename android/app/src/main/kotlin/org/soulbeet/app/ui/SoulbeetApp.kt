@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
@@ -90,6 +91,7 @@ import org.soulbeet.app.ui.screens.AddToPlaylistSheet
 import org.soulbeet.app.ui.screens.ContainerDetailSheet
 import org.soulbeet.app.ui.screens.DiscoverScreen
 import org.soulbeet.app.ui.screens.HomeScreen
+import org.soulbeet.app.ui.screens.JamSheet
 import org.soulbeet.app.ui.screens.LibraryScreen
 import org.soulbeet.app.ui.screens.MixDetailSheet
 import org.soulbeet.app.ui.screens.NowPlayingSheet
@@ -199,8 +201,10 @@ private fun MainStudioShell(
                 SoulbeetTopAppBar(
                     title = state.selectedTab.label,
                     offlineOnly = state.config.offlineOnly,
+                    isInJam = state.jamRoom != null,
                     activeTransfers = state.activeTransfersCount,
                     needsAttentionTransfers = state.needsAttentionTransfersCount,
+                    onOpenJam = { viewModel.setShowJamSheet(true) },
                     onOpenTransfers = { viewModel.setShowTransfersSheet(true) },
                     onToggleOffline = viewModel::toggleOfflineOnly,
                     onOpenSettings = { viewModel.setShowSettingsSheet(true) },
@@ -332,6 +336,8 @@ private fun MainStudioShell(
                     onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
                     onAddToPlaylist = viewModel::openAddToPlaylist,
                     onShareTrack = viewModel::openShareTrack,
+                    onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+                    onAddToJam = viewModel::addTrackToJam,
                     onTriggerSync = { viewModel.triggerManualSync() },
                 )
 
@@ -382,6 +388,8 @@ private fun MainStudioShell(
                     onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
                     onAddToPlaylist = viewModel::openAddToPlaylist,
                     onShareTrack = viewModel::openShareTrack,
+                    onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+                    onAddToJam = viewModel::addTrackToJam,
                     onOpenAlbum = viewModel::openAlbumDetail,
                     onOpenArtist = viewModel::openArtistDetail,
                     onOpenPlaylist = viewModel::openPlaylistDetail,
@@ -409,6 +417,8 @@ private fun MainStudioShell(
                     },
                     onAddToPlaylist = viewModel::openAddToPlaylist,
                     onShareTrack = viewModel::openShareTrack,
+                    onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+                    onAddToJam = viewModel::addTrackToJam,
                     onCreatePlaylist = { name, comment -> viewModel.createPlaylist(name, comment) },
                     onKeepDiscovery = { disc ->
                         val songId = disc.songId ?: return@LibraryScreen
@@ -488,7 +498,7 @@ private fun MainStudioShell(
                     viewModel.showMessage("Track metadata is still loading")
                 }
             },
-            onStartRadio = viewModel::startTrackRadio,
+            onStartRadio = { viewModel.startTrackRadio() },
             onClickPlayingFrom = viewModel::navigateFromNowPlayingSource,
             onClickTitleOrAlbum = viewModel::navigateFromNowPlayingAlbum,
             onClickArtist = viewModel::navigateFromNowPlayingArtist,
@@ -506,6 +516,25 @@ private fun MainStudioShell(
             onClaimActiveDevice = viewModel::claimActiveConnectDevice,
             onTransferPlayback = viewModel::transferPlaybackToDevice,
             onUndoPendingDrop = viewModel::undoPendingDrop,
+            onDismissNotice = viewModel::dismissNotice,
+        )
+    }
+
+    if (state.showJamSheet) {
+        JamSheet(
+            state = state,
+            onDismiss = { viewModel.setShowJamSheet(false) },
+            onRefreshActiveJams = viewModel::refreshActiveJams,
+            onCreateJam = viewModel::createJam,
+            onJoinJam = viewModel::joinJam,
+            onLeaveJam = viewModel::leaveJam,
+            onEndJam = viewModel::endJam,
+            onToggleListenLocally = viewModel::toggleJamListeningLocally,
+            onToggleGuestsCanControl = viewModel::toggleJamGuestsCanControl,
+            onQueueCurrentTrack = viewModel::queueCurrentTrackToJam,
+            onRemoveQueueItem = viewModel::removeJamQueueItem,
+            onPlaybackAction = viewModel::sendJamPlaybackAction,
+            notice = state.notice,
             onDismissNotice = viewModel::dismissNotice,
         )
     }
@@ -568,6 +597,8 @@ private fun MainStudioShell(
             onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
             onAddToPlaylist = viewModel::openAddToPlaylist,
             onShareTrack = viewModel::openShareTrack,
+            onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+            onAddToJam = viewModel::addTrackToJam,
         )
     }
 
@@ -589,6 +620,8 @@ private fun MainStudioShell(
             onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
             onAddToPlaylist = viewModel::openAddToPlaylist,
             onShareTrack = viewModel::openShareTrack,
+            onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+            onAddToJam = viewModel::addTrackToJam,
             onShareAlbum = viewModel::openShareAlbum,
             onRemoveFromPlaylist = { track ->
                 viewModel.removeTrackFromPlaylist(detail.id, track)
@@ -698,8 +731,10 @@ private fun MainStudioShell(
 private fun SoulbeetTopAppBar(
     title: String,
     offlineOnly: Boolean,
+    isInJam: Boolean,
     activeTransfers: Int,
     needsAttentionTransfers: Int,
+    onOpenJam: () -> Unit,
     onOpenTransfers: () -> Unit,
     onToggleOffline: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -740,6 +775,28 @@ private fun SoulbeetTopAppBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                IconButton(
+                    onClick = onOpenJam,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.Groups,
+                            contentDescription = "Soulbeet Jams",
+                            tint = if (isInJam) colors.leafText else colors.textSecondary,
+                        )
+                        if (isInJam) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accentGlow),
+                            )
+                        }
+                    }
+                }
+
                 val hasAttention = needsAttentionTransfers > 0
                 val hasActive = activeTransfers > 0
                 if (hasAttention || hasActive) {

@@ -20,6 +20,7 @@ pub mod folders;
 pub mod health;
 pub mod index;
 pub mod insights;
+pub mod jam;
 pub mod jobs;
 pub mod library;
 pub mod library_import;

@@ -35,9 +35,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Star
@@ -487,6 +489,8 @@ fun TrackRow(
     removeLabel: String = "Remove from library",
     removeIcon: ImageVector = Icons.Filled.DeleteOutline,
     onAddToPlaylistClick: (() -> Unit)? = null,
+    onStartRadioClick: (() -> Unit)? = null,
+    onAddToJamClick: (() -> Unit)? = null,
     onShareClick: (() -> Unit)? = null,
 ) {
     val colors = LocalSoulbeetColors.current
@@ -703,7 +707,7 @@ fun TrackRow(
                             }
                         }
                         val canShare = onShareClick != null && !isPendingDiscovery && !isUnownedCatalog
-                        if (onAddToPlaylistClick != null || canShare) {
+                        if (onAddToPlaylistClick != null || onStartRadioClick != null || onAddToJamClick != null || canShare) {
                             var menuExpanded by remember { mutableStateOf(false) }
                             Box {
                                 IconButton(
@@ -741,6 +745,50 @@ fun TrackRow(
                                             onClick = {
                                                 menuExpanded = false
                                                 onAddToPlaylistClick()
+                                            },
+                                        )
+                                    }
+                                    if (onStartRadioClick != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Start Track Radio",
+                                                    style = type.bodySm,
+                                                    color = colors.textPrimary,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Radio,
+                                                    contentDescription = null,
+                                                    tint = colors.leafText,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onStartRadioClick()
+                                            },
+                                        )
+                                    }
+                                    if (onAddToJamClick != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Add to Jam",
+                                                    style = type.bodySm,
+                                                    color = colors.textPrimary,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Groups,
+                                                    contentDescription = null,
+                                                    tint = colors.accentText,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onAddToJamClick()
                                             },
                                         )
                                     }

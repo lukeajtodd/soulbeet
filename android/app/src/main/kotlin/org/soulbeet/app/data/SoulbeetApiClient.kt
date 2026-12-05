@@ -192,6 +192,33 @@ sealed interface AcquireWsEvent {
     data class Failed(val message: String) : AcquireWsEvent
 }
 
+data class SeedRadioTrackUi(
+    val songId: String,
+    val title: String,
+    val artist: String,
+    val album: String?,
+    val durationSecs: Long?,
+    val rating: Int,
+    val starred: Boolean,
+    val reasonLabel: String?,
+)
+
+data class SeedRadioCandidateUi(
+    val artist: String,
+    val track: String,
+    val album: String?,
+    val mbid: String?,
+    val artistMbid: String?,
+    val reasonLabel: String?,
+)
+
+data class SeedRadioResponseUi(
+    val radioId: String,
+    val seedLabel: String,
+    val ownedTracks: List<SeedRadioTrackUi>,
+    val prefetchCandidates: List<SeedRadioCandidateUi>,
+)
+
 /**
  * Lightweight OkHttp client for Soulbeet REST & WebSocket endpoints complementing `lib/client-core`:
  * auth login/logout, structured lyrics, Multi-Listener Delete Guard preview, 1-tap Acquire & Play
@@ -1089,6 +1116,316 @@ class SoulbeetApiClient(
             duration = obj.optInt("duration", 0).coerceAtLeast(0),
         )
 
+    /**
+     * Starts an on-demand hybrid Seed Radio (`POST /api/radio/start`) returning owned library
+     * matches for zero-wait playback plus unowned `prefetch_candidates` for background acquisition.
+     */
+    suspend fun startSeedRadio(
+        config: PersistedAppConfig,
+        seedSongId: String? = null,
+        seedArtist: String? = null,
+        seedTrack: String? = null,
+        seedArtistMbid: String? = null,
+        limit: Int = 25,
+    ): Result<SeedRadioResponseUi> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val inner = JSONObject().apply {
+                if (!seedSongId.isNullOrBlank()) put("seed_song_id", seedSongId.trim())
+                if (!seedArtist.isNullOrBlank()) put("seed_artist", seedArtist.trim())
+                if (!seedTrack.isNullOrBlank()) put("seed_track", seedTrack.trim())
+                if (!seedArtistMbid.isNullOrBlank()) put("seed_artist_mbid", seedArtistMbid.trim())
+                put("limit", limit.coerceIn(1, 50))
+            }
+            val payload = JSONObject().put("req", inner).toString()
+
+            val request = Request.Builder()
+                .url("$base/api/radio/start")
+                .post(payload.toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Seed radio HTTP ${response.code}")
+                }
+                val obj = JSONObject(raw)
+                val ownedArr = obj.optJSONArray("owned_tracks") ?: JSONArray()
+                val ownedTracks = buildList(ownedArr.length()) {
+                    for (i in 0 until ownedArr.length()) {
+                        val item = ownedArr.optJSONObject(i) ?: continue
+                        val songId = item.optNonNullString("song_id") ?: continue
+                        val duration = if (item.has("duration") && !item.isNull("duration")) {
+                            item.optLong("duration").takeIf { it > 0L }
+                        } else {
+                            null
+                        }
+                        val rating = if (item.has("rating") && !item.isNull("rating")) {
+                            item.optInt("rating", 0).coerceIn(0, 5)
+                        } else {
+                            0
+                        }
+                        add(
+                            SeedRadioTrackUi(
+                                songId = songId,
+                                title = item.optNonNullString("title").orEmpty(),
+                                artist = item.optNonNullString("artist").orEmpty(),
+                                album = item.optNonNullString("album"),
+                                durationSecs = duration,
+                                rating = rating,
+                                starred = item.optBoolean("starred", false),
+                                reasonLabel = parseCandidateReasonLabel(item.optJSONObject("reason")),
+                            ),
+                        )
+                    }
+                }
+                val prefetchArr = obj.optJSONArray("prefetch_candidates") ?: JSONArray()
+                val prefetchCandidates = buildList(prefetchArr.length()) {
+                    for (i in 0 until prefetchArr.length()) {
+                        val item = prefetchArr.optJSONObject(i) ?: continue
+                        val artist = item.optNonNullString("artist") ?: continue
+                        val track = item.optNonNullString("track") ?: continue
+                        add(
+                            SeedRadioCandidateUi(
+                                artist = artist,
+                                track = track,
+                                album = item.optNonNullString("album"),
+                                mbid = item.optNonNullString("mbid"),
+                                artistMbid = item.optNonNullString("artist_mbid"),
+                                reasonLabel = parseCandidateReasonLabel(item.optJSONObject("reason")),
+                            ),
+                        )
+                    }
+                }
+                SeedRadioResponseUi(
+                    radioId = obj.optNonNullString("radio_id").orEmpty(),
+                    seedLabel = obj.optNonNullString("seed_label") ?: seedArtist.orEmpty(),
+                    ownedTracks = ownedTracks,
+                    prefetchCandidates = prefetchCandidates,
+                )
+            }
+        }
+    }
+
+    suspend fun listActiveJams(config: PersistedAppConfig): Result<List<JamSummaryUi>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val base = normalizeBaseUrl(config.serverUrl)
+                val request = Request.Builder()
+                    .url("$base/api/jam/active")
+                    .get()
+                    .applyAuth(config)
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IOException(extractErrorMessage(raw) ?: "List Jams HTTP ${response.code}")
+                    }
+                    val arr = JSONArray(raw)
+                    buildList(arr.length()) {
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { add(JamJsonParser.parseSummary(it)) }
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun createJam(
+        config: PersistedAppConfig,
+        isPublic: Boolean = true,
+        guestsCanControl: Boolean = true,
+    ): Result<JamRoomUi> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val payload = JSONObject()
+                .put("is_public", isPublic)
+                .put("guests_can_control", guestsCanControl)
+                .toString()
+
+            val request = Request.Builder()
+                .url("$base/api/jam")
+                .post(payload.toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Create Jam HTTP ${response.code}")
+                }
+                JamJsonParser.parseRoomSnapshot(JSONObject(raw))
+            }
+        }
+    }
+
+    suspend fun joinJam(
+        config: PersistedAppConfig,
+        code: String,
+    ): Result<JamRoomUi> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanCode = code.trim()
+            if (cleanCode.isEmpty()) throw IOException("Jam join code is required")
+            val base = normalizeBaseUrl(config.serverUrl)
+            val url = "$base/api/jam".toHttpUrlOrNull()
+                ?.newBuilder()
+                ?.addPathSegment(cleanCode)
+                ?.addPathSegment("join")
+                ?.build()
+                ?: throw IOException("Invalid Soulbeet server URL")
+
+            val request = Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Join Jam HTTP ${response.code}")
+                }
+                JamJsonParser.parseRoomSnapshot(JSONObject(raw))
+            }
+        }
+    }
+
+    suspend fun leaveJam(
+        config: PersistedAppConfig,
+        roomId: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanRoom = roomId.trim()
+            if (cleanRoom.isEmpty()) throw IOException("Jam room ID is required")
+            val base = normalizeBaseUrl(config.serverUrl)
+            val url = "$base/api/jam".toHttpUrlOrNull()
+                ?.newBuilder()
+                ?.addPathSegment(cleanRoom)
+                ?.addPathSegment("leave")
+                ?.build()
+                ?: throw IOException("Invalid Soulbeet server URL")
+
+            val request = Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Leave Jam HTTP ${response.code}")
+                }
+            }
+        }
+    }
+
+    suspend fun endJam(
+        config: PersistedAppConfig,
+        roomId: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanRoom = roomId.trim()
+            if (cleanRoom.isEmpty()) throw IOException("Jam room ID is required")
+            val base = normalizeBaseUrl(config.serverUrl)
+            val url = "$base/api/jam".toHttpUrlOrNull()
+                ?.newBuilder()
+                ?.addPathSegment(cleanRoom)
+                ?.addPathSegment("end")
+                ?.build()
+                ?: throw IOException("Invalid Soulbeet server URL")
+
+            val request = Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "End Jam HTTP ${response.code}")
+                }
+            }
+        }
+    }
+
+    fun openJamWebSocket(
+        config: PersistedAppConfig,
+        roomId: String,
+        listener: JamWsListener,
+    ): WebSocket = openJamWebSocket(
+        baseUrl = config.serverUrl,
+        authHeader = buildAuthHeader(config),
+        roomId = roomId,
+        listener = listener,
+    )
+
+    fun openJamWebSocket(
+        baseUrl: String,
+        authHeader: Pair<String, String>?,
+        roomId: String,
+        listener: JamWsListener,
+    ): WebSocket {
+        val normalizedBase = normalizeBaseUrl(baseUrl)
+        val httpUrl = "$normalizedBase/api/ws/jam".toHttpUrlOrNull()
+            ?.newBuilder()
+            ?.addPathSegment(roomId.trim())
+            ?.build()
+            ?.toString()
+            ?: throw IOException("Invalid Soulbeet server URL")
+        val wsUrl = httpUrl
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://")
+
+        val reqBuilder = Request.Builder()
+            .url(wsUrl)
+            .header("Accept", "application/json")
+        if (authHeader != null && authHeader.first.isNotBlank() && authHeader.second.isNotBlank()) {
+            reqBuilder.header(authHeader.first, authHeader.second)
+        }
+
+        return httpClient.newWebSocket(
+            reqBuilder.build(),
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    listener.onOpen()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val ev = JamServerEvent.parse(text) ?: return
+                    listener.onEvent(ev)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    listener.onFailure(t)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    listener.onClosed(code, reason)
+                }
+            },
+        )
+    }
+
+    fun sendJamMessage(webSocket: WebSocket, message: JamClientMessage): Boolean =
+        webSocket.send(message.toJson())
+
+    private fun parseCandidateReasonLabel(reasonObj: JSONObject?): String? {
+        if (reasonObj == null) return null
+        return when (reasonObj.optNonNullString("kind")) {
+            "radio_seed" -> "Radio seed"
+            "more_from_artist" -> reasonObj.optNonNullString("artist")?.let { "More from $it" }
+            "similar_artist" -> reasonObj.optNonNullString("seed_artist")?.let { "Similar to $it" }
+            "taste_wildcard" -> reasonObj.optNonNullString("genre")?.let { "Wildcard · $it" }
+            "moment_match" -> reasonObj.optNonNullString("mood_tag") ?: reasonObj.optNonNullString("genre")
+            "library_match" -> reasonObj.optNonNullString("matched_genre")
+            else -> null
+        }
+    }
+
     private fun Request.Builder.applyAuth(config: PersistedAppConfig): Request.Builder {
         header("Accept", "application/json")
         when (config.authKind) {
@@ -1245,6 +1582,31 @@ class SoulbeetApiClient(
                 "https://$trimmed"
             }
             return withScheme.trimEnd('/')
+        }
+
+        fun buildAuthHeader(config: PersistedAppConfig): Pair<String, String>? = when (config.authKind) {
+            StoredAuthKind.BEARER -> config.authToken.takeIf { it.isNotBlank() }?.let {
+                "Authorization" to "Bearer $it"
+            }
+            StoredAuthKind.COOKIE -> config.authToken.takeIf { it.isNotBlank() }?.let {
+                "Cookie" to "auth_token=$it"
+            }
+            StoredAuthKind.NONE -> null
+        }
+
+        fun buildAuthHeadersMap(config: PersistedAppConfig): Map<String, String> =
+            buildAuthHeader(config)?.let { mapOf(it) } ?: emptyMap()
+
+        fun jamStreamUrl(baseUrl: String, roomId: String, songId: String): String {
+            val base = normalizeBaseUrl(baseUrl)
+            return "$base/api/jam".toHttpUrlOrNull()
+                ?.newBuilder()
+                ?.addPathSegment(roomId.trim())
+                ?.addPathSegment("stream")
+                ?.addPathSegment(songId.trim())
+                ?.build()
+                ?.toString()
+                ?: "$base/api/jam/${roomId.trim()}/stream/${songId.trim()}"
         }
 
         /**
