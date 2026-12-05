@@ -652,6 +652,7 @@ fun LibraryScreen(
                             val trimmed = state.libraryTrackQuery.trim()
                             val msg = when {
                                 trimmed.isNotEmpty() -> "No tracks match \"$trimmed\"."
+                                state.isSyncing -> "Syncing your library from the server…"
                                 state.config.offlineOnly -> "No offline-cached tracks yet. Pin a playlist or album while online to listen offline."
                                 else -> "No tracks synced yet."
                             }
