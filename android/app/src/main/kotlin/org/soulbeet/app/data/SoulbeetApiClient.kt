@@ -16,7 +16,10 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -37,6 +40,13 @@ data class OidcExchangeResult(
 data class ParsedTokenInput(
     val authKind: StoredAuthKind,
     val token: String,
+)
+
+data class AppUpdateInfo(
+    val version: String,
+    val versionCode: Int,
+    val url: String,
+    val sha256: String,
 )
 
 enum class CultureSteeringOption(val wireValue: String, val shortLabel: String) {
@@ -261,6 +271,97 @@ class SoulbeetApiClient(
                 JSONObject(rawBody).optNonNullString("sso_provider")
             }
         }.getOrNull()
+    }
+
+    suspend fun fetchAndroidUpdate(
+        baseUrl: String,
+        currentVersionCode: Int,
+    ): AppUpdateInfo? = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedBase = normalizeBaseUrl(baseUrl)
+            val request = Request.Builder()
+                .url("$normalizedBase/downloads/version.json")
+                .get()
+                .header("Accept", "application/json")
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) return@runCatching null
+                val androidObj = JSONObject(rawBody).optJSONObject("android") ?: return@runCatching null
+                val versionCode = androidObj.optInt("version_code", -1)
+                if (versionCode <= currentVersionCode) return@runCatching null
+                val version = androidObj.optNonNullString("version") ?: return@runCatching null
+                val url = androidObj.optNonNullString("url") ?: return@runCatching null
+                val sha256 = androidObj.optNonNullString("sha256")?.lowercase(Locale.ROOT) ?: return@runCatching null
+                if (!url.startsWith("https://")) return@runCatching null
+                if (sha256.length != 64 || !sha256.all { it in '0'..'9' || it in 'a'..'f' }) {
+                    return@runCatching null
+                }
+                AppUpdateInfo(
+                    version = version,
+                    versionCode = versionCode,
+                    url = url,
+                    sha256 = sha256,
+                )
+            }
+        }.getOrNull()
+    }
+
+    suspend fun downloadAndVerifyApk(
+        url: String,
+        expectedSha256: String,
+        destFile: File,
+    ): Unit = withContext(Dispatchers.IO) {
+        if (!url.startsWith("https://")) {
+            throw IOException("Refusing insecure update URL")
+        }
+        val normalizedExpected = expectedSha256.trim().lowercase(Locale.ROOT)
+        if (normalizedExpected.length != 64 || !normalizedExpected.all { it in '0'..'9' || it in 'a'..'f' }) {
+            throw IOException("Invalid expected SHA-256 digest")
+        }
+
+        destFile.parentFile?.mkdirs()
+        destFile.delete()
+
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .build()
+
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Update download failed (HTTP ${response.code})")
+                }
+                val body = response.body ?: throw IOException("Empty update response body")
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(8192)
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            digest.update(buffer, 0, read)
+                            output.write(buffer, 0, read)
+                        }
+                        output.flush()
+                    }
+                }
+                val actualSha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+                if (!MessageDigest.isEqual(
+                        actualSha256.toByteArray(Charsets.US_ASCII),
+                        normalizedExpected.toByteArray(Charsets.US_ASCII),
+                    )
+                ) {
+                    destFile.delete()
+                    throw IOException("Update SHA-256 verification failed")
+                }
+            }
+        } catch (t: Throwable) {
+            destFile.delete()
+            throw t
+        }
     }
 
     suspend fun exchangeOidcCode(

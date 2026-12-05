@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Explore
@@ -39,6 +40,8 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -67,6 +70,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.soulbeet.app.AppTab
 import org.soulbeet.app.AppUiState
 import org.soulbeet.app.MainViewModel
+import org.soulbeet.app.data.AppUpdateInfo
 import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
 import org.soulbeet.app.theme.SoulbeetShapes
@@ -174,15 +178,26 @@ private fun MainStudioShell(
     Scaffold(
         containerColor = colors.canvas,
         topBar = {
-            SoulbeetTopAppBar(
-                title = state.selectedTab.label,
-                offlineOnly = state.config.offlineOnly,
-                activeTransfers = state.activeTransfersCount,
-                needsAttentionTransfers = state.needsAttentionTransfersCount,
-                onOpenTransfers = { viewModel.setShowTransfersSheet(true) },
-                onToggleOffline = viewModel::toggleOfflineOnly,
-                onOpenSettings = { viewModel.setShowSettingsSheet(true) },
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SoulbeetTopAppBar(
+                    title = state.selectedTab.label,
+                    offlineOnly = state.config.offlineOnly,
+                    activeTransfers = state.activeTransfersCount,
+                    needsAttentionTransfers = state.needsAttentionTransfersCount,
+                    onOpenTransfers = { viewModel.setShowTransfersSheet(true) },
+                    onToggleOffline = viewModel::toggleOfflineOnly,
+                    onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+                )
+                state.availableUpdate?.let { update ->
+                    AppUpdateBanner(
+                        update = update,
+                        isDownloading = state.updateDownloading,
+                        errorMessage = state.updateError,
+                        onInstall = viewModel::installAvailableUpdate,
+                        onDismiss = viewModel::dismissAvailableUpdate,
+                    )
+                }
+            }
         },
         bottomBar = {
             Column(
@@ -1000,6 +1015,115 @@ private fun FloatingMiniPlayer(
                         contentDescription = if (pb.isPlaying) "Pause" else "Play",
                         tint = colors.leafText,
                         modifier = Modifier.size(28.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateBanner(
+    update: AppUpdateInfo,
+    isDownloading: Boolean,
+    errorMessage: String?,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val versionLabel = if (update.version.startsWith("v", ignoreCase = true)) {
+        update.version
+    } else {
+        "v${update.version}"
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.canvas)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Surface(
+            color = colors.surfaceHigh,
+            shape = SoulbeetShapes.md,
+            border = BorderStroke(1.dp, colors.leafSolid.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Update available ($versionLabel)",
+                        style = type.body,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = errorMessage,
+                            style = type.bodySm,
+                            color = colors.crimsonText,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onInstall,
+                    enabled = !isDownloading,
+                    shape = SoulbeetShapes.full,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.leafSolid,
+                        contentColor = colors.leafInk,
+                        disabledContainerColor = colors.leafSurface,
+                        disabledContentColor = colors.leafText,
+                    ),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    if (isDownloading) {
+                        CircularProgressIndicator(
+                            color = colors.leafText,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Downloading…",
+                            style = type.monoXs,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    } else {
+                        Text(
+                            text = "Install",
+                            style = type.monoXs,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss update",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

@@ -12,10 +12,14 @@ val soulbeetVersionName = System.getenv("SOULBEET_VERSION_NAME")
     ?.takeIf { it.isNotBlank() }
     ?: "0.1.0"
 
-val soulbeetVersionCode = System.getenv("SOULBEET_VERSION_CODE")
+val soulbeetVersionCode = System.getenv("HAWKZ_VERSION_CODE")
     ?.trim()
     ?.toIntOrNull()
     ?.takeIf { it >= 1 }
+    ?: System.getenv("SOULBEET_VERSION_CODE")
+        ?.trim()
+        ?.toIntOrNull()
+        ?.takeIf { it >= 1 }
     ?: 1
 
 val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotBlank() }
@@ -102,6 +106,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

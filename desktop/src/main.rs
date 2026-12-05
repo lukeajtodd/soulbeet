@@ -12,6 +12,7 @@ mod desktop_state;
 mod media_controls;
 mod mini_player;
 mod oidc;
+mod updater;
 mod views;
 
 use std::collections::HashSet;
@@ -22,10 +23,10 @@ use dioxus_desktop::{Config, LogicalSize, WindowBuilder};
 use tracing_subscriber::EnvFilter;
 use ui::{
     classify_local_playlist_category, use_player, CommandPalette, DrawerTab, IconCheck, IconDisc3,
-    IconListMusic, IconLoader, IconMusic, IconPlus, IconShare2, Modal, MultiListenerGuardModal,
-    PaletteCategory, PaletteCommand, PlayerTrack, ShareModalTarget, StudioMobileNav,
-    StudioNavSection, StudioPlayerBar, StudioRightDrawer, StudioSidebar, StudioTopBar,
-    UndoSnackbar,
+    IconDownload, IconListMusic, IconLoader, IconMusic, IconPlus, IconShare2, Modal,
+    MultiListenerGuardModal, PaletteCategory, PaletteCommand, PlayerTrack, ShareModalTarget,
+    StudioMobileNav, StudioNavSection, StudioPlayerBar, StudioRightDrawer, StudioSidebar,
+    StudioTopBar, UndoSnackbar,
 };
 
 use crate::assets::StudioAssets;
@@ -105,6 +106,10 @@ fn DesktopShell() -> Element {
     let lyrics = studio.lyrics.read().clone();
     let lyrics_loading = (studio.lyrics_loading)();
     let lyrics_error = studio.lyrics_error.read().clone();
+    let available_update = studio.available_update.read().clone();
+    let update_dismissed = (studio.update_dismissed)();
+    let update_installing = (studio.update_installing)();
+    let update_error = studio.update_error.read().clone();
     let mut save_queue_ids = use_signal(|| None::<Vec<String>>);
 
     let palette_commands = build_palette_commands(offline_only, mini_open, cfg.replaygain);
@@ -300,6 +305,39 @@ fn DesktopShell() -> Element {
         div {
             "data-oled": if cfg.oled_mode { "true" } else { "false" },
             class: "h-screen w-screen bg-beet-canvas text-beet-text-primary flex flex-col overflow-hidden",
+
+            if let Some(update) = available_update.filter(|_| !update_dismissed) {
+                div { class: "shrink-0 px-4 py-2 bg-beet-accent-surface border-b border-beet-accent/35 flex items-center justify-between gap-3",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        IconDownload { size: 15, class: "text-beet-accent-text shrink-0".to_string() }
+                        span { class: "text-[12px] font-medium text-beet-text-primary shrink-0",
+                            "Update available ({update.version})"
+                        }
+                        if let Some(err) = update_error {
+                            span { class: "text-[12px] text-beet-crimson-text truncate",
+                                "— {err}"
+                            }
+                        }
+                    }
+                    div { class: "flex items-center gap-2 shrink-0",
+                        button {
+                            r#type: "button",
+                            disabled: update_installing,
+                            class: "h-7 px-3 rounded-full bg-beet-accent-solid text-white text-[12px] font-semibold hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-opacity",
+                            onclick: move |_| studio.install_available_update(),
+                            if update_installing { "Downloading…" } else { "Install & Restart" }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: update_installing,
+                            aria_label: "Dismiss update banner",
+                            class: "w-7 h-7 rounded-full inline-flex items-center justify-center text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-[15px] leading-none",
+                            onclick: move |_| studio.dismiss_update_banner(),
+                            "×"
+                        }
+                    }
+                }
+            }
 
             // Main 3-Pane Studio Area
             div { class: "flex-1 flex min-h-0 overflow-hidden",

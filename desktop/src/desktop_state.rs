@@ -54,6 +54,7 @@ use crate::media_controls::{
     extract_windows_hwnd, MediaControlsBridge, MediaKeyAction, MediaTrackMeta, OsMediaCommand,
 };
 use crate::mini_player::open_mini_player_window;
+use crate::updater::{check_for_update, download_and_install, AvailableUpdate};
 
 /// Authentication scheme persisted for Soulbeet server calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1618,6 +1619,11 @@ pub struct DesktopStudio {
     pub mini_action_tx: Signal<mpsc::UnboundedSender<MiniPlayerAction>>,
     pub media_controls: Signal<Arc<Mutex<MediaControlsBridge>>>,
     pub scrobbler: Signal<Arc<Mutex<ScrobbleTracker>>>,
+    pub available_update: Signal<Option<AvailableUpdate>>,
+    pub update_dismissed: Signal<bool>,
+    pub update_installing: Signal<bool>,
+    pub update_error: Signal<Option<String>>,
+    pub update_checked: Signal<bool>,
 }
 
 /// Bounded FIFO buffer for `AcquireAndPlayEvent` frames that arrive over `/api/downloads/updates`
@@ -4738,6 +4744,23 @@ impl DesktopStudio {
         self.downloading_albums.write().clear();
         let mut studio = *self;
 
+        if !next_config.offline_only && !*self.update_checked.peek() {
+            if let Some(base_url) = next_config
+                .soulbeet_base_url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+            {
+                self.update_checked.set(true);
+                spawn(async move {
+                    if let Some(update) = check_for_update(&base_url).await {
+                        studio.available_update.set(Some(update));
+                        studio.update_dismissed.set(false);
+                        studio.update_error.set(None);
+                    }
+                });
+            }
+        }
+
         spawn(async move {
             let client_cfg = next_config.to_client_config();
             match SoulbeetCore::init(client_cfg).await {
@@ -4882,6 +4905,39 @@ impl DesktopStudio {
         self.connect_devices.set(Vec::new());
         self.connect_status.set(ui::ConnectHubStatus::Connecting);
         self.sync_status.write().connect_online = false;
+        self.available_update.set(None);
+        self.update_dismissed.set(false);
+        self.update_installing.set(false);
+        self.update_error.set(None);
+        self.update_checked.set(false);
+    }
+
+    pub fn install_available_update(&mut self) {
+        if *self.update_installing.peek() {
+            return;
+        }
+        let Some(update) = self.available_update.peek().clone() else {
+            return;
+        };
+        self.update_installing.set(true);
+        self.update_error.set(None);
+        let mut studio = *self;
+        spawn(async move {
+            match download_and_install(&update).await {
+                Ok(()) => {
+                    studio.update_installing.set(false);
+                }
+                Err(err) => {
+                    studio.update_error.set(Some(err));
+                    studio.update_installing.set(false);
+                }
+            }
+        });
+    }
+
+    pub fn dismiss_update_banner(&mut self) {
+        self.update_dismissed.set(true);
+        self.update_error.set(None);
     }
 
     // --- Authenticated Playlist CRUD against Soulbeet Server (/api/playlists/*) ---
@@ -5714,6 +5770,11 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
     });
     let os_media_rx_slot = os_media_pair.1.clone();
     let scrobbler = use_signal(|| Arc::new(Mutex::new(ScrobbleTracker::new())));
+    let available_update = use_signal(|| None::<AvailableUpdate>);
+    let update_dismissed = use_signal(|| false);
+    let update_installing = use_signal(|| false);
+    let update_error = use_signal(|| None::<String>);
+    let update_checked = use_signal(|| false);
 
     // Reset LC_NUMERIC=C right after GTK3 initializes the window and before libmpv starts!
     let mpv_events_slot = use_hook(|| {
@@ -5816,6 +5877,11 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
         mini_action_tx,
         media_controls,
         scrobbler,
+        available_update,
+        update_dismissed,
+        update_installing,
+        update_error,
+        update_checked,
     };
     use_context_provider(|| studio);
 

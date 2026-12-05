@@ -1,7 +1,9 @@
 package org.soulbeet.app
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.Constraints
@@ -35,6 +37,7 @@ import org.soulbeet.app.data.AcquireAndPlayOutcome
 import org.soulbeet.app.data.AcquireWsEvent
 import org.soulbeet.app.data.AlbumDeleteGuardPreviewUi
 import org.soulbeet.app.data.AppPreferencesStore
+import org.soulbeet.app.data.AppUpdateInfo
 import org.soulbeet.app.data.CoarseLocationProvider
 import org.soulbeet.app.data.ContextualMixUi
 import org.soulbeet.app.data.CultureSteeringOption
@@ -358,6 +361,9 @@ data class AppUiState(
     val acceptSharesLoading: Boolean = false,
     val acceptSharesSaving: Boolean = false,
     val acceptSharesError: String? = null,
+    val availableUpdate: AppUpdateInfo? = null,
+    val updateDownloading: Boolean = false,
+    val updateError: String? = null,
     val notice: UiNotice? = null,
 ) {
     val snackbarMessage: String? get() = notice?.message
@@ -473,6 +479,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lyricsFetchSeq: Long = 0L
     private var ssoProviderJob: Job? = null
     private val ssoProviderGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
     private val secureRandom = SecureRandom()
     private var pendingOidcLogin: PendingOidcLogin? = null
     private val pinOperationJobs = mutableMapOf<FfiPinTarget, Job>()
@@ -585,6 +593,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val core = withContext(Dispatchers.IO) { SoulbeetCoreProvider.awaitOrNull() }
             _uiState.update { it.copy(isBooting = false) }
+            if (snapshotCfg.isConfigured && !snapshotCfg.offlineOnly) {
+                checkForAppUpdate(snapshotCfg.serverUrl)
+            }
             if (core != null) {
                 attachCoreListener(core)
                 refreshLibrarySnapshot()
@@ -862,6 +873,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshLibrarySnapshot()
             refreshRemoteDiscoveryData()
             connectWsIfOnline(core)
+            if (!baseSnapshot.offlineOnly) {
+                checkForAppUpdate(serverUrl)
+            }
             showNotice("Connected to Soulbeet")
         } catch (e: Exception) {
             _uiState.update {
@@ -948,6 +962,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             transferSyncJob?.cancel()
             transferSyncJob = null
+            updateCheckJob?.cancel()
+            updateCheckJob = null
+            updateDownloadJob?.cancel()
+            updateDownloadJob = null
             pendingImportedTitles.clear()
             connectTransfersWsJob?.cancel()
             connectTransfersWsJob = null
@@ -992,6 +1010,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             downloadAlbumGen.incrementAndGet()
             transferSyncJob?.cancel()
             transferSyncJob = null
+            updateCheckJob?.cancel()
+            updateCheckJob = null
+            updateDownloadJob?.cancel()
+            updateDownloadJob = null
             pendingImportedTitles.clear()
             connectTransfersWsJob?.cancel()
             connectTransfersWsJob = null
@@ -4701,6 +4723,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     currentDiscoveryInfo = discovery,
                     queueTracks = queue,
                 )
+            }
+        }
+    }
+
+    private fun checkForAppUpdate(baseUrl: String) {
+        if (baseUrl.isBlank()) return
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            val update = apiClient.fetchAndroidUpdate(
+                baseUrl = baseUrl,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+            )
+            if (update != null) {
+                _uiState.update { it.copy(availableUpdate = update, updateError = null) }
+            }
+        }
+    }
+
+    fun dismissAvailableUpdate() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _uiState.update {
+            it.copy(
+                availableUpdate = null,
+                updateDownloading = false,
+                updateError = null,
+            )
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val update = _uiState.value.availableUpdate ?: return
+        if (_uiState.value.updateDownloading) return
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _uiState.update { it.copy(updateDownloading = true, updateError = null) }
+            val apkFile = File(appContext.cacheDir, "updates/soulbeet-update.apk")
+            try {
+                apiClient.downloadAndVerifyApk(
+                    url = update.url,
+                    expectedSha256 = update.sha256,
+                    destFile = apkFile,
+                )
+                val apkUri = FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.updateprovider",
+                    apkFile,
+                )
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                appContext.startActivity(intent)
+                _uiState.update { it.copy(updateDownloading = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateError = e.localizedMessage ?: "Failed to download update",
+                    )
+                }
             }
         }
     }

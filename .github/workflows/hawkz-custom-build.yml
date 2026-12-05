@@ -124,6 +124,7 @@ jobs:
           if (-not (Test-Path $env:MPV_LIB_PATH)) { throw "Missing $env:MPV_LIB_PATH" }
           if (-not (Test-Path "web/assets/tailwind.css")) { throw "Missing web/assets/tailwind.css" }
 
+          $env:HAWKZ_BUILD_NUMBER = "${{ github.run_number }}"
           cargo build --release --locked -p desktop
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
@@ -297,6 +298,7 @@ jobs:
       - name: Build Android APK
         working-directory: android
         env:
+          HAWKZ_VERSION_CODE: ${{ github.run_number }}
           IS_SIGNED: ${{ steps.signing.outputs.signed }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
