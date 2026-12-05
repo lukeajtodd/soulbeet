@@ -445,7 +445,11 @@ pub fn LibraryView() -> Element {
                         div { class: "space-y-4",
                             if playlists.is_empty() {
                                 p { class: "text-[13px] text-beet-text-tertiary py-4",
-                                    "No playlists mirrored yet. Click Sync Now or create a new playlist above."
+                                    if sync_st.syncing {
+                                        "Syncing your playlists from the server…"
+                                    } else {
+                                        "No playlists mirrored yet. Click Sync Now or create a new playlist above."
+                                    }
                                 }
                             } else {
                                 {
