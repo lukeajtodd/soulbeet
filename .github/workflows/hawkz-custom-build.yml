@@ -165,6 +165,34 @@ jobs:
           path: dist/soulbeet-hawkz-windows-x86_64.zip
           if-no-files-found: error
 
+      - name: Build Windows Inno Setup installer (.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $isccPath = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = $defaultPath
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          if (-not (Test-Path $isccPath)) { throw "ISCC.exe not found" }
+          & $isccPath "packaging\windows\soulbeet-hawkz.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+          Get-Item "dist/Soulbeet-hawkz-Setup.exe" | Format-List Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soulbeet-hawkz-windows-setup
+          path: dist/Soulbeet-hawkz-Setup.exe
+          if-no-files-found: error
+
   build-android:
     if: inputs.build_android == true
     runs-on: ubuntu-latest
