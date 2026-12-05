@@ -37,3 +37,4 @@ Name: "{autodesktop}\Soulbeet"; Filename: "{app}\soulbeet-desktop.exe"; Tasks: d
 
 [Run]
 Filename: "{app}\soulbeet-desktop.exe"; Description: "{cm:LaunchProgram,Soulbeet}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\soulbeet-desktop.exe"; Flags: nowait skipifnotsilent
