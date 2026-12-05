@@ -17,6 +17,7 @@ mod auth;
 #[cfg(feature = "server")]
 mod compression;
 mod fonts;
+mod jam;
 mod navidrome_web;
 mod shortcuts;
 mod views;

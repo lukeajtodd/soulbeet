@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "web")]
 use std::cell::{Cell, RefCell};
@@ -26,6 +28,9 @@ use shared::download::{AcquireAndPlayEvent, AcquireAndPlayStage};
 use shared::download::{
     AcquireAndPlayInitialStatus, AcquireAndPlayRequest, ArchivalUpgradeJob, DownloadProgress,
     DownloadableGroup,
+};
+use shared::jam::{
+    JamClientMessage, JamPlaybackAction, JamRoomSnapshot, JamSummary,
 };
 use shared::navidrome::DiscoveryTrack;
 use shared::recommendation::{
@@ -760,6 +765,20 @@ pub struct WebStudioContext {
     pub archival_upgrades: Signal<Vec<ArchivalUpgradeJob>>,
     pub library_import_event: Signal<Option<shared::library_import::LibraryImportEvent>>,
     pub live_weather_location: Signal<bool>,
+    pub current_user_id: Signal<Option<String>>,
+    pub current_username: Signal<Option<String>>,
+    pub active_jams: Signal<Vec<JamSummary>>,
+    pub jam_room: Signal<Option<JamRoomSnapshot>>,
+    pub jam_listening_locally: Signal<bool>,
+    pub jam_modal_open: Signal<bool>,
+    pub jam_status_error: Signal<Option<String>>,
+    pub jam_gen: Signal<Arc<AtomicU64>>,
+    pub jam_outbound_tx: Signal<Option<UnboundedSender<JamClientMessage>>>,
+    pub jam_clock_offset_ms: Signal<Arc<AtomicI64>>,
+    pub jam_playback_active: Signal<bool>,
+    pub jam_loaded_key: Signal<Arc<Mutex<Option<(String, String, String)>>>>,
+    #[cfg(feature = "web")]
+    pub(crate) jam_audio_slot: Signal<Rc<RefCell<Rc<Option<WebAudioEngine>>>>>,
 }
 
 pub fn use_studio() -> WebStudioContext {
@@ -2749,6 +2768,524 @@ impl WebStudioContext {
             }
         });
     }
+
+    pub fn is_jam_host_for(&self, room: &JamRoomSnapshot) -> bool {
+        let uid = self
+            .current_user_id
+            .peek()
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.bootstrap
+                    .peek()
+                    .as_ref()
+                    .map(|b| b.user_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let uname = self
+            .current_username
+            .peek()
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.bootstrap
+                    .peek()
+                    .as_ref()
+                    .map(|b| b.username.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        crate::jam::is_user_jam_host(room, uid.as_deref(), uname.as_deref())
+    }
+
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub fn is_jam_host_peek(&self) -> bool {
+        self.jam_room
+            .peek()
+            .as_ref()
+            .is_some_and(|room| self.is_jam_host_for(room))
+    }
+
+    pub fn send_jam_msg(&self, msg: JamClientMessage) {
+        if let Some(tx) = self.jam_outbound_tx.peek().as_ref() {
+            if let Err(err) = tx.unbounded_send(msg) {
+                warn!("Failed to queue Jam WS message: {err}");
+            }
+        }
+    }
+
+    pub fn build_jam_host_state_sync_msg(
+        &self,
+        player_state: Signal<PlayerState>,
+        position_secs: Signal<f64>,
+    ) -> Option<JamClientMessage> {
+        let room = self.jam_room.peek().clone()?;
+        if !self.is_jam_host_for(&room) || !*self.jam_playback_active.peek() {
+            return None;
+        }
+        let st = player_state.peek().clone();
+        let current_index = st.queue_index.unwrap_or(0);
+        let is_playing = st.status.is_active();
+        let pos_ms = {
+            #[cfg(feature = "web")]
+            {
+                self.jam_actual_audio_pos_ms(position_secs)
+            }
+            #[cfg(not(feature = "web"))]
+            {
+                (*position_secs.peek() * 1000.0).max(0.0) as u64
+            }
+        };
+        Some(JamClientMessage::HostStateSync {
+            current_index,
+            is_playing,
+            position_ms: pos_ms,
+        })
+    }
+
+    pub fn push_jam_host_state_sync_signals(
+        &self,
+        player_state: Signal<PlayerState>,
+        position_secs: Signal<f64>,
+    ) {
+        if let Some(msg) = self.build_jam_host_state_sync_msg(player_state, position_secs) {
+            self.send_jam_msg(msg);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_jam_host_state_sync(&self, player: PlayerContext) {
+        self.push_jam_host_state_sync_signals(player.state_signal(), player.position_signal());
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn resolve_and_mark_jam_stream_override(&self, song_id: &str) -> Option<String> {
+        if !*self.jam_playback_active.peek() || !self.is_jam_host_peek() {
+            return None;
+        }
+        let room = self.jam_room.peek().clone()?;
+        let item = room
+            .queue
+            .iter()
+            .find(|q| q.song_id == song_id)
+            .cloned()?;
+        if let Ok(mut guard) = self.jam_loaded_key.peek().lock() {
+            *guard = Some((room.room_id.clone(), item.id.clone(), item.song_id.clone()));
+        }
+        Some(crate::jam::jam_stream_url(&room.room_id, &item.song_id))
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn jam_load_audio(
+        &self,
+        mut player_state: Signal<PlayerState>,
+        song_id: &str,
+        stream_url: &str,
+        is_discovery: bool,
+        start_paused: bool,
+        start_position_secs: Option<f64>,
+    ) {
+        let slot = self.jam_audio_slot.peek().borrow().clone();
+        let Some(engine) = slot.as_ref() else {
+            return;
+        };
+
+        let next_gen = engine.load_gen.get().wrapping_add(1);
+        engine.load_gen.set(next_gen);
+        engine.pending_restore_autoplay_gen.set(None);
+        let _ = take_pending_restore(&engine.pending_restore);
+        engine
+            .pending_seek_secs
+            .set(start_position_secs.filter(|s| s.is_finite() && *s > 0.0));
+        *engine.loaded_track_id.borrow_mut() = Some(song_id.to_string());
+        engine
+            .scrobble
+            .borrow_mut()
+            .reset_with_discovery(song_id.to_string(), is_discovery);
+
+        let st_snap = player_state.peek().clone();
+        engine.audio.set_src(stream_url);
+        engine.audio.set_volume(f64::from(sanitize_volume(st_snap.volume)));
+        engine.audio.set_muted(st_snap.muted);
+
+        if start_paused {
+            let _ = engine.audio.pause();
+            return;
+        }
+
+        if let Ok(promise) = engine.audio.play() {
+            let gen_ref = Rc::clone(&engine.load_gen);
+            spawn(async move {
+                if wasm_bindgen_futures::JsFuture::from(promise).await.is_err()
+                    && gen_ref.get() == next_gen
+                    && player_state.peek().status.is_active()
+                {
+                    let mut w = player_state.write();
+                    w.status = PlaybackStatus::Paused;
+                    w.autoplay_blocked = true;
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn jam_play_audio(&self, mut player_state: Signal<PlayerState>) {
+        let slot = self.jam_audio_slot.peek().borrow().clone();
+        let Some(engine) = slot.as_ref() else {
+            return;
+        };
+        let expected_gen = engine.load_gen.get();
+        let gen_ref = Rc::clone(&engine.load_gen);
+        if let Ok(promise) = engine.audio.play() {
+            spawn(async move {
+                if wasm_bindgen_futures::JsFuture::from(promise).await.is_err()
+                    && gen_ref.get() == expected_gen
+                    && player_state.peek().status.is_active()
+                {
+                    let mut w = player_state.write();
+                    w.status = PlaybackStatus::Paused;
+                    w.autoplay_blocked = true;
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn jam_pause_audio(&self) {
+        let slot = self.jam_audio_slot.peek().borrow().clone();
+        if let Some(engine) = slot.as_ref() {
+            let _ = engine.audio.pause();
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn jam_stop_audio(&self) {
+        let slot = self.jam_audio_slot.peek().borrow().clone();
+        if let Some(engine) = slot.as_ref() {
+            clear_web_audio(engine);
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn jam_seek_audio(&self, target_secs: f64) {
+        if !target_secs.is_finite() {
+            return;
+        }
+        let clamped = target_secs.max(0.0);
+        let slot = self.jam_audio_slot.peek().borrow().clone();
+        if let Some(engine) = slot.as_ref() {
+            if engine.audio.ready_state() >= 1 {
+                engine.pending_seek_secs.set(None);
+                engine.audio.set_current_time(clamped);
+            } else {
+                engine.pending_seek_secs.set(Some(clamped));
+            }
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn jam_actual_audio_pos_ms(&self, position_secs: Signal<f64>) -> u64 {
+        let slot = self.jam_audio_slot.peek().borrow().clone();
+        if let Some(engine) = slot.as_ref() {
+            if engine.audio.ready_state() >= 1 && engine.audio.current_time().is_finite() {
+                return (engine.audio.current_time().max(0.0) * 1000.0) as u64;
+            }
+        }
+        (*position_secs.peek() * 1000.0).max(0.0) as u64
+    }
+
+    pub fn clear_jam_session(&mut self) {
+        self.jam_gen.peek().fetch_add(1, Ordering::SeqCst);
+        self.jam_outbound_tx.set(None);
+        self.jam_room.set(None);
+        self.jam_listening_locally.set(false);
+        self.jam_playback_active.set(false);
+        self.jam_status_error.set(None);
+        self.jam_clock_offset_ms.peek().store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.jam_loaded_key.peek().lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn refresh_active_jams(&mut self, auth: Auth) {
+        let mut studio = *self;
+        spawn(async move {
+            match auth.call(api::list_active_jams()).await {
+                Ok(list) => {
+                    studio.active_jams.set(list);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(friendly_error(&err)));
+                }
+            }
+        });
+    }
+
+    pub fn open_jam_modal(&mut self, auth: Auth) {
+        self.jam_modal_open.set(true);
+        self.jam_status_error.set(None);
+        self.refresh_active_jams(auth);
+    }
+
+    pub fn start_jam(
+        &mut self,
+        auth: Auth,
+        player: PlayerContext,
+        is_public: bool,
+        guests_can_control: bool,
+    ) {
+        if player.offline_only() {
+            self.jam_status_error
+                .set(Some("Disable Offline Only mode to start a Jam.".into()));
+            return;
+        }
+        let mut studio = *self;
+        studio.jam_status_error.set(None);
+
+        spawn(async move {
+            match auth
+                .call(api::create_jam(Some(is_public), Some(guests_can_control)))
+                .await
+            {
+                Ok(snapshot) => {
+                    let room_id = snapshot.room_id.clone();
+                    let code = snapshot.code.clone();
+                    studio.jam_listening_locally.set(false);
+                    studio.jam_playback_active.set(false);
+                    studio.jam_room.set(Some(snapshot));
+                    studio.show_toast(format!("Started Jam ({code})"));
+                    crate::jam::start_jam_ws(studio, player, room_id);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(friendly_error(&err)));
+                }
+            }
+        });
+    }
+
+    pub fn join_jam_room(&mut self, auth: Auth, player: PlayerContext, code: String) {
+        if player.offline_only() {
+            self.jam_status_error
+                .set(Some("Disable Offline Only mode to join a Jam.".into()));
+            return;
+        }
+        let clean = code.trim().to_string();
+        if clean.is_empty() {
+            self.jam_status_error
+                .set(Some("Enter a Jam code or room ID.".into()));
+            return;
+        }
+        let mut studio = *self;
+        studio.jam_status_error.set(None);
+
+        spawn(async move {
+            match auth.call(api::join_jam(clean)).await {
+                Ok(snapshot) => {
+                    let room_id = snapshot.room_id.clone();
+                    let room_code = snapshot.code.clone();
+                    let is_host = studio.is_jam_host_for(&snapshot);
+                    studio.jam_listening_locally.set(false);
+                    studio.jam_playback_active.set(false);
+                    if !is_host && player.is_playing() {
+                        #[cfg(feature = "web")]
+                        studio.jam_pause_audio();
+                        player.state_signal().write().status = PlaybackStatus::Paused;
+                    }
+                    studio.jam_room.set(Some(snapshot));
+                    studio.show_toast(format!("Joined Jam ({room_code})"));
+                    crate::jam::start_jam_ws(studio, player, room_id);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(friendly_error(&err)));
+                }
+            }
+        });
+    }
+
+    pub fn leave_jam_room(&mut self, auth: Auth, player: PlayerContext) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            self.clear_jam_session();
+            return;
+        };
+        let was_audio_jam =
+            *self.jam_listening_locally.peek() || *self.jam_playback_active.peek();
+        self.clear_jam_session();
+        if was_audio_jam {
+            #[cfg(feature = "web")]
+            self.jam_pause_audio();
+            if player.status().is_active() {
+                player.state_signal().write().status = PlaybackStatus::Paused;
+            }
+        }
+        let mut studio = *self;
+        spawn(async move {
+            let _ = auth.call(api::leave_jam(room.room_id)).await;
+            studio.show_toast("Left Jam");
+            studio.refresh_active_jams(auth);
+        });
+    }
+
+    pub fn end_jam_room(&mut self, auth: Auth, player: PlayerContext) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            self.clear_jam_session();
+            return;
+        };
+        let was_audio_jam =
+            *self.jam_listening_locally.peek() || *self.jam_playback_active.peek();
+        let mut studio = *self;
+        spawn(async move {
+            match auth.call(api::end_jam(room.room_id)).await {
+                Ok(()) => {
+                    studio.clear_jam_session();
+                    if was_audio_jam {
+                        #[cfg(feature = "web")]
+                        studio.jam_pause_audio();
+                        if player.status().is_active() {
+                            player.state_signal().write().status = PlaybackStatus::Paused;
+                        }
+                    }
+                    studio.show_toast("Ended Jam");
+                    studio.refresh_active_jams(auth);
+                }
+                Err(err) => {
+                    studio.jam_status_error.set(Some(friendly_error(&err)));
+                }
+            }
+        });
+    }
+
+    pub fn jam_queue_track(&mut self, track: PlayerTrack) {
+        if self.jam_room.peek().is_none() {
+            self.show_toast("Join or start a Jam first.");
+            return;
+        }
+        if track.id.trim().is_empty() {
+            self.show_toast("This track is not in a playable library yet.");
+            return;
+        }
+        let item = crate::jam::player_track_to_jam_input(&track);
+        self.send_jam_msg(JamClientMessage::QueueAdd { item });
+        self.show_toast(format!("Queued \"{}\" in Jam", track.title));
+    }
+
+    pub fn jam_remove_item(&mut self, item_id: String) {
+        self.send_jam_msg(JamClientMessage::QueueRemove { item_id });
+    }
+
+    pub fn jam_set_listening_locally_signals(
+        &mut self,
+        mut player_state: Signal<PlayerState>,
+        position_secs: Signal<f64>,
+        duration_secs: Signal<f64>,
+        enabled: bool,
+    ) {
+        self.jam_listening_locally.set(enabled);
+        self.send_jam_msg(JamClientMessage::SetListeningLocally { enabled });
+        let room_opt = self.jam_room.peek().clone();
+        if let Some(room) = room_opt {
+            let is_host = self.is_jam_host_for(&room);
+            if !is_host {
+                if enabled {
+                    crate::jam::sync_guest_listen_together_signals(
+                        self,
+                        player_state,
+                        position_secs,
+                        duration_secs,
+                        &room,
+                    );
+                } else {
+                    if let Ok(mut guard) = self.jam_loaded_key.peek().lock() {
+                        *guard = None;
+                    }
+                    #[cfg(feature = "web")]
+                    self.jam_pause_audio();
+                    let mut w = player_state.write();
+                    w.status = PlaybackStatus::Paused;
+                    w.autoplay_blocked = false;
+                }
+            }
+        }
+    }
+
+    pub fn jam_set_listening_locally(&mut self, player: PlayerContext, enabled: bool) {
+        self.jam_set_listening_locally_signals(
+            player.state_signal(),
+            player.position_signal(),
+            player.duration_signal(),
+            enabled,
+        );
+    }
+
+    pub fn jam_set_guests_can_control(&mut self, enabled: bool) {
+        self.send_jam_msg(JamClientMessage::SetGuestsCanControl { enabled });
+    }
+
+    pub fn jam_jump_to(&mut self, player: PlayerContext, index: usize) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            return;
+        };
+        if index >= room.queue.len() {
+            return;
+        }
+        if self.is_jam_host_for(&room) {
+            self.jam_playback_active.set(true);
+            crate::jam::load_jam_track_into_player(self, player, &room, index, false, None);
+            self.send_jam_msg(JamClientMessage::HostStateSync {
+                current_index: index,
+                is_playing: true,
+                position_ms: 0,
+            });
+        } else {
+            self.send_jam_msg(JamClientMessage::PlaybackControl {
+                action: JamPlaybackAction::JumpTo { index },
+            });
+        }
+    }
+
+    pub fn jam_playback_control(&mut self, player: PlayerContext, action: JamPlaybackAction) {
+        let Some(room) = self.jam_room.peek().clone() else {
+            return;
+        };
+        if self.is_jam_host_for(&room) {
+            if !*self.jam_playback_active.peek() {
+                if matches!(action, JamPlaybackAction::Play | JamPlaybackAction::TogglePlay)
+                    && !room.queue.is_empty()
+                {
+                    let idx = room.playback.current_index.min(room.queue.len() - 1);
+                    self.jam_jump_to(player, idx);
+                }
+                return;
+            }
+            match action {
+                JamPlaybackAction::Play => {
+                    if !player.is_playing() {
+                        player.toggle_play_pause();
+                    }
+                }
+                JamPlaybackAction::Pause => {
+                    if player.is_playing() {
+                        player.toggle_play_pause();
+                    }
+                }
+                JamPlaybackAction::TogglePlay => {
+                    player.toggle_play_pause();
+                }
+                JamPlaybackAction::Next => {
+                    player.next();
+                }
+                JamPlaybackAction::Previous => {
+                    player.previous();
+                }
+                JamPlaybackAction::Seek { position_ms } => {
+                    player.seek(position_ms as f64 / 1000.0);
+                }
+                JamPlaybackAction::JumpTo { index } => {
+                    self.jam_jump_to(player, index);
+                }
+            }
+        } else {
+            self.send_jam_msg(JamClientMessage::PlaybackControl { action });
+        }
+    }
 }
 
 /// Resolves the `acquire_states` map key and preserved metadata for an incoming WS
@@ -2943,7 +3480,7 @@ type AudioEventListener = (
 /// BEFORE calling `pause()` / `set_src("")` in `Drop` so unmounting on sign-out can never
 /// fire a callback into a dropped WASM closure.
 #[cfg(feature = "web")]
-struct WebAudioEngine {
+pub(crate) struct WebAudioEngine {
     audio: web_sys::HtmlAudioElement,
     load_gen: Rc<Cell<u64>>,
     loaded_track_id: Rc<RefCell<Option<String>>>,
@@ -3175,6 +3712,30 @@ pub fn WebStudioProvider(children: Element) -> Element {
     let library_import_event =
         use_signal(|| None::<shared::library_import::LibraryImportEvent>);
     let live_weather_location = use_signal(load_live_weather_location);
+    let mut current_user_id = use_signal(|| auth.peek_user_id());
+    let mut current_username = use_signal(|| None::<String>);
+    use_effect(move || {
+        let uid = auth.user_id();
+        let uname = auth.username();
+        if *current_user_id.peek() != uid {
+            current_user_id.set(uid);
+        }
+        if *current_username.peek() != uname {
+            current_username.set(uname);
+        }
+    });
+    let active_jams = use_signal(Vec::<JamSummary>::new);
+    let jam_room = use_signal(|| None::<JamRoomSnapshot>);
+    let jam_listening_locally = use_signal(|| false);
+    let jam_modal_open = use_signal(|| false);
+    let jam_status_error = use_signal(|| None::<String>);
+    let jam_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
+    let jam_outbound_tx = use_signal(|| None::<UnboundedSender<JamClientMessage>>);
+    let jam_clock_offset_ms = use_signal(|| Arc::new(AtomicI64::new(0)));
+    let jam_playback_active = use_signal(|| false);
+    let jam_loaded_key = use_signal(|| Arc::new(Mutex::new(None::<(String, String, String)>)));
+    #[cfg(feature = "web")]
+    let jam_audio_slot = use_signal(|| Rc::new(RefCell::new(Rc::new(None::<WebAudioEngine>))));
 
     #[allow(unused_mut)]
     let mut auto_download_signal = use_signal(|| None::<shared::download::AutoDownloadEvent>);
@@ -3238,6 +3799,20 @@ pub fn WebStudioProvider(children: Element) -> Element {
         archival_upgrades,
         library_import_event,
         live_weather_location,
+        current_user_id,
+        current_username,
+        active_jams,
+        jam_room,
+        jam_listening_locally,
+        jam_modal_open,
+        jam_status_error,
+        jam_gen,
+        jam_outbound_tx,
+        jam_clock_offset_ms,
+        jam_playback_active,
+        jam_loaded_key,
+        #[cfg(feature = "web")]
+        jam_audio_slot,
     });
 
     // Browser HTML5 <audio> engine
@@ -3526,6 +4101,21 @@ pub fn WebStudioProvider(children: Element) -> Element {
                         w.status = PlaybackStatus::Playing;
                         w.autoplay_blocked = false;
                     }
+                    if *studio_ref.jam_playback_active.peek() && studio_ref.is_jam_host_peek() {
+                        let current_index = state_sig.peek().queue_index.unwrap_or(0);
+                        let pos_ms = if audio_ref.ready_state() >= 1
+                            && audio_ref.current_time().is_finite()
+                        {
+                            (audio_ref.current_time().max(0.0) * 1000.0) as u64
+                        } else {
+                            (*pos_sig.peek() * 1000.0).max(0.0) as u64
+                        };
+                        studio_ref.send_jam_msg(JamClientMessage::HostStateSync {
+                            current_index,
+                            is_playing: true,
+                            position_ms: pos_ms,
+                        });
+                    }
                     persist_engine_session_now(
                         auth,
                         &audio_ref,
@@ -3619,6 +4209,21 @@ pub fn WebStudioProvider(children: Element) -> Element {
                 rt.in_scope(scope_id, || {
                     if state_sig.peek().status == PlaybackStatus::Playing {
                         state_sig.write().status = PlaybackStatus::Paused;
+                        if *studio_ref.jam_playback_active.peek() && studio_ref.is_jam_host_peek() {
+                            let current_index = state_sig.peek().queue_index.unwrap_or(0);
+                            let pos_ms = if audio_ref.ready_state() >= 1
+                                && audio_ref.current_time().is_finite()
+                            {
+                                (audio_ref.current_time().max(0.0) * 1000.0) as u64
+                            } else {
+                                (*pos_sig.peek() * 1000.0).max(0.0) as u64
+                            };
+                            studio_ref.send_jam_msg(JamClientMessage::HostStateSync {
+                                current_index,
+                                is_playing: false,
+                                position_ms: pos_ms,
+                            });
+                        }
                         persist_engine_session_now(
                             auth,
                             &audio_ref,
@@ -3729,6 +4334,14 @@ pub fn WebStudioProvider(children: Element) -> Element {
         }))
     });
 
+    #[cfg(feature = "web")]
+    {
+        let audio_for_slot = Rc::clone(&audio_handle);
+        use_hook(move || {
+            *jam_audio_slot.peek().borrow_mut() = audio_for_slot;
+        });
+    }
+
     // Keep O(1) pending discovery lookup map synchronized with `triage_tracks`, `optimistic_kept`,
     // and `discovery_lifetimes`, and normalize any matching tracks already in `player_state` or
     // loaded in `WebAudioEngine` (covers Navidrome setups where `ReportRealPath` is disabled).
@@ -3827,6 +4440,108 @@ pub fn WebStudioProvider(children: Element) -> Element {
     #[cfg(feature = "web")]
     let audio_for_cmd = Rc::clone(&audio_handle);
     let dispatcher = use_callback(move |mut cmd: PlayerCommand| {
+        let mut studio_cmd = studio;
+        // Intercept transport controls while participating in an active Soulbeet Jam.
+        let jam_room_snap = studio_cmd.jam_room.peek().clone();
+        if let Some(room) = jam_room_snap {
+            let is_host = studio_cmd.is_jam_host_for(&room);
+            let listening_locally = *studio_cmd.jam_listening_locally.peek();
+            if !is_host {
+                match &cmd {
+                    PlayerCommand::TogglePlayPause => {
+                        if listening_locally
+                            && player_state.peek().autoplay_blocked
+                            && room.playback.is_playing
+                        {
+                            player_state.write().autoplay_blocked = false;
+                            crate::jam::sync_guest_listen_together_signals(
+                                &studio_cmd,
+                                player_state,
+                                position_secs,
+                                duration_secs,
+                                &room,
+                            );
+                            return;
+                        }
+                        if room.guests_can_control {
+                            studio_cmd.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::TogglePlay,
+                            });
+                        } else {
+                            studio_cmd
+                                .show_toast("Host has restricted Jam playback controls.");
+                        }
+                        return;
+                    }
+                    PlayerCommand::Next => {
+                        if room.guests_can_control {
+                            studio_cmd.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::Next,
+                            });
+                        } else {
+                            studio_cmd
+                                .show_toast("Host has restricted Jam playback controls.");
+                        }
+                        return;
+                    }
+                    PlayerCommand::Previous => {
+                        if room.guests_can_control {
+                            studio_cmd.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::Previous,
+                            });
+                        } else {
+                            studio_cmd
+                                .show_toast("Host has restricted Jam playback controls.");
+                        }
+                        return;
+                    }
+                    PlayerCommand::Seek(secs) => {
+                        if room.guests_can_control {
+                            let pos_ms = (*secs * 1000.0).max(0.0) as u64;
+                            studio_cmd.send_jam_msg(JamClientMessage::PlaybackControl {
+                                action: JamPlaybackAction::Seek { position_ms: pos_ms },
+                            });
+                        } else {
+                            studio_cmd
+                                .show_toast("Host has restricted Jam playback controls.");
+                        }
+                        return;
+                    }
+                    PlayerCommand::TrackEnded if listening_locally => {
+                        // In Listen Together mode, wait for Host's next PlaybackUpdated rather
+                        // than advancing independently.
+                        #[cfg(feature = "web")]
+                        studio_cmd.jam_pause_audio();
+                        player_state.write().status = PlaybackStatus::Paused;
+                        return;
+                    }
+                    PlayerCommand::PlayTrack(_)
+                    | PlayerCommand::PlayQueue { .. }
+                    | PlayerCommand::LoadQueue { .. }
+                        if listening_locally =>
+                    {
+                        studio_cmd.jam_set_listening_locally_signals(
+                            player_state,
+                            position_secs,
+                            duration_secs,
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            } else if matches!(
+                cmd,
+                PlayerCommand::PlayTrack(_)
+                    | PlayerCommand::PlayQueue { .. }
+                    | PlayerCommand::LoadQueue { .. }
+            ) {
+                studio_cmd.jam_playback_active.set(false);
+                if let Ok(mut guard) = studio_cmd.jam_loaded_key.peek().lock() {
+                    *guard = None;
+                }
+            }
+        }
+
         // Normalize incoming tracks against pending discovery IDs (handles ReportRealPath=false).
         match &mut cmd {
             PlayerCommand::PlayTrack(t)
@@ -4017,6 +4732,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             &mut player_state,
                             *autoplay,
                             initial_seek,
+                            None,
                         );
                     }
                 }
@@ -4036,6 +4752,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             if let Some(track) = next_state.current_track.as_ref() {
                                 let is_disc = track.is_discovery
                                     || studio.is_pending_discovery_song(&track.id);
+                                let jam_url = studio.resolve_and_mark_jam_stream_override(&track.id);
                                 start_web_audio_track(
                                     engine,
                                     track,
@@ -4044,6 +4761,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                     &mut player_state,
                                     true,
                                     (pos > 0.0).then_some(pos),
+                                    jam_url.as_deref(),
                                 );
                             }
                         } else {
@@ -4076,6 +4794,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                         if let Some(track) = next_state.current_track.as_ref() {
                             let is_disc = track.is_discovery
                                 || studio.is_pending_discovery_song(&track.id);
+                            let jam_url = studio.resolve_and_mark_jam_stream_override(&track.id);
                             start_web_audio_track(
                                 engine,
                                 track,
@@ -4084,6 +4803,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                 &mut player_state,
                                 true,
                                 (pos > 0.0).then_some(pos),
+                                jam_url.as_deref(),
                             );
                         }
                     }
@@ -4099,6 +4819,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                         if let Some(track) = next_state.current_track.as_ref() {
                             let is_disc = track.is_discovery
                                 || studio.is_pending_discovery_song(&track.id);
+                            let jam_url = studio.resolve_and_mark_jam_stream_override(&track.id);
                             start_web_audio_track(
                                 engine,
                                 track,
@@ -4107,6 +4828,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                 &mut player_state,
                                 true,
                                 None,
+                                jam_url.as_deref(),
                             );
                         }
                     } else if matches!(cmd, PlayerCommand::Previous) && !track_changed {
@@ -4149,6 +4871,20 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     studio.connect_devices,
                     studio.local_device_id,
                 );
+            }
+
+            if *studio_cmd.jam_playback_active.peek()
+                && studio_cmd.is_jam_host_peek()
+                && matches!(
+                    cmd,
+                    PlayerCommand::TogglePlayPause
+                        | PlayerCommand::Next
+                        | PlayerCommand::Previous
+                        | PlayerCommand::TrackEnded
+                        | PlayerCommand::Seek(_)
+                )
+            {
+                studio_cmd.push_jam_host_state_sync_signals(player_state, position_secs);
             }
         }
     });
@@ -4757,6 +5493,7 @@ fn start_web_audio_restore(
 }
 
 #[cfg(feature = "web")]
+#[allow(clippy::too_many_arguments)]
 fn start_web_audio_track(
     engine: &WebAudioEngine,
     track: &PlayerTrack,
@@ -4765,6 +5502,7 @@ fn start_web_audio_track(
     player_state: &mut Signal<PlayerState>,
     autoplay: bool,
     initial_seek_secs: Option<f64>,
+    jam_stream_override: Option<&str>,
 ) {
     let state_snap = player_state.peek().clone();
     if state_snap.offline_only && !track.is_offline_cached {
@@ -4774,18 +5512,22 @@ fn start_web_audio_track(
         );
         return;
     }
-    let Some(info) = nav else {
-        clear_web_audio(engine);
-        player_state.write().status =
-            PlaybackStatus::Error("Connect Navidrome in Settings to stream audio.".to_string());
-        return;
-    };
     if track.id.is_empty() {
         clear_web_audio(engine);
         player_state.write().status =
             PlaybackStatus::Error("Track is not indexed in Navidrome yet.".to_string());
         return;
     }
+    let url = if let Some(jurl) = jam_stream_override {
+        jurl.to_string()
+    } else if let Some(info) = nav {
+        ui::subsonic_stream_url(info, &track.id)
+    } else {
+        clear_web_audio(engine);
+        player_state.write().status =
+            PlaybackStatus::Error("Connect Navidrome in Settings to stream audio.".to_string());
+        return;
+    };
 
     let next_gen = engine.load_gen.get().wrapping_add(1);
     engine.load_gen.set(next_gen);
@@ -4799,7 +5541,6 @@ fn start_web_audio_track(
         .borrow_mut()
         .reset_with_discovery(track.id.clone(), is_discovery);
 
-    let url = ui::subsonic_stream_url(info, &track.id);
     engine.audio.set_src(&url);
     engine.audio.set_volume(f64::from(state_snap.volume));
     engine.audio.set_muted(state_snap.muted);

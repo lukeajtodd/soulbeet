@@ -170,6 +170,7 @@ fn StudioShellContent() -> Element {
         spawn(async move {
             // Flush any staged pending-discovery drop before ending the session.
             studio.flush_pending_drops_now(auth).await;
+            studio.clear_jam_session();
             let failed = auth.logout().await.err();
             if failed.is_none() {
                 clear_persisted_web_session();
@@ -233,6 +234,9 @@ fn StudioShellContent() -> Element {
     let current_manual_modal = studio.manual_choice_modal.read().clone();
     let current_toast = studio.toast_notice.read().clone();
     let hide_topbar_search = matches!(route, Route::SearchPage {});
+    let jam_room_snap = studio.jam_room.read().clone();
+    let jam_member_count = jam_room_snap.as_ref().map(|r| r.members.len());
+    let in_jam = jam_room_snap.is_some();
 
     rsx! {
         // Pin the shell to the live layout viewport (`fixed inset-0`) instead of `h-screen`
@@ -295,6 +299,8 @@ fn StudioShellContent() -> Element {
                         needs_attention_count: needs_attention,
                         culture_badge,
                         hide_search_bar: hide_topbar_search,
+                        on_open_jam: Some(EventHandler::new(move |_| studio.open_jam_modal(auth))),
+                        jam_member_count,
                     }
 
                     // Status & System Health Banners
@@ -413,6 +419,11 @@ fn StudioShellContent() -> Element {
                 on_rate: move |(track, rating)| studio.rate_track(auth, player, track, rating),
                 on_start_radio: move |track| studio.start_radio(auth, player, track),
                 on_share: move |track| studio.open_share_track(&track),
+                on_add_to_jam: if in_jam {
+                    Some(EventHandler::new(move |track| studio.jam_queue_track(track)))
+                } else {
+                    None
+                },
                 on_claim_active_device: move |_| {
                     studio.send_connect(ConnectClientMessage::ClaimActive);
                 },
@@ -664,6 +675,13 @@ fn StudioShellContent() -> Element {
                 }
             }
 
+            // Soulbeet Jams Collaborative Listening Modal
+            if (studio.jam_modal_open)() {
+                crate::jam::WebJamModal {
+                    on_close: move |_| studio.jam_modal_open.set(false),
+                }
+            }
+
             // Ctrl+K Command Palette
             CommandPalette {
                 is_open: (studio.cmdk_open)(),
@@ -802,6 +820,19 @@ fn build_palette_commands(
             category: PaletteCategory::Navigation,
             shortcut: None,
             keywords: vec!["config".into(), "navidrome".into()],
+        },
+        PaletteCommand {
+            id: "jam.open".into(),
+            label: "Open Soulbeet Jam".into(),
+            subtitle: Some("Start or join a collaborative listening session".into()),
+            category: PaletteCategory::Navigation,
+            shortcut: None,
+            keywords: vec![
+                "jam".into(),
+                "listen".into(),
+                "party".into(),
+                "together".into(),
+            ],
         },
         PaletteCommand {
             id: "auth.logout".into(),
@@ -972,6 +1003,7 @@ fn execute_palette_command(
         "nav.library" => navigate_to_section(nav, StudioNavSection::Library),
         "nav.activity" => navigate_to_section(nav, StudioNavSection::Activity),
         "nav.settings" => navigate_to_section(nav, StudioNavSection::Settings),
+        "jam.open" => studio.open_jam_modal(auth),
         "playlist.new" => studio.open_create_playlist("", Vec::new()),
         "play.toggle" => player.toggle_play_pause(),
         "play.next" => player.next(),

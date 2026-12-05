@@ -238,6 +238,7 @@ pub fn DiscoverPage() -> Element {
             .as_ref()
             .is_some_and(|p| p.status == GenerationStatus::Running);
     let nav_status = auth.navidrome_status();
+    let in_jam = studio.jam_room.read().is_some();
     let nav_unlinked = matches!(
         nav_status,
         NavidromeStatus::NotLinked | NavidromeStatus::InvalidCredentials | NavidromeStatus::Unknown
@@ -789,6 +790,7 @@ pub fn DiscoverPage() -> Element {
                                 let t_drop = track.clone();
                                 let t_rate = track.clone();
                                 let t_inspect = track.clone();
+                                let t_jam = track.clone();
                                 rsx! {
                                     TrackRow {
                                         key: "disc-triage-{dt.id}",
@@ -821,6 +823,7 @@ pub fn DiscoverPage() -> Element {
                                         on_add_to_playlist: move |_| {
                                             studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                         },
+                                        on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                         on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                         on_album_click: move |album| studio.navigate_to_album(nav, album),
                                         on_keep: move |_| studio.keep_track(auth, player, t_keep.clone()),
