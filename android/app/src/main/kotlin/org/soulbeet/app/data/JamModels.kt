@@ -226,7 +226,7 @@ sealed interface JamServerEvent {
 interface JamWsListener {
     fun onOpen() {}
     fun onEvent(event: JamServerEvent)
-    fun onFailure(error: Throwable)
+    fun onFailure(error: Throwable, httpStatus: Int? = null)
     fun onClosed(code: Int, reason: String)
 }
 

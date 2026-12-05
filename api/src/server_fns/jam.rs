@@ -277,7 +277,12 @@ pub async fn jam_ws(
                         match received {
                             Ok(JamEnvelope::Broadcast(event)) => {
                                 let is_closed = matches!(event, JamServerEvent::RoomClosed { .. });
-                                if socket.send(event).await.is_err() || is_closed {
+                                let send_err = socket.send(event).await.is_err();
+                                if is_closed && !send_err {
+                                    // Give reverse proxies a brief window to flush the RoomClosed frame before TCP FIN.
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                }
+                                if send_err || is_closed {
                                     break;
                                 }
                             }

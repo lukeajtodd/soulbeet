@@ -1400,7 +1400,7 @@ class SoulbeetApiClient(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    listener.onFailure(t)
+                    listener.onFailure(t, response?.code)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

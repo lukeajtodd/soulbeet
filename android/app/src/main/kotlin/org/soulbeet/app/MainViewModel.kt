@@ -2318,12 +2318,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    override fun onFailure(error: Throwable) {
+                    override fun onFailure(error: Throwable, httpStatus: Int?) {
                         if (jamWsGen.get() != gen) return
                         viewModelScope.launch {
                             jamPingJob?.cancel()
                             jamWebSocket = null
-                            if (!jamUserLeftOrEnded && _uiState.value.jamRoom?.roomId == roomId) {
+                            if (httpStatus in setOf(403, 404, 409, 410)) {
+                                closeJamWebSocket(userInitiated = true)
+                                _uiState.update {
+                                    it.copy(
+                                        jamRoom = null,
+                                        jamListeningLocally = false,
+                                        jamLoading = false,
+                                        jamError = null,
+                                    )
+                                }
+                                refreshActiveJams()
+                                showNotice("Jam ended")
+                            } else if (!jamUserLeftOrEnded && _uiState.value.jamRoom?.roomId == roomId) {
                                 scheduleJamReconnect(roomId)
                             }
                         }
