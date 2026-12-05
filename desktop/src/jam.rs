@@ -956,19 +956,23 @@ pub fn start_jam_ws(mut studio: DesktopStudio, player: PlayerContext, room_id: S
                                 let next_offset = smooth_clock_offset(prev, &mut best_rtt, rtt_ms, sample);
                                 offset_arc.store(next_offset, Ordering::Relaxed);
 
-                                if let Some(room) = studio.jam_room.peek().clone() {
+                                let room_opt = studio.jam_room.peek().clone();
+                                if let Some(room) = room_opt {
                                     let is_host = studio.is_jam_host_for(&room);
-                                    if !is_host && *studio.jam_listening_locally.peek() {
+                                    let listening = *studio.jam_listening_locally.peek();
+                                    if !is_host && listening {
                                         sync_guest_listen_together(studio, player, &room).await;
                                     }
                                 }
                             }
                             JamEventOutcome::RoomUpdated => {
-                                if let Some(room) = studio.jam_room.peek().clone() {
+                                let room_opt = studio.jam_room.peek().clone();
+                                if let Some(room) = room_opt {
                                     let is_host = studio.is_jam_host_for(&room);
+                                    let listening = *studio.jam_listening_locally.peek();
                                     if is_host {
                                         apply_remote_playback_on_host(studio, player, &room).await;
-                                    } else if *studio.jam_listening_locally.peek() {
+                                    } else if listening {
                                         sync_guest_listen_together(studio, player, &room).await;
                                     } else if player.is_playing() {
                                         studio.send_mpv(MpvCommand::Pause);
@@ -978,9 +982,12 @@ pub fn start_jam_ws(mut studio: DesktopStudio, player: PlayerContext, room_id: S
                                 }
                             }
                             JamEventOutcome::QueueUpdated => {
-                                if let Some(room) = studio.jam_room.peek().clone() {
+                                let room_opt = studio.jam_room.peek().clone();
+                                if let Some(room) = room_opt {
                                     let is_host = studio.is_jam_host_for(&room);
-                                    if is_host && *studio.jam_playback_active.peek() {
+                                    let host_active = *studio.jam_playback_active.peek();
+                                    let listening = *studio.jam_listening_locally.peek();
+                                    if is_host && host_active {
                                         let cfg_now = studio.config.peek().clone();
                                         let core_now = studio.core.peek().clone();
                                         let next_q = resolve_jam_player_queue(
@@ -1002,17 +1009,19 @@ pub fn start_jam_ws(mut studio: DesktopStudio, player: PlayerContext, room_id: S
                                         }
                                         drop(w);
                                         studio.push_mini_snapshot(player);
-                                    } else if !is_host && *studio.jam_listening_locally.peek() {
+                                    } else if !is_host && listening {
                                         sync_guest_listen_together(studio, player, &room).await;
                                     }
                                 }
                             }
                             JamEventOutcome::PlaybackUpdated => {
-                                if let Some(room) = studio.jam_room.peek().clone() {
+                                let room_opt = studio.jam_room.peek().clone();
+                                if let Some(room) = room_opt {
                                     let is_host = studio.is_jam_host_for(&room);
+                                    let listening = *studio.jam_listening_locally.peek();
                                     if is_host {
                                         apply_remote_playback_on_host(studio, player, &room).await;
-                                    } else if *studio.jam_listening_locally.peek() {
+                                    } else if listening {
                                         sync_guest_listen_together(studio, player, &room).await;
                                     } else if player.is_playing() {
                                         studio.send_mpv(MpvCommand::Pause);

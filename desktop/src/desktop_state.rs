@@ -1617,6 +1617,7 @@ pub struct DesktopStudio {
     pub jam_outbound_tx: Signal<Option<mpsc::UnboundedSender<JamClientMessage>>>,
     pub jam_clock_offset_ms: Signal<Arc<AtomicI64>>,
     pub jam_playback_active: Signal<bool>,
+    #[allow(clippy::type_complexity)]
     pub jam_loaded_key: Signal<Arc<Mutex<Option<(String, String, String)>>>>,
     pub lyrics: Signal<Vec<TrackLyrics>>,
     pub lyrics_loading: Signal<bool>,
