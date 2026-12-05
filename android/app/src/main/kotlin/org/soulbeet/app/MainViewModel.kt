@@ -1,8 +1,12 @@
 package org.soulbeet.app
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -166,6 +170,21 @@ enum class ContainerKind {
 data class UiNotice(
     val message: String,
     val isError: Boolean = false,
+)
+
+enum class AudioOutputKind {
+    SPEAKER,
+    BLUETOOTH,
+    WIRED,
+    USB,
+    OTHER,
+}
+
+data class AudioOutputDeviceUi(
+    val id: Int,
+    val name: String,
+    val typeLabel: String,
+    val kind: AudioOutputKind,
 )
 
 data class PinDownloadProgress(
@@ -353,6 +372,8 @@ data class AppUiState(
     val jamLoading: Boolean = false,
     val jamError: String? = null,
     val showSettingsSheet: Boolean = false,
+    val audioOutputs: List<AudioOutputDeviceUi> = emptyList(),
+    val selectedAudioOutputId: Int? = null,
     val showTransfersSheet: Boolean = false,
     val transferSnapshot: FfiTransferSnapshot? = null,
     val matchPickerState: MatchPickerUiState? = null,
@@ -546,6 +567,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         mediaBridge.connect()
+        refreshAudioOutputs()
 
         // Observe persisted preferences (OLED, Offline Only, Auto secondary action, recent searches).
         viewModelScope.launch {
@@ -1150,8 +1172,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (show) {
+            refreshAudioOutputs()
             viewModelScope.launch { refreshOutboxAndCacheStats() }
             loadAcceptShares()
+        }
+    }
+
+    fun refreshAudioOutputs() {
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val rawDevices = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+        val mapped = rawDevices
+            .distinctBy { it.id }
+            .mapNotNull { device -> mapAudioOutputDevice(device) }
+        var clearedSelection = false
+        _uiState.update { state ->
+            val currentSelected = state.selectedAudioOutputId
+            val stillConnected = currentSelected == null || mapped.any { it.id == currentSelected }
+            if (!stillConnected) {
+                clearedSelection = true
+            }
+            state.copy(
+                audioOutputs = mapped,
+                selectedAudioOutputId = if (stillConnected) currentSelected else null,
+            )
+        }
+        if (clearedSelection) {
+            mediaBridge.setPreferredAudioDevice(null)
+        }
+    }
+
+    fun selectAudioOutput(deviceId: Int?) {
+        val matched = deviceId?.let { id -> _uiState.value.audioOutputs.firstOrNull { it.id == id } }
+        val effectiveId = matched?.id
+        _uiState.update { it.copy(selectedAudioOutputId = effectiveId) }
+        mediaBridge.setPreferredAudioDevice(effectiveId)
+        val label = matched?.name ?: "System Default"
+        showNotice("Audio output: $label")
+    }
+
+    private fun mapAudioOutputDevice(device: AudioDeviceInfo): AudioOutputDeviceUi? {
+        val productName = device.productName?.toString()?.trim().orEmpty()
+        return when {
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> AudioOutputDeviceUi(
+                id = device.id,
+                name = "Phone Speaker",
+                typeLabel = "Speaker",
+                kind = AudioOutputKind.SPEAKER,
+            )
+
+            device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> AudioOutputDeviceUi(
+                id = device.id,
+                name = productName.ifBlank { "Wired Headphones" },
+                typeLabel = "Wired",
+                kind = AudioOutputKind.WIRED,
+            )
+
+            device.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                device.type == AudioDeviceInfo.TYPE_USB_HEADSET -> AudioOutputDeviceUi(
+                id = device.id,
+                name = productName.ifBlank { "USB Audio" },
+                typeLabel = "USB",
+                kind = AudioOutputKind.USB,
+            )
+
+            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> AudioOutputDeviceUi(
+                id = device.id,
+                name = productName.ifBlank { "Bluetooth Audio" },
+                typeLabel = "Bluetooth",
+                kind = AudioOutputKind.BLUETOOTH,
+            )
+
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET -> AudioOutputDeviceUi(
+                id = device.id,
+                name = productName.ifBlank { "BLE Headset" },
+                typeLabel = "BLE Audio",
+                kind = AudioOutputKind.BLUETOOTH,
+            )
+
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER -> AudioOutputDeviceUi(
+                id = device.id,
+                name = productName.ifBlank { "BLE Speaker" },
+                typeLabel = "BLE Audio",
+                kind = AudioOutputKind.BLUETOOTH,
+            )
+
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                device.type == AudioDeviceInfo.TYPE_HEARING_AID -> AudioOutputDeviceUi(
+                id = device.id,
+                name = productName.ifBlank { "Hearing Aid" },
+                typeLabel = "Hearing Aid",
+                kind = AudioOutputKind.OTHER,
+            )
+
+            else -> null
         }
     }
 

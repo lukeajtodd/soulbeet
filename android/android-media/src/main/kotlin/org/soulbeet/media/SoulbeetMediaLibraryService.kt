@@ -1,6 +1,9 @@
 package org.soulbeet.media
 
+import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -856,6 +859,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                     for (cmd in AutoCustomActions.ALL_SESSION_COMMANDS) {
                         add(cmd)
                     }
+                    add(COMMAND_SET_PREFERRED_AUDIO_DEVICE)
                 }
                 .build()
 
@@ -1071,6 +1075,19 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             customCommand: SessionCommand,
             args: Bundle,
         ): ListenableFuture<SessionResult> = serviceScope.future(Dispatchers.Main.immediate) {
+            if (customCommand.customAction == ACTION_SET_PREFERRED_AUDIO_DEVICE) {
+                val deviceId = args.getInt(EXTRA_AUDIO_DEVICE_ID, -1)
+                val matchedDevice: AudioDeviceInfo? = if (deviceId >= 0) {
+                    val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                        ?.firstOrNull { it.id == deviceId }
+                } else {
+                    null
+                }
+                player?.setPreferredAudioDevice(matchedDevice)
+                return@future SessionResult(SessionResult.RESULT_SUCCESS)
+            }
+
             val core = withContext(Dispatchers.IO) { awaitCore() }
                 ?: return@future SessionResult(SessionError.ERROR_INVALID_STATE)
 
@@ -1565,6 +1582,12 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
     }
 
     companion object {
+        const val ACTION_SET_PREFERRED_AUDIO_DEVICE: String =
+            "org.soulbeet.media.SET_PREFERRED_AUDIO_DEVICE"
+        const val EXTRA_AUDIO_DEVICE_ID: String = "audio_device_id"
+        private val COMMAND_SET_PREFERRED_AUDIO_DEVICE: SessionCommand =
+            SessionCommand(ACTION_SET_PREFERRED_AUDIO_DEVICE, Bundle.EMPTY)
+
         private const val PROGRESS_POLL_INTERVAL_MS: Long = 1_000L
         private const val DETACHED_SAVE_TIMEOUT_MS: Long = 2_000L
         private const val MAX_COVER_ART_PREFETCH_BATCH: Int = 24

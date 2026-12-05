@@ -16,15 +16,23 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.BluetoothAudio
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nightlight
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -52,10 +60,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.soulbeet.app.AppUiState
+import org.soulbeet.app.AudioOutputKind
 import org.soulbeet.app.BuildConfig
 import org.soulbeet.app.UiNotice
 import org.soulbeet.app.theme.LocalSoulbeetColors
@@ -73,6 +84,8 @@ fun SettingsSheet(
     onToggleOled: (Boolean) -> Unit,
     onSelectAutoSecondaryAction: (LibrarySecondaryAction) -> Unit,
     onSelectQualityProfile: (String) -> Unit,
+    onSelectAudioOutput: (Int?) -> Unit,
+    onRefreshAudioOutputs: () -> Unit,
     onToggleAcceptShares: (Boolean) -> Unit,
     onRetryAcceptShares: () -> Unit,
     onOpenShareHistory: () -> Unit,
@@ -220,6 +233,84 @@ fun SettingsSheet(
                         onClick = { onSelectQualityProfile(OfflineSyncWorker.PROFILE_LOSSLESS_FLAC) },
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            HorizontalDivider(color = colors.borderSubtle)
+
+            // 3b. Audio Output Device Picker
+            Surface(
+                color = colors.surface,
+                shape = SoulbeetShapes.md,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = null,
+                                tint = colors.leafText,
+                            )
+                            Column {
+                                Text("Audio Output", style = type.body, color = colors.textPrimary)
+                                Text(
+                                    text = "Routes Soulbeet playback independently of default media output.",
+                                    style = type.bodySm,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onRefreshAudioOutputs,
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Refresh audio outputs",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    AudioOutputRow(
+                        label = "System Default",
+                        subtitle = "Follow Android media routing",
+                        icon = Icons.AutoMirrored.Filled.VolumeUp,
+                        selected = state.selectedAudioOutputId == null,
+                        onClick = { onSelectAudioOutput(null) },
+                    )
+
+                    state.audioOutputs.forEach { device ->
+                        val icon = when (device.kind) {
+                            AudioOutputKind.SPEAKER -> Icons.Filled.PhoneAndroid
+                            AudioOutputKind.BLUETOOTH -> Icons.Filled.BluetoothAudio
+                            AudioOutputKind.WIRED -> Icons.Filled.Headphones
+                            AudioOutputKind.USB -> Icons.Filled.Usb
+                            AudioOutputKind.OTHER -> Icons.Filled.Speaker
+                        }
+                        AudioOutputRow(
+                            label = device.name,
+                            subtitle = device.typeLabel,
+                            icon = icon,
+                            selected = state.selectedAudioOutputId == device.id,
+                            onClick = { onSelectAudioOutput(device.id) },
+                        )
+                    }
                 }
             }
 
@@ -687,6 +778,77 @@ private fun ChangePasswordDialog(
             }
         },
     )
+}
+
+@Composable
+private fun AudioOutputRow(
+    label: String,
+    subtitle: String?,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    Surface(
+        onClick = onClick,
+        color = if (selected) colors.leafSurface else colors.surfaceHigh,
+        shape = SoulbeetShapes.md,
+        border = BorderStroke(
+            1.dp,
+            if (selected) colors.leafText.copy(alpha = 0.5f) else colors.borderSubtle,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (selected) colors.leafText else colors.textSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column {
+                    Text(
+                        text = label,
+                        style = type.bodySm,
+                        color = if (selected) colors.leafText else colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = type.monoXs,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "Selected",
+                    tint = colors.leafText,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
 }
 
 @Composable

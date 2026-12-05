@@ -490,6 +490,17 @@ class MediaControllerBridge(
         _playbackPositionMs.value = 0L
     }
 
+    fun setPreferredAudioDevice(deviceId: Int?) {
+        val active = controller ?: return
+        val args = Bundle().apply {
+            putInt(SoulbeetMediaLibraryService.EXTRA_AUDIO_DEVICE_ID, deviceId ?: -1)
+        }
+        active.sendCustomCommand(
+            SessionCommand(SoulbeetMediaLibraryService.ACTION_SET_PREFERRED_AUDIO_DEVICE, Bundle.EMPTY),
+            args,
+        )
+    }
+
     fun sendCustomAction(action: String): ListenableFuture<SessionResult>? {
         val active = controller ?: return null
         return active.sendCustomCommand(SessionCommand(action, Bundle.EMPTY), Bundle.EMPTY)

@@ -560,6 +560,8 @@ private fun MainStudioShell(
             onToggleOled = viewModel::toggleOledMode,
             onSelectAutoSecondaryAction = viewModel::setLibrarySecondaryAction,
             onSelectQualityProfile = viewModel::setAudioQualityProfile,
+            onSelectAudioOutput = viewModel::selectAudioOutput,
+            onRefreshAudioOutputs = viewModel::refreshAudioOutputs,
             onToggleAcceptShares = viewModel::setAcceptShares,
             onRetryAcceptShares = viewModel::loadAcceptShares,
             onOpenShareHistory = viewModel::openShareHistory,
