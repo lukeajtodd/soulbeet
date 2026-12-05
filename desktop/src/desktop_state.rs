@@ -4770,6 +4770,20 @@ impl DesktopStudio {
                     studio.refresh_cache_and_playlists().await;
                     studio.bump_library();
 
+                    // Populate Navidrome credentials from Soulbeet bootstrap before preloading
+                    // any persisted playback session so uncached tracks don't fail with
+                    // `not configured: navidrome credentials`.
+                    if !core.is_offline_only()
+                        && next_config.navidrome.is_none()
+                        && next_config.soulbeet_base_url.is_some()
+                    {
+                        if let Err(err) = core.fetch_bootstrap().await {
+                            tracing::warn!(
+                                "initial bootstrap before session restore failed: {err}"
+                            );
+                        }
+                    }
+
                     // Restore persisted playback session AND preload paused into libmpv at exact position
                     if player.state_signal().peek().queue.is_empty() {
                         if let Ok(Some(session)) = core.load_playback_session().await {
