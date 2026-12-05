@@ -44,10 +44,18 @@ fn main() {
         .unwrap_or_else(|_| EnvFilter::new("desktop=info,client_core=info,warn"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
+    let window_icon = dioxus_desktop::tao::window::Icon::from_rgba(
+        include_bytes!("../assets/window-icon-32x32.rgba").to_vec(),
+        32,
+        32,
+    )
+    .ok();
+
     let cfg = Config::new()
         .with_window(
             WindowBuilder::new()
                 .with_title("Soulbeet Studio")
+                .with_window_icon(window_icon)
                 .with_inner_size(LogicalSize::new(1360.0, 860.0))
                 .with_min_inner_size(LogicalSize::new(960.0, 640.0)),
         )

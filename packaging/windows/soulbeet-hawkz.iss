@@ -14,6 +14,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist
 OutputBaseFilename=Soulbeet-hawkz-Setup
+SetupIconFile=..\..\web\assets\favicon.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
