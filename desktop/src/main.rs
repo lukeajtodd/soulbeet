@@ -52,6 +52,7 @@ fn main() {
     .ok();
 
     let cfg = Config::new()
+        .with_menu(None)
         .with_window(
             WindowBuilder::new()
                 .with_title("Soulbeet Studio")
