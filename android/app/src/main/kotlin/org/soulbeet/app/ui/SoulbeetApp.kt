@@ -53,6 +53,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +67,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.soulbeet.app.AppTab
 import org.soulbeet.app.AppUiState
@@ -102,6 +106,19 @@ import kotlin.math.abs
 @Composable
 fun SoulbeetApp(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.checkForAppUpdateIfStale()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     SoulbeetTheme(oledMode = state.config.oledMode) {
         val colors = LocalSoulbeetColors.current
@@ -522,6 +539,7 @@ private fun MainStudioShell(
             onSubmitChangePassword = viewModel::submitChangePassword,
             onTriggerSync = { viewModel.triggerManualSync() },
             onDrainOutbox = viewModel::drainOutboxNow,
+            onCheckForUpdates = viewModel::checkForUpdatesNow,
             onSignOut = viewModel::disconnectSession,
             notice = state.notice,
             onDismissNotice = viewModel::dismissNotice,

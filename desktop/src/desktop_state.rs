@@ -1624,6 +1624,7 @@ pub struct DesktopStudio {
     pub update_installing: Signal<bool>,
     pub update_error: Signal<Option<String>>,
     pub update_checked: Signal<bool>,
+    pub update_checking: Signal<bool>,
 }
 
 /// Bounded FIFO buffer for `AcquireAndPlayEvent` frames that arrive over `/api/downloads/updates`
@@ -4752,10 +4753,35 @@ impl DesktopStudio {
             {
                 self.update_checked.set(true);
                 spawn(async move {
-                    if let Some(update) = check_for_update(&base_url).await {
-                        studio.available_update.set(Some(update));
-                        studio.update_dismissed.set(false);
-                        studio.update_error.set(None);
+                    loop {
+                        if let Some(update) = check_for_update(&base_url).await {
+                            let still_active = {
+                                let cfg = studio.config.peek();
+                                !cfg.offline_only
+                                    && cfg.soulbeet_base_url.as_deref() == Some(base_url.as_str())
+                            };
+                            if still_active {
+                                let is_newer = studio
+                                    .available_update
+                                    .peek()
+                                    .as_ref()
+                                    .is_none_or(|prev| update.build > prev.build);
+                                studio.available_update.set(Some(update));
+                                if is_newer {
+                                    studio.update_dismissed.set(false);
+                                    studio.update_error.set(None);
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+                        let still_active = {
+                            let cfg = studio.config.peek();
+                            !cfg.offline_only
+                                && cfg.soulbeet_base_url.as_deref() == Some(base_url.as_str())
+                        };
+                        if !still_active {
+                            break;
+                        }
                     }
                 });
             }
@@ -4924,6 +4950,7 @@ impl DesktopStudio {
         self.update_installing.set(false);
         self.update_error.set(None);
         self.update_checked.set(false);
+        self.update_checking.set(false);
     }
 
     pub fn install_available_update(&mut self) {
@@ -4952,6 +4979,57 @@ impl DesktopStudio {
     pub fn dismiss_update_banner(&mut self) {
         self.update_dismissed.set(true);
         self.update_error.set(None);
+    }
+
+    pub fn check_for_updates_now(&mut self) {
+        if *self.update_checking.peek() {
+            return;
+        }
+        let base_url = {
+            let cfg = self.config.peek();
+            if cfg.offline_only {
+                return;
+            }
+            match cfg
+                .soulbeet_base_url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+            {
+                Some(u) => u,
+                None => return,
+            }
+        };
+        self.update_checking.set(true);
+        self.update_error.set(None);
+        let mut studio = *self;
+        spawn(async move {
+            let result = check_for_update(&base_url).await;
+            studio.update_checking.set(false);
+            let still_active = {
+                let cfg = studio.config.peek();
+                !cfg.offline_only && cfg.soulbeet_base_url.as_deref() == Some(base_url.as_str())
+            };
+            if !still_active {
+                return;
+            }
+            match result {
+                Some(update) => {
+                    let version = update.version.clone();
+                    studio.available_update.set(Some(update));
+                    studio.update_dismissed.set(false);
+                    studio.update_error.set(None);
+                    studio
+                        .status_toast
+                        .set(Some(format!("Update available: {version}")));
+                }
+                None => {
+                    studio.status_toast.set(Some(format!(
+                        "Soulbeet is up to date (build {})",
+                        crate::updater::current_build_number()
+                    )));
+                }
+            }
+        });
     }
 
     // --- Authenticated Playlist CRUD against Soulbeet Server (/api/playlists/*) ---
@@ -5789,6 +5867,7 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
     let update_installing = use_signal(|| false);
     let update_error = use_signal(|| None::<String>);
     let update_checked = use_signal(|| false);
+    let update_checking = use_signal(|| false);
 
     // Reset LC_NUMERIC=C right after GTK3 initializes the window and before libmpv starts!
     let mpv_events_slot = use_hook(|| {
@@ -5896,6 +5975,7 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
         update_installing,
         update_error,
         update_checked,
+        update_checking,
     };
     use_context_provider(|| studio);
 

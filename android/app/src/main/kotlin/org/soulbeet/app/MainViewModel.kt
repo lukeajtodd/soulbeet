@@ -362,6 +362,7 @@ data class AppUiState(
     val acceptSharesSaving: Boolean = false,
     val acceptSharesError: String? = null,
     val availableUpdate: AppUpdateInfo? = null,
+    val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
     val updateError: String? = null,
     val notice: UiNotice? = null,
@@ -481,6 +482,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val ssoProviderGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var lastUpdateCheckMs: Long = 0L
     private val secureRandom = SecureRandom()
     private var pendingOidcLogin: PendingOidcLogin? = null
     private val pinOperationJobs = mutableMapOf<FfiPinTarget, Job>()
@@ -4727,16 +4729,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun checkForAppUpdate(baseUrl: String) {
+    fun checkForAppUpdateIfStale() {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly || cfg.serverUrl.isBlank()) return
+        if (System.currentTimeMillis() - lastUpdateCheckMs < UPDATE_CHECK_STALE_MS) return
+        checkForAppUpdate(cfg.serverUrl, manual = false)
+    }
+
+    fun checkForUpdatesNow() {
+        val cfg = _uiState.value.config
+        if (cfg.offlineOnly || cfg.serverUrl.isBlank()) {
+            showNotice("Connect to Soulbeet to check for updates")
+            return
+        }
+        checkForAppUpdate(cfg.serverUrl, manual = true)
+    }
+
+    private fun checkForAppUpdate(baseUrl: String, manual: Boolean = false) {
         if (baseUrl.isBlank()) return
+        lastUpdateCheckMs = System.currentTimeMillis()
         updateCheckJob?.cancel()
         updateCheckJob = viewModelScope.launch {
-            val update = apiClient.fetchAndroidUpdate(
-                baseUrl = baseUrl,
-                currentVersionCode = BuildConfig.VERSION_CODE,
-            )
+            if (manual) {
+                _uiState.update { it.copy(updateChecking = true, updateError = null) }
+            }
+            val update = try {
+                apiClient.fetchAndroidUpdate(
+                    baseUrl = baseUrl,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                )
+            } finally {
+                _uiState.update { it.copy(updateChecking = false) }
+            }
             if (update != null) {
                 _uiState.update { it.copy(availableUpdate = update, updateError = null) }
+                if (manual) {
+                    showNotice("Update available (${update.version})")
+                }
+            } else if (manual) {
+                showNotice("Soulbeet is up to date (${BuildConfig.VERSION_NAME})")
             }
         }
     }
@@ -4815,6 +4846,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val WORK_IMMEDIATE_AUTO_CACHE = "soulbeet_immediate_auto_cache"
         private const val LOCAL_SEARCH_DEBOUNCE_MS = 60L
         private const val REMOTE_SEARCH_DEBOUNCE_MS = 250L
+        private const val UPDATE_CHECK_STALE_MS = 15L * 60L * 1000L
     }
 }
 

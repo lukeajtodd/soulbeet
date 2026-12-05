@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nightlight
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -55,6 +56,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.soulbeet.app.AppUiState
+import org.soulbeet.app.BuildConfig
 import org.soulbeet.app.UiNotice
 import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
@@ -79,6 +81,7 @@ fun SettingsSheet(
     onSubmitChangePassword: (currentPassword: String, newPassword: String) -> Unit,
     onTriggerSync: () -> Unit,
     onDrainOutbox: () -> Unit,
+    onCheckForUpdates: () -> Unit,
     onSignOut: () -> Unit,
     notice: UiNotice? = state.notice,
     onDismissNotice: () -> Unit = {},
@@ -449,7 +452,64 @@ fun SettingsSheet(
                 }
             }
 
-            // 6. Disconnect / Sign Out
+            // 7. App Info & Updates
+            Surface(
+                color = colors.surface,
+                shape = SoulbeetShapes.md,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Filled.SystemUpdate, contentDescription = null, tint = colors.accentText)
+                        Column {
+                            Text("Soulbeet Android", style = type.body, color = colors.textPrimary)
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+                                style = type.monoSm,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onCheckForUpdates,
+                        enabled = !state.updateChecking && !state.config.offlineOnly,
+                        shape = SoulbeetShapes.full,
+                        border = BorderStroke(1.dp, colors.borderDefault),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        if (state.updateChecking) {
+                            CircularProgressIndicator(
+                                color = colors.leafSolid,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = if (state.updateChecking) "Checking…" else "Check for Updates",
+                            style = type.bodySm,
+                            color = if (!state.updateChecking && !state.config.offlineOnly) {
+                                colors.textPrimary
+                            } else {
+                                colors.textMuted
+                            },
+                        )
+                    }
+                }
+            }
+
+            // 8. Disconnect / Sign Out
             OutlinedButton(
                 onClick = onSignOut,
                 shape = SoulbeetShapes.full,
