@@ -709,6 +709,33 @@ class MediaLibraryResolverAndHardeningTest {
         )
     }
 
+    @Test
+    fun resolveSetMediaItemsReturnsIndexUnsetWhenEmptyOrUnresolved() = runTest {
+        val core = FakeCoreClient()
+        val authority = "org.soulbeet.app.test.art"
+
+        val emptyResolved = MediaLibraryResolver.resolveSetMediaItems(
+            core = core,
+            requestedItems = emptyList(),
+            startIndex = 0,
+            startPositionMs = 0L,
+            artAuthority = authority,
+        )
+        assertTrue(emptyResolved.items.isEmpty())
+        assertEquals(C.INDEX_UNSET, emptyResolved.startIndex)
+
+        val unresolvedItem = MediaItem.Builder().setMediaId("missing-id").build()
+        val unresolvedResolved = MediaLibraryResolver.resolveSetMediaItems(
+            core = core,
+            requestedItems = listOf(unresolvedItem),
+            startIndex = 2,
+            startPositionMs = 5000L,
+            artAuthority = authority,
+        )
+        assertTrue(unresolvedResolved.items.isEmpty())
+        assertEquals(C.INDEX_UNSET, unresolvedResolved.startIndex)
+    }
+
     private fun sampleDiscoveryTrack(
         id: String,
         songId: String,

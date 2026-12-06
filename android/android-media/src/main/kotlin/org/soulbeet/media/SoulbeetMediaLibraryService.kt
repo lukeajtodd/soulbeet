@@ -311,7 +311,7 @@ internal object MediaLibraryResolver {
         artAuthority: String,
     ): HydratedQueueResult {
         if (requestedItems.isEmpty()) {
-            return HydratedQueueResult(emptyList(), 0, C.TIME_UNSET)
+            return HydratedQueueResult(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
         }
 
         if (requestedItems.size == 1) {
@@ -356,7 +356,7 @@ internal object MediaLibraryResolver {
 
         val hydrated = hydrateMediaItems(core, requestedItems, artAuthority)
         val safeIndex = when {
-            hydrated.isEmpty() -> 0
+            hydrated.isEmpty() -> C.INDEX_UNSET
             requestedItems.size == 1 && hydrated.size > 1 -> 0
             startIndex == C.INDEX_UNSET -> 0
             else -> startIndex.coerceIn(0, hydrated.lastIndex)
@@ -1084,8 +1084,12 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                 } else {
                     null
                 }
-                player?.setPreferredAudioDevice(matchedDevice)
-                return@future SessionResult(SessionResult.RESULT_SUCCESS)
+                val applied = runCatching {
+                    player?.setPreferredAudioDevice(matchedDevice)
+                }.isSuccess
+                return@future SessionResult(
+                    if (applied) SessionResult.RESULT_SUCCESS else SessionError.ERROR_UNKNOWN,
+                )
             }
 
             val core = withContext(Dispatchers.IO) { awaitCore() }
@@ -1251,11 +1255,13 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
 
         // Collect cover art IDs for current + next 2 tracks for headless Android Auto art prefetch.
         val upcomingCoverArtIds = buildList {
-            for (idx in currentIdx..minOf(currentIdx + 2, currentPlayer.mediaItemCount - 1)) {
-                currentPlayer.getMediaItemAt(idx).mediaMetadata.extras
-                    ?.getString(AutoBrowseTree.EXTRA_COVER_ART_ID)
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { add(it) }
+            if (currentIdx in 0 until currentPlayer.mediaItemCount) {
+                for (idx in currentIdx..minOf(currentIdx + 2, currentPlayer.mediaItemCount - 1)) {
+                    currentPlayer.getMediaItemAt(idx).mediaMetadata.extras
+                        ?.getString(AutoBrowseTree.EXTRA_COVER_ART_ID)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { add(it) }
+                }
             }
         }
 

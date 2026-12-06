@@ -142,8 +142,8 @@ fun NowPlayingSheet(
 
     var showCodecInfo by remember { mutableStateOf(false) }
     var showPreviewInfo by remember(pb.currentTrackId) { mutableStateOf(false) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubPositionMs by remember { mutableFloatStateOf(0f) }
+    var isScrubbing by remember(pb.currentTrackId) { mutableStateOf(false) }
+    var scrubPositionMs by remember(pb.currentTrackId) { mutableFloatStateOf(0f) }
 
     val durationMs = pb.durationMs.coerceAtLeast(1L)
     val displayPosMs = if (isScrubbing) scrubPositionMs.toLong() else state.livePositionMs.coerceIn(0L, durationMs)

@@ -16,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.soulbeet.app.data.AcquireCandidateGroup
 import org.soulbeet.app.data.JamClientMessage
 import org.soulbeet.app.data.JamPlaybackAction
 import org.soulbeet.app.data.JamQueueItemInputUi
@@ -231,5 +232,32 @@ class JamAndSeedRadioApiTest {
         assertEquals(1, playbackEvent.playback.currentIndex)
         assertTrue(playbackEvent.playback.isPlaying)
         assertEquals(9000L, playbackEvent.playback.positionMs)
+    }
+
+    @Test
+    fun queueManualDownloadPostsWrappedDownloadRequestToDownloadsQueue() = runBlocking {
+        val capturedRequest = AtomicReference<Request>()
+        val capturedBody = AtomicReference<String>()
+        val client = fakeClient("""[]""", capturedRequest, capturedBody)
+
+        val candidate = AcquireCandidateGroup(
+            source = "peer42",
+            groupId = "grp-42",
+            title = "Acid Rain",
+            artist = "Masami",
+            itemCount = 1,
+            totalSizeBytes = 30_000_000L,
+            quality = "FLAC",
+            score = 0.61,
+            itemsJson = """[{"id":"file-42","backend":"slskd","source":"peer42"}]""",
+        )
+
+        val res = client.queueManualDownload(testCfg, searchId = "srch-42", candidate = candidate)
+        assertTrue(res.isSuccess)
+        assertEquals("/api/downloads/queue", capturedRequest.get().url.encodedPath)
+        val reqBody = JSONObject(capturedBody.get()).getJSONObject("req")
+        assertEquals("srch-42", reqBody.getString("search_id"))
+        assertEquals(1, reqBody.getJSONArray("items").length())
+        assertEquals("file-42", reqBody.getJSONArray("items").getJSONObject(0).getString("id"))
     }
 }

@@ -33,7 +33,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import org.soulbeet.app.AppUiState
+import org.soulbeet.app.RemoteAcquireUiState
 import org.soulbeet.app.RemoteAlbumDetailUi
 import org.soulbeet.app.RemoteArtistDetailUi
 import org.soulbeet.app.SearchFilter
@@ -80,6 +84,7 @@ import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
 import org.soulbeet.app.theme.SoulbeetShapes
 import org.soulbeet.app.ui.components.ArtworkFallbackKind
+import org.soulbeet.app.ui.components.OfflineDot
 import org.soulbeet.app.ui.components.PlaylistArtwork
 import org.soulbeet.app.ui.components.SeamLightBar
 import org.soulbeet.app.ui.components.TrackArtwork
@@ -697,11 +702,10 @@ fun SearchScreen(
                             key = { idx, match -> "rtr_${idx}_${acquireTrackKey(match)}" },
                         ) { _, match ->
                             val acqKey = acquireTrackKey(match)
-                            val stageLabel = state.acquiringStages[acqKey]
                             RemoteTrackRow(
                                 match = match,
-                                isAcquiring = stageLabel != null,
-                                acquiringLabel = stageLabel,
+                                acquireState = resolveRemoteRowAcquireState(state, match, acqKey),
+                                isOfflineCached = state.isTrackOfflineCached(match, acqKey),
                                 onClick = { onAcquireTrack(match) },
                             )
                         }
@@ -1023,11 +1027,19 @@ private fun RemoteAlbumCard(
     }
 }
 
+private fun resolveRemoteRowAcquireState(
+    state: AppUiState,
+    match: FfiOnlineTrackMatch,
+    acqKey: String = acquireTrackKey(match),
+): RemoteAcquireUiState? =
+    state.acquireStates[acqKey]
+        ?: state.ownedRemoteTracks[acqKey]?.let { RemoteAcquireUiState.InLibrary(it.id) }
+
 @Composable
 internal fun RemoteTrackRow(
     match: FfiOnlineTrackMatch,
-    isAcquiring: Boolean,
-    acquiringLabel: String?,
+    acquireState: RemoteAcquireUiState?,
+    isOfflineCached: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     trackNumber: Int? = null,
@@ -1035,6 +1047,7 @@ internal fun RemoteTrackRow(
 ) {
     val colors = LocalSoulbeetColors.current
     val type = LocalSoulbeetTypography.current
+    val isQueuing = acquireState is RemoteAcquireUiState.Queuing
     val subtitle = buildString {
         append(match.artist)
         val albumName = match.album.trim()
@@ -1048,14 +1061,47 @@ internal fun RemoteTrackRow(
         FormattingUtils.formatDurationSecs(it)
     }
 
+    val (pillLabel, pillContainer, pillBorder, pillContentColor) = when (acquireState) {
+        RemoteAcquireUiState.Queuing -> listOf(
+            "QUEUING…",
+            colors.accentSurface,
+            colors.accentText.copy(alpha = 0.45f),
+            colors.accentText,
+        )
+        is RemoteAcquireUiState.Queued -> listOf(
+            acquireState.stageLabel,
+            colors.accentSurface,
+            colors.accentText.copy(alpha = 0.45f),
+            colors.accentText,
+        )
+        is RemoteAcquireUiState.NeedsChoice -> listOf(
+            "PICK SOURCE",
+            colors.goldSurface,
+            colors.gold.copy(alpha = 0.55f),
+            colors.gold,
+        )
+        is RemoteAcquireUiState.InLibrary -> listOf(
+            "IN LIBRARY",
+            colors.leafSurface,
+            colors.leafText.copy(alpha = 0.45f),
+            colors.leafText,
+        )
+        null -> listOf(
+            "ACQUIRE",
+            colors.surfaceHigh,
+            colors.borderDefault,
+            colors.textPrimary,
+        )
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 60.dp)
                 .clip(SoulbeetShapes.sm)
-                .clickable(enabled = !isAcquiring, onClick = onClick)
-                .alpha(if (isAcquiring) 1f else 0.88f)
+                .clickable(enabled = !isQueuing, onClick = onClick)
+                .alpha(if (acquireState != null) 1f else 0.90f)
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1097,6 +1143,9 @@ internal fun RemoteTrackRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (isOfflineCached) {
+                        OfflineDot()
+                    }
                     if (variant != null) {
                         Surface(
                             color = colors.accentSurface,
@@ -1142,37 +1191,73 @@ internal fun RemoteTrackRow(
 
             Surface(
                 onClick = onClick,
-                enabled = !isAcquiring,
+                enabled = !isQueuing,
                 modifier = Modifier.height(32.dp),
-                color = if (isAcquiring) colors.accentSurface else colors.surfaceHigh,
+                color = pillContainer as androidx.compose.ui.graphics.Color,
                 shape = SoulbeetShapes.full,
-                border = BorderStroke(
-                    1.dp,
-                    if (isAcquiring) colors.accentText.copy(alpha = 0.45f) else colors.borderDefault,
-                ),
+                border = BorderStroke(1.dp, pillBorder as androidx.compose.ui.graphics.Color),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.CloudDownload,
-                        contentDescription = "Acquire and Play",
-                        tint = if (isAcquiring) colors.accentText else colors.leafText,
-                        modifier = Modifier.size(14.dp),
-                    )
+                    when (acquireState) {
+                        RemoteAcquireUiState.Queuing -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.5.dp,
+                                color = colors.accentText,
+                            )
+                        }
+                        is RemoteAcquireUiState.Queued -> {
+                            Icon(
+                                imageVector = if (acquireState.isDownloading) {
+                                    Icons.Filled.CloudDownload
+                                } else {
+                                    Icons.Filled.Schedule
+                                },
+                                contentDescription = acquireState.stageLabel,
+                                tint = colors.accentText,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        is RemoteAcquireUiState.NeedsChoice -> {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = "Pick Source",
+                                tint = colors.gold,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        is RemoteAcquireUiState.InLibrary -> {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Stream from Library",
+                                tint = colors.leafText,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        null -> {
+                            Icon(
+                                imageVector = Icons.Filled.CloudDownload,
+                                contentDescription = "Acquire track",
+                                tint = colors.leafText,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
                     Text(
-                        text = if (isAcquiring) (acquiringLabel ?: "ACQUIRING...") else "ACQUIRE",
+                        text = pillLabel as String,
                         style = type.monoXs,
-                        color = if (isAcquiring) colors.accentText else colors.textPrimary,
+                        color = pillContentColor as androidx.compose.ui.graphics.Color,
                         maxLines = 1,
                         softWrap = false,
                     )
                 }
             }
         }
-        if (isAcquiring) {
+        if (isQueuing) {
             SeamLightBar(active = true)
         }
     }
@@ -1458,11 +1543,10 @@ internal fun RemoteAlbumDetailSheet(
                             key = { idx, tr -> "rad_${idx}_${acquireTrackKey(tr)}" },
                         ) { idx, track ->
                             val acqKey = acquireTrackKey(track)
-                            val stageLabel = state.acquiringStages[acqKey]
                             RemoteTrackRow(
                                 match = track,
-                                isAcquiring = stageLabel != null,
-                                acquiringLabel = stageLabel,
+                                acquireState = resolveRemoteRowAcquireState(state, track, acqKey),
+                                isOfflineCached = state.isTrackOfflineCached(track, acqKey),
                                 onClick = { onAcquireTrack(track) },
                                 trackNumber = idx + 1,
                                 showCoverArt = false,
@@ -1661,11 +1745,10 @@ internal fun RemoteArtistDetailSheet(
                                 key = { idx, tr -> "att_${idx}_${acquireTrackKey(tr)}" },
                             ) { _, track ->
                                 val acqKey = acquireTrackKey(track)
-                                val stageLabel = state.acquiringStages[acqKey]
                                 RemoteTrackRow(
                                     match = track,
-                                    isAcquiring = stageLabel != null,
-                                    acquiringLabel = stageLabel,
+                                    acquireState = resolveRemoteRowAcquireState(state, track, acqKey),
+                                    isOfflineCached = state.isTrackOfflineCached(track, acqKey),
                                     onClick = { onAcquireTrack(track) },
                                 )
                             }

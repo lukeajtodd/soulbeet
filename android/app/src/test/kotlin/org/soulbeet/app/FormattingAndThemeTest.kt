@@ -12,6 +12,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.soulbeet.app.data.AcquireCandidateGroup
 import org.soulbeet.app.data.AcquireWsEvent
 import org.soulbeet.app.data.CoarseLocationProvider
 import org.soulbeet.app.data.ContextualMixUi
@@ -159,23 +160,31 @@ class FormattingAndThemeTest {
             ),
         )
 
-        // Progress stages
+        // Progress stages: backend search before slskd source enqueue -> QUEUED (not downloading)
         assertEquals(
-            AcquireWsEvent.Progress("ACQUIRING…"),
+            AcquireWsEvent.Progress(stageLabel = "QUEUED", isDownloading = false, source = null),
             SoulbeetApiClient.parseAcquireAndPlayWsFrame(
                 """{"AcquireAndPlay":{"request_id":"req-abc","stage":{"stage":"acquiring","backend_id":"slskd"}}}""",
                 reqId,
             ),
         )
+        // Once peer source is attached -> DOWNLOADING
         assertEquals(
-            AcquireWsEvent.Progress("IMPORTING…"),
+            AcquireWsEvent.Progress(stageLabel = "DOWNLOADING", isDownloading = true, source = "peer99"),
+            SoulbeetApiClient.parseAcquireAndPlayWsFrame(
+                """{"AcquireAndPlay":{"request_id":"req-abc","stage":{"stage":"acquiring","backend_id":"slskd","source":"peer99"}}}""",
+                reqId,
+            ),
+        )
+        assertEquals(
+            AcquireWsEvent.Progress(stageLabel = "IMPORTING", isDownloading = true, source = null),
             SoulbeetApiClient.parseAcquireAndPlayWsFrame(
                 """{"AcquireAndPlay":{"request_id":"req-abc","stage":{"stage":"importing"}}}""",
                 reqId,
             ),
         )
         assertEquals(
-            AcquireWsEvent.Progress("INDEXING…"),
+            AcquireWsEvent.Progress(stageLabel = "INDEXING", isDownloading = true, source = null),
             SoulbeetApiClient.parseAcquireAndPlayWsFrame(
                 """{"AcquireAndPlay":{"request_id":"req-abc","stage":{"stage":"indexing"}}}""",
                 reqId,
@@ -191,14 +200,38 @@ class FormattingAndThemeTest {
             ),
         )
 
-        // NeedsManualChoice
-        assertEquals(
-            AcquireWsEvent.NeedsManualChoice(searchId = "srch-1"),
-            SoulbeetApiClient.parseAcquireAndPlayWsFrame(
-                """{"AcquireAndPlay":{"request_id":"req-abc","stage":{"stage":"needs_manual_choice","search_id":"srch-1"}}}""",
-                reqId,
-            ),
-        )
+        // NeedsManualChoice with candidate groups
+        val choice = SoulbeetApiClient.parseAcquireAndPlayWsFrame(
+            """{
+                "AcquireAndPlay": {
+                    "request_id": "req-abc",
+                    "stage": {
+                        "stage": "needs_manual_choice",
+                        "search_id": "srch-1",
+                        "best_score": 0.52,
+                        "threshold": 0.7,
+                        "results": [{
+                            "source": "peer99",
+                            "group_id": "grp-1",
+                            "title": "Acid Rain (Original)",
+                            "artist": "Masami",
+                            "item_count": 1,
+                            "total_size": 31457280,
+                            "quality": "FLAC",
+                            "score": 0.52,
+                            "items": [{"id": "file-1", "backend": "slskd", "source": "peer99"}]
+                        }]
+                    }
+                }
+            }""",
+            reqId,
+        ) as AcquireWsEvent.NeedsManualChoice
+        assertEquals("srch-1", choice.searchId)
+        assertEquals(0.52, choice.bestScore, 0.001)
+        assertEquals(0.7, choice.threshold, 0.001)
+        assertEquals(1, choice.candidates.size)
+        assertEquals("peer99", choice.candidates[0].source)
+        assertEquals("FLAC", choice.candidates[0].quality)
 
         // Failed
         assertEquals(
@@ -1253,5 +1286,75 @@ class FormattingAndThemeTest {
         )
         assertEquals(listOf("pl-1", "pl-2", "pl-3"), state.editableUserPlaylists.map { it.id })
         assertEquals(listOf("pl-1", "pl-2", "pl-3", "pl-4", "pl-5"), state.userPlaylists.map { it.id })
+    }
+
+    @Test
+    fun acquireTrackMatchingAndLibraryVsOfflineStateTrackDistinctBadges() {
+        val localTrack = org.soulbeet.core.FfiTrack(
+            id = "song-77",
+            title = "Give Me",
+            artistId = "ar-7",
+            artistName = "Masami",
+            albumId = "al-7",
+            albumName = "Give Me EP",
+            trackNumber = 1L,
+            discNumber = 1L,
+            durationSecs = 210L,
+            year = 2024L,
+            genre = "Electronic",
+            bitRate = 320L,
+            suffix = "flac",
+            contentType = "audio/flac",
+            sizeBytes = null,
+            coverArtId = null,
+            path = null,
+            starred = false,
+            userRating = 0L,
+            playCount = 0L,
+            lastPlayedAt = null,
+            musicbrainzId = null,
+            isDiscovery = false,
+            updatedAt = 0L,
+        )
+        val remoteMatch = org.soulbeet.core.FfiOnlineTrackMatch(
+            id = "dz-77",
+            mbid = "",
+            releaseMbid = null,
+            title = "  give   me ",
+            artist = "MASAMI",
+            artistId = "77",
+            album = "Give Me EP",
+            albumId = "770",
+            durationSecs = 210u,
+            year = 2024u,
+            coverUrl = null,
+            variantLabel = null,
+            provider = "deezer",
+        )
+        assertEquals(localTrack, findMatchingLocalTrack(remoteMatch, listOf(localTrack)))
+
+        val key = acquireTrackKey(remoteMatch)
+        val queuedKey = "key-queued"
+        val inLibraryNotOffline = AppUiState(
+            acquireStates = mapOf(
+                key to RemoteAcquireUiState.InLibrary(localTrack.id),
+                queuedKey to RemoteAcquireUiState.Queued(
+                    requestId = "req-1",
+                    stageLabel = "QUEUED",
+                    title = "Acid Rain",
+                    artist = "Masami",
+                    isDownloading = false,
+                ),
+            ),
+            ownedRemoteTracks = mapOf(key to localTrack),
+            offlineTrackIds = emptySet(),
+        )
+        assertFalse(inLibraryNotOffline.isTrackOfflineCached(remoteMatch, key))
+        assertEquals(0, inLibraryNotOffline.activeAcquisitionsCount)
+        assertEquals(1, inLibraryNotOffline.activeTransfersCount)
+        assertEquals(1, inLibraryNotOffline.pendingAcquireItems.size)
+
+        val cachedOffline = inLibraryNotOffline.copy(offlineTrackIds = setOf("song-77"))
+        assertTrue(cachedOffline.isTrackOfflineCached(remoteMatch, key))
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,9 +47,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.soulbeet.app.ActiveSourceChoiceUi
 import org.soulbeet.app.AppUiState
 import org.soulbeet.app.MatchPickerUiState
+import org.soulbeet.app.RemoteAcquireUiState
 import org.soulbeet.app.UiNotice
+import org.soulbeet.app.acquireTrackKey
+import org.soulbeet.app.data.AcquireCandidateGroup
 import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
 import org.soulbeet.app.theme.SoulbeetShapes
@@ -70,6 +75,7 @@ fun TransfersSheet(
     onOpenMatchPicker: (groupId: String, itemKey: String) -> Unit,
     onCloseMatchPicker: () -> Unit,
     onResolveImportChoice: (itemKey: String, choice: FfiImportChoice) -> Unit,
+    onOpenSourceChoice: (trackKey: String) -> Unit = {},
     notice: UiNotice? = state.notice,
     onDismissNotice: () -> Unit = {},
 ) {
@@ -78,7 +84,10 @@ fun TransfersSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val snapshot = state.transferSnapshot
     val groups = snapshot?.groups.orEmpty()
-    val needsAttention = snapshot?.needsAttentionCount?.toInt() ?: 0
+    val pendingAcquireEntries = state.acquireStates.entries.mapNotNull { (trackKey, acquireState) ->
+        if (acquireState in state.pendingAcquireItems) trackKey to acquireState else null
+    }
+    val needsAttention = state.needsAttentionTransfersCount
     val discardableItems = remember(snapshot) {
         snapshot?.items.orEmpty().filter { it.canDiscard }.map { it.item }
     }
@@ -186,7 +195,7 @@ fun TransfersSheet(
                         )
                     }
 
-                    groups.isEmpty() -> {
+                    groups.isEmpty() && pendingAcquireEntries.isEmpty() -> {
                         EmptyTransfersCard(
                             title = "No Active Transfers",
                             subtitle = "Downloads started from Search, Discover, or web will stream here live.",
@@ -194,6 +203,12 @@ fun TransfersSheet(
                     }
 
                     else -> {
+                        pendingAcquireEntries.forEach { (trackKey, pendingState) ->
+                            PendingAcquireCard(
+                                state = pendingState,
+                                onChooseSource = { onOpenSourceChoice(trackKey) },
+                            )
+                        }
                         groups.forEach { group ->
                             TransferGroupCard(
                                 group = group,
@@ -815,5 +830,273 @@ private fun formatSpeed(bps: Double): String? {
         bps >= 1_048_576.0 -> String.format("%.1f MB/s", bps / 1_048_576.0)
         bps >= 1024.0 -> String.format("%.0f KB/s", bps / 1024.0)
         else -> String.format("%.0f B/s", bps)
+    }
+}
+
+private fun formatCandidateSize(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1.0) String.format("%.1f MB", mb) else String.format("%.0f KB", bytes / 1024.0)
+}
+
+@Composable
+private fun PendingAcquireCard(
+    state: RemoteAcquireUiState,
+    onChooseSource: () -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+
+    val title: String
+    val artist: String
+    val isChoice: Boolean
+    val stageLabel: String
+    when (state) {
+        is RemoteAcquireUiState.Queued -> {
+            title = state.title
+            artist = state.artist
+            isChoice = false
+            stageLabel = state.stageLabel
+        }
+        is RemoteAcquireUiState.NeedsChoice -> {
+            title = state.title
+            artist = state.artist
+            isChoice = true
+            stageLabel = "PICK SOURCE"
+        }
+        RemoteAcquireUiState.Queuing,
+        is RemoteAcquireUiState.InLibrary -> return
+    }
+
+    Surface(
+        color = colors.surface,
+        shape = SoulbeetShapes.md,
+        border = BorderStroke(
+            1.dp,
+            if (isChoice) colors.gold.copy(alpha = 0.45f) else colors.borderSubtle,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = if (isChoice) Icons.Filled.Warning else Icons.Filled.Schedule,
+                    contentDescription = null,
+                    tint = if (isChoice) colors.gold else colors.accentText,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = type.body,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (artist.isNotBlank()) {
+                        Text(
+                            text = artist,
+                            style = type.bodySm,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                StatusPill(
+                    text = stageLabel,
+                    containerColor = if (isChoice) colors.goldSurface else colors.accentSurface,
+                    borderColor = if (isChoice) colors.gold.copy(alpha = 0.5f) else colors.accentText.copy(alpha = 0.4f),
+                    textColor = if (isChoice) colors.gold else colors.accentText,
+                )
+            }
+            if (isChoice) {
+                Text(
+                    text = "Soulseek found candidates below auto-accept confidence. Pick a source to start downloading.",
+                    style = type.bodySm,
+                    color = colors.textSecondary,
+                )
+                Button(
+                    onClick = onChooseSource,
+                    shape = SoulbeetShapes.full,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.goldSurface,
+                        contentColor = colors.gold,
+                    ),
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    Text(text = "Choose Source", style = type.bodySm)
+                }
+            } else {
+                Text(
+                    text = "Searching Soulseek peers…",
+                    style = type.bodySm,
+                    color = colors.textMuted,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AcquireSourcePickerSheet(
+    choice: ActiveSourceChoiceUi,
+    onDismiss: () -> Unit,
+    onSelectCandidate: (AcquireCandidateGroup) -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surfaceHigh,
+        contentColor = colors.textPrimary,
+        scrimColor = colors.scrim,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Choose Download Source",
+                        style = type.titleLg,
+                        color = colors.textPrimary,
+                    )
+                    Text(
+                        text = "${choice.title} · ${choice.artist}",
+                        style = type.bodySm,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close", tint = colors.textSecondary)
+                }
+            }
+
+            if (choice.threshold > 0.0) {
+                val bestPct = (choice.bestScore * 100.0).roundToInt()
+                val thresholdPct = (choice.threshold * 100.0).roundToInt()
+                Text(
+                    text = "Best automatic score was $bestPct% (threshold $thresholdPct%). Pick a release below to download.",
+                    style = type.bodySm,
+                    color = colors.textMuted,
+                )
+            }
+
+            choice.error?.takeIf { it.isNotBlank() }?.let { err ->
+                Surface(
+                    color = colors.crimsonSurface,
+                    shape = SoulbeetShapes.sm,
+                    border = BorderStroke(1.dp, colors.crimsonSolid.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = err,
+                        style = type.bodySm,
+                        color = colors.crimsonText,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            }
+
+            choice.candidates.forEach { candidate ->
+                val scorePct = (candidate.score * 100.0).roundToInt()
+                val sizeLabel = formatCandidateSize(candidate.totalSizeBytes)
+                val metaParts = buildList {
+                    if (candidate.quality.isNotBlank()) add(candidate.quality)
+                    if (sizeLabel.isNotBlank()) add(sizeLabel)
+                    add("${candidate.itemCount} file${if (candidate.itemCount == 1) "" else "s"}")
+                    add("$scorePct% match")
+                }
+                Surface(
+                    onClick = { if (!choice.isSubmitting) onSelectCandidate(candidate) },
+                    enabled = !choice.isSubmitting,
+                    color = colors.surface,
+                    shape = SoulbeetShapes.md,
+                    border = BorderStroke(1.dp, colors.borderDefault),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = candidate.title,
+                                style = type.body,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = buildString {
+                                    if (!candidate.artist.isNullOrBlank()) {
+                                        append(candidate.artist)
+                                        append(" · ")
+                                    }
+                                    append("Peer: ")
+                                    append(candidate.source)
+                                },
+                                style = type.bodySm,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = metaParts.joinToString(" · "),
+                                style = type.monoXs,
+                                color = colors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (choice.isSubmitting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accentText,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.CloudDownload,
+                                contentDescription = "Download candidate",
+                                tint = colors.leafText,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

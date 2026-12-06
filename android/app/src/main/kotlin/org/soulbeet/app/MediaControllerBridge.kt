@@ -133,17 +133,26 @@ class MediaControllerBridge(
         )
     }
 
+    private inline fun withConnectedController(block: (MediaController) -> Unit) {
+        if (released) return
+        val active = controller ?: return
+        if (!active.isConnected) return
+        runCatching { block(active) }.onFailure { err ->
+            android.util.Log.w("MediaControllerBridge", "MediaController call failed", err)
+        }
+    }
+
     val currentMediaItemIndex: Int
-        get() = controller?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0
+        get() = controller?.takeIf { !released && it.isConnected }?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0
 
     val mediaItemCount: Int
-        get() = controller?.mediaItemCount ?: 0
+        get() = controller?.takeIf { !released && it.isConnected }?.mediaItemCount ?: 0
 
     val currentPositionMs: Long
-        get() = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        get() = controller?.takeIf { !released && it.isConnected }?.currentPosition?.coerceAtLeast(0L) ?: 0L
 
     val isPlaying: Boolean
-        get() = controller?.isPlaying ?: false
+        get() = controller?.takeIf { !released && it.isConnected }?.isPlaying ?: false
 
     data class JamPlayableItem(
         val songId: String,
@@ -160,14 +169,13 @@ class MediaControllerBridge(
         startIndex: Int = 0,
         startPositionMs: Long = 0L,
         autoPlay: Boolean = true,
-    ) {
-        val active = controller ?: return
+    ) = withConnectedController { active ->
         if (items.isEmpty()) {
             active.pause()
             active.clearMediaItems()
             SoulbeetMediaRepository.shared.clearActiveTrack()
             _playbackPositionMs.value = 0L
-            return
+            return@withConnectedController
         }
         val safeIdx = startIndex.coerceIn(0, items.lastIndex)
         val safePos = startPositionMs.coerceAtLeast(0L)
@@ -194,8 +202,8 @@ class MediaControllerBridge(
                 .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
                 .apply {
                     item.durationSecs?.takeIf { it > 0L }?.let { setDurationMs(it * 1_000L) }
-                    item.coverArtUrl?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                        setArtworkUri(Uri.parse(it))
+                    item.coverArtUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                        runCatching { Uri.parse(raw) }.getOrNull()?.let { setArtworkUri(it) }
                     }
                 }
                 .setExtras(extras)
@@ -222,8 +230,7 @@ class MediaControllerBridge(
         track: FfiTrack,
         isOfflineCached: Boolean = false,
         sourceLabel: String? = null,
-    ) {
-        val active = controller ?: return
+    ) = withConnectedController { active ->
         val safeIdx = index.coerceIn(0, active.mediaItemCount)
         val item = AutoBrowseTree.mapTrack(
             track = track,
@@ -235,12 +242,11 @@ class MediaControllerBridge(
         active.addMediaItem(safeIdx, item)
     }
 
-    fun pause() {
-        controller?.pause()
+    fun pause() = withConnectedController { active ->
+        active.pause()
     }
 
-    fun setPlaying(playing: Boolean) {
-        val active = controller ?: return
+    fun setPlaying(playing: Boolean) = withConnectedController { active ->
         if (playing) {
             if (!active.isPlaying) {
                 if (active.playbackState == Player.STATE_IDLE && active.mediaItemCount > 0) {
@@ -289,9 +295,8 @@ class MediaControllerBridge(
         autoPlay: Boolean = true,
         offlineIds: Set<String> = emptySet(),
         sourceLabel: String? = null,
-    ) {
-        if (tracks.isEmpty()) return
-        val active = controller ?: return
+    ) = withConnectedController { active ->
+        if (tracks.isEmpty()) return@withConnectedController
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
         val safePos = startPositionMs.coerceAtLeast(0L)
         val mediaItems = tracks.map { track ->
@@ -313,8 +318,7 @@ class MediaControllerBridge(
         _playbackPositionMs.value = safePos
     }
 
-    fun playContainer(mediaId: String, title: String? = null) {
-        val active = controller ?: return
+    fun playContainer(mediaId: String, title: String? = null) = withConnectedController { active ->
         val item = MediaItem.Builder()
             .setMediaId(mediaId)
             .setMediaMetadata(
@@ -330,8 +334,7 @@ class MediaControllerBridge(
         _playbackPositionMs.value = 0L
     }
 
-    fun togglePlayPause() {
-        val active = controller ?: return
+    fun togglePlayPause() = withConnectedController { active ->
         if (active.isPlaying) {
             active.pause()
         } else {
@@ -342,8 +345,7 @@ class MediaControllerBridge(
         }
     }
 
-    fun skipNext() {
-        val active = controller ?: return
+    fun skipNext() = withConnectedController { active ->
         if (active.hasNextMediaItem()) {
             active.seekToNextMediaItem()
         } else {
@@ -357,9 +359,8 @@ class MediaControllerBridge(
      * shuffle and repeat) before removing the dropped track, or pauses cleanly if it was the
      * final item in the queue.
      */
-    fun removeTrackFromQueue(trackId: String) {
-        if (trackId.isEmpty()) return
-        val active = controller ?: return
+    fun removeTrackFromQueue(trackId: String) = withConnectedController { active ->
+        if (trackId.isEmpty()) return@withConnectedController
         val wasCurrent = active.currentMediaItem?.let {
             AutoBrowseTree.resolveTrackId(it) == trackId
         } ?: false
@@ -369,8 +370,7 @@ class MediaControllerBridge(
         }
     }
 
-    fun skipPrevious() {
-        val active = controller ?: return
+    fun skipPrevious() = withConnectedController { active ->
         if (active.currentPosition > 3_000L) {
             active.seekTo(0L)
             _playbackPositionMs.value = 0L
@@ -382,8 +382,7 @@ class MediaControllerBridge(
         }
     }
 
-    fun seekTo(positionMs: Long) {
-        val active = controller ?: return
+    fun seekTo(positionMs: Long) = withConnectedController { active ->
         val clamped = positionMs.coerceAtLeast(0L)
         active.seekTo(clamped)
         _playbackPositionMs.value = clamped
@@ -396,8 +395,7 @@ class MediaControllerBridge(
         )
     }
 
-    fun playQueueIndex(index: Int) {
-        val active = controller ?: return
+    fun playQueueIndex(index: Int) = withConnectedController { active ->
         if (index in 0 until active.mediaItemCount) {
             active.seekTo(index, 0L)
             active.play()
@@ -409,9 +407,8 @@ class MediaControllerBridge(
      * Removes a single item from the active Media3 queue by its queue index.
      * When removing the currently playing item, advances cleanly to the next item if one exists.
      */
-    fun removeQueueItemAt(index: Int) {
-        val active = controller ?: return
-        if (index !in 0 until active.mediaItemCount) return
+    fun removeQueueItemAt(index: Int) = withConnectedController { active ->
+        if (index !in 0 until active.mediaItemCount) return@withConnectedController
         val curIdx = active.currentMediaItemIndex
         if (index == curIdx) {
             val nextIdx = active.nextMediaItemIndex
@@ -447,11 +444,10 @@ class MediaControllerBridge(
     /**
      * Reorders a single item in the active Media3 queue from [fromIndex] to [toIndex].
      */
-    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
-        val active = controller ?: return
-        if (fromIndex !in 0 until active.mediaItemCount) return
-        if (toIndex !in 0 until active.mediaItemCount) return
-        if (fromIndex == toIndex) return
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) = withConnectedController { active ->
+        if (fromIndex !in 0 until active.mediaItemCount) return@withConnectedController
+        if (toIndex !in 0 until active.mediaItemCount) return@withConnectedController
+        if (fromIndex == toIndex) return@withConnectedController
         active.moveMediaItem(fromIndex, toIndex)
     }
 
@@ -463,15 +459,13 @@ class MediaControllerBridge(
         SoulbeetMediaRepository.shared.clearActiveTrack()
     }
 
-    fun toggleShuffle() {
-        val active = controller ?: return
+    fun toggleShuffle() = withConnectedController { active ->
         val next = !active.shuffleModeEnabled
         active.shuffleModeEnabled = next
         _shuffleEnabled.value = next
     }
 
-    fun cycleRepeatMode() {
-        val active = controller ?: return
+    fun cycleRepeatMode() = withConnectedController { active ->
         val next = when (active.repeatMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
@@ -483,15 +477,14 @@ class MediaControllerBridge(
 
     fun stopAndClear() {
         stopPositionTicker()
-        controller?.let { active ->
+        withConnectedController { active ->
             active.stop()
             active.clearMediaItems()
         }
         _playbackPositionMs.value = 0L
     }
 
-    fun setPreferredAudioDevice(deviceId: Int?) {
-        val active = controller ?: return
+    fun setPreferredAudioDevice(deviceId: Int?) = withConnectedController { active ->
         val args = Bundle().apply {
             putInt(SoulbeetMediaLibraryService.EXTRA_AUDIO_DEVICE_ID, deviceId ?: -1)
         }

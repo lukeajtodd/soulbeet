@@ -87,6 +87,7 @@ import org.soulbeet.app.ui.components.SeamLightBar
 import org.soulbeet.app.ui.components.SoulbeetPixelLogo
 import org.soulbeet.app.ui.components.TrackArtwork
 import org.soulbeet.app.ui.components.UndoDropSnackbar
+import org.soulbeet.app.ui.screens.AcquireSourcePickerSheet
 import org.soulbeet.app.ui.screens.AddToPlaylistSheet
 import org.soulbeet.app.ui.screens.ContainerDetailSheet
 import org.soulbeet.app.ui.screens.DiscoverScreen
@@ -548,8 +549,17 @@ private fun MainStudioShell(
             onOpenMatchPicker = viewModel::loadMatchChoices,
             onCloseMatchPicker = viewModel::closeMatchPicker,
             onResolveImportChoice = viewModel::resolveImportChoice,
+            onOpenSourceChoice = viewModel::openSourceChoicePicker,
             notice = state.notice,
             onDismissNotice = viewModel::dismissNotice,
+        )
+    }
+
+    state.activeSourceChoice?.let { choice ->
+        AcquireSourcePickerSheet(
+            choice = choice,
+            onDismiss = viewModel::dismissSourceChoicePicker,
+            onSelectCandidate = viewModel::pickAcquireCandidate,
         )
     }
 
@@ -980,7 +990,7 @@ private fun FloatingMiniPlayer(
         border = BorderStroke(1.dp, colors.borderDefault),
     ) {
         Column {
-            if (pb.isBuffering || state.activeAcquisitionsCount > 0) {
+            if (pb.isBuffering) {
                 SeamLightBar(active = true)
             } else {
                 Box(

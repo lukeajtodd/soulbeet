@@ -44,6 +44,9 @@ class SoulbeetApplication : Application() {
         SoulbeetMediaRepository.shared.setOfflineOnly(snapshot.offlineOnly)
         SoulbeetMediaRepository.shared.setLibrarySecondaryAction(snapshot.librarySecondaryAction)
         SoulbeetMediaRepository.shared.setAudioQualityProfile(snapshot.toQualityProfile())
+        SoulbeetMediaRepository.shared.setSoulbeetAuthHeaders(
+            org.soulbeet.app.data.SoulbeetApiClient.buildAuthHeadersMap(snapshot),
+        )
 
         if (!snapshot.isConfigured) {
             SoulbeetCoreProvider.markUnconfigured()

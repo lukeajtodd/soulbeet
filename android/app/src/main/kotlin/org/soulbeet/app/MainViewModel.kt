@@ -34,13 +34,17 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import org.soulbeet.app.data.AcquireAndPlayOutcome
+import org.soulbeet.app.data.AcquireCandidateGroup
 import org.soulbeet.app.data.AcquireWsEvent
+import java.util.concurrent.ConcurrentHashMap
 import org.soulbeet.app.data.AlbumDeleteGuardPreviewUi
 import org.soulbeet.app.data.AppPreferencesStore
 import org.soulbeet.app.data.AppUpdateInfo
@@ -100,6 +104,7 @@ import org.soulbeet.core.FfiSyncReport
 import org.soulbeet.core.FfiTrack
 import org.soulbeet.core.FfiTrackSort
 import org.soulbeet.core.FfiTransferSnapshot
+import org.soulbeet.core.FfiTransferState
 import org.soulbeet.core.TransferEventListener
 import org.soulbeet.corebindings.CoreClient
 import org.soulbeet.corebindings.SoulbeetCoreProvider
@@ -300,6 +305,52 @@ data class MatchPickerUiState(
     val submitting: Boolean = false,
 )
 
+sealed interface RemoteAcquireUiState {
+    data object Queuing : RemoteAcquireUiState
+
+    data class Queued(
+        val requestId: String,
+        val stageLabel: String,
+        val title: String,
+        val artist: String,
+        val isDownloading: Boolean = false,
+    ) : RemoteAcquireUiState
+
+    data class NeedsChoice(
+        val requestId: String,
+        val title: String,
+        val artist: String,
+        val searchId: String,
+        val bestScore: Double,
+        val threshold: Double,
+        val candidates: List<AcquireCandidateGroup>,
+    ) : RemoteAcquireUiState
+
+    data class InLibrary(
+        val songId: String,
+    ) : RemoteAcquireUiState
+}
+
+data class ActiveSourceChoiceUi(
+    val trackKey: String,
+    val title: String,
+    val artist: String,
+    val requestId: String,
+    val searchId: String,
+    val bestScore: Double,
+    val threshold: Double,
+    val candidates: List<AcquireCandidateGroup>,
+    val isSubmitting: Boolean = false,
+    val error: String? = null,
+)
+
+private data class AcquireTrackingEntry(
+    val requestId: String,
+    val trackKey: String,
+    val title: String,
+    val artist: String,
+)
+
 data class AppUiState(
     val isBooting: Boolean = true,
     val config: PersistedAppConfig = PersistedAppConfig(),
@@ -330,7 +381,9 @@ data class AppUiState(
     val isSearching: Boolean = false,
     val isSearchingRemote: Boolean = false,
     val remoteSearchError: String? = null,
-    val acquiringStages: Map<String, String> = emptyMap(),
+    val acquireStates: Map<String, RemoteAcquireUiState> = emptyMap(),
+    val ownedRemoteTracks: Map<String, FfiTrack> = emptyMap(),
+    val activeSourceChoice: ActiveSourceChoiceUi? = null,
     // Library
     val libraryCategory: LibraryCategory = LibraryCategory.PLAYLISTS,
     val playlists: List<FfiPlaylist> = emptyList(),
@@ -406,11 +459,51 @@ data class AppUiState(
     val notice: UiNotice? = null,
 ) {
     val snackbarMessage: String? get() = notice?.message
-    val activeAcquisitionsCount: Int get() = acquiringStages.size
+    val pendingAcquireItems: List<RemoteAcquireUiState>
+        get() {
+            val activeSnapshotKeys = transferSnapshot?.groups
+                ?.flatMap { it.items }
+                ?.filter {
+                    it.state != FfiTransferState.IN_LIBRARY &&
+                        it.state != FfiTransferState.CANCELLED
+                }
+                ?.mapTo(HashSet()) {
+                    normalizeAcquireLookupKey(it.artist, it.title)
+                }
+                .orEmpty()
+            return acquireStates.values.filter { state ->
+                when (state) {
+                    is RemoteAcquireUiState.Queued -> {
+                        val lookupKey = normalizeAcquireLookupKey(state.artist, state.title)
+                        !state.isDownloading || lookupKey !in activeSnapshotKeys
+                    }
+                    is RemoteAcquireUiState.NeedsChoice -> true
+                    RemoteAcquireUiState.Queuing,
+                    is RemoteAcquireUiState.InLibrary -> false
+                }
+            }
+        }
+    val activeAcquisitionsCount: Int
+        get() = acquireStates.values.count { it is RemoteAcquireUiState.Queuing }
     val activeTransfersCount: Int
-        get() = (transferSnapshot?.activeCount?.toInt() ?: 0) + acquiringStages.size
+        get() {
+            val queuedNotInSnapshot = pendingAcquireItems.count { it is RemoteAcquireUiState.Queued }
+            return (transferSnapshot?.activeCount?.toInt() ?: 0) + queuedNotInSnapshot
+        }
     val needsAttentionTransfersCount: Int
-        get() = transferSnapshot?.needsAttentionCount?.toInt() ?: 0
+        get() {
+            val pendingChoices = pendingAcquireItems.count { it is RemoteAcquireUiState.NeedsChoice }
+            return (transferSnapshot?.needsAttentionCount?.toInt() ?: 0) + pendingChoices
+        }
+
+    fun isTrackOfflineCached(
+        match: FfiOnlineTrackMatch,
+        trackKey: String = acquireTrackKey(match),
+    ): Boolean {
+        val ownedId = (acquireStates[trackKey] as? RemoteAcquireUiState.InLibrary)?.songId
+            ?: ownedRemoteTracks[trackKey]?.id
+        return ownedId != null && ownedId in offlineTrackIds
+    }
     val pendingDiscoveryCount: Int get() = triageDeck.size
     val seasonalHeroMix: ContextualMixUi?
         get() = contextualMixes.firstOrNull { it.kind == "seasonal" && it.trackCount > 0 }
@@ -512,6 +605,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var connectWsJob: Job? = null
     private var connectTransfersWsJob: Job? = null
     private var transferSyncJob: Job? = null
+    private val acquireWsMutex = Mutex()
+    private var acquireWsSocket: WebSocket? = null
+    private var acquireWsServerUrl: String? = null
+    private val activeAcquireEntries = ConcurrentHashMap<String, AcquireTrackingEntry>()
+    private val earlyAcquireEvents = ConcurrentHashMap<String, MutableList<Pair<Long, AcquireWsEvent>>>()
+    private val acquireWatchdogJobs = ConcurrentHashMap<String, Job>()
     private val pendingImportedTitles = mutableListOf<String>()
     private var coverArtWarmJob: Job? = null
     private var lyricsJob: Job? = null
@@ -604,12 +703,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val trackChanged = pb.currentTrackId != prev.currentTrackId
                 val queueChanged = pb.queueTrackIds != prev.queueTrackIds
                 val playStateChanged = pb.isPlaying != prev.isPlaying
+                val errorChanged = !pb.lastError.isNullOrBlank() && pb.lastError != prev.lastError
 
                 _uiState.update { state ->
                     state.copy(
                         playback = pb,
                         livePositionMs = if (!pb.isPlaying) pb.positionMs else state.livePositionMs,
                     )
+                }
+                if (errorChanged) {
+                    showNotice(pb.lastError!!, isError = true)
                 }
                 if (trackChanged || queueChanged) {
                     loadActiveTrackDetails(pb.currentTrackId, pb.queueTrackIds, clearLyrics = trackChanged)
@@ -671,6 +774,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         // Flush any in-flight 5-second Undo drop on application scope using identical PendingDropMode logic.
         radioPrefetchJob?.cancel()
+        closeAcquireUpdatesSocket()
         closeJamWebSocket(userInitiated = true)
         shareController.cancelAll()
         pinOperationJobs.values.forEach { it.cancel() }
@@ -3922,6 +4026,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     remoteSearchError = null,
                 )
             }
+            resolveOwnedRemoteTracksFor(remote.tracks)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -3989,6 +4094,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                     )
                 }
+                resolveOwnedRemoteTracksFor(detail.tracks)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -4169,6 +4275,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+                if (detail != null) {
+                    resolveOwnedRemoteTracksFor(detail.topTracks)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -4192,16 +4301,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun acquireAndPlayTrack(match: FfiOnlineTrackMatch) {
+        val key = acquireTrackKey(match)
+        val currentState = _uiState.value.acquireStates[key]
+        val ownedTrack = _uiState.value.ownedRemoteTracks[key]
+
+        when (currentState) {
+            RemoteAcquireUiState.Queuing -> return
+            is RemoteAcquireUiState.Queued -> {
+                setShowTransfersSheet(true)
+                return
+            }
+            is RemoteAcquireUiState.NeedsChoice -> {
+                openSourceChoicePicker(key)
+                return
+            }
+            is RemoteAcquireUiState.InLibrary -> {
+                if (ownedTrack != null) {
+                    playTrack(ownedTrack, sourceLabel = "Catalog")
+                } else {
+                    viewModelScope.launch {
+                        playLibrarySongById(currentState.songId, match.title)
+                    }
+                }
+                return
+            }
+            null -> {
+                if (ownedTrack != null) {
+                    playTrack(ownedTrack, sourceLabel = "Catalog")
+                    return
+                }
+            }
+        }
+
         val cfg = _uiState.value.config
         if (cfg.offlineOnly || !cfg.isConfigured) {
-            showNotice("Acquire & Play requires an online connection")
+            showNotice("Acquire requires an online connection")
             return
         }
-        val key = acquireTrackKey(match)
-        if (_uiState.value.acquiringStages.containsKey(key)) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(acquiringStages = it.acquiringStages + (key to "ACQUIRING…")) }
+            _uiState.update {
+                it.copy(acquireStates = it.acquireStates + (key to RemoteAcquireUiState.Queuing))
+            }
+
+            // Connect shared acquire WS before HTTP POST so early server-pushed stages cannot be missed.
+            ensureAcquireUpdatesSocket(cfg)
+
             val outcome = apiClient.acquireAndPlay(
                 config = cfg,
                 artist = match.artist,
@@ -4212,71 +4357,446 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             when (outcome) {
                 is AcquireAndPlayOutcome.AlreadyOwned -> {
-                    _uiState.update { it.copy(acquiringStages = it.acquiringStages - key) }
-                    playAcquiredSongById(outcome.songId, match.title)
+                    val resolvedTrack = syncAndFindTrackById(outcome.songId)
+                    _uiState.update { st ->
+                        st.copy(
+                            acquireStates = st.acquireStates + (
+                                key to RemoteAcquireUiState.InLibrary(outcome.songId)
+                            ),
+                            ownedRemoteTracks = if (resolvedTrack != null) {
+                                st.ownedRemoteTracks + (key to resolvedTrack)
+                            } else {
+                                st.ownedRemoteTracks
+                            },
+                        )
+                    }
+                    showNotice("\"${match.title}\" is already in your library — tap to play")
                 }
 
                 is AcquireAndPlayOutcome.Queued -> {
-                    showNotice("Acquiring \"${match.title}\"…")
-                    val terminal = apiClient.observeAcquireAndPlay(
-                        config = cfg,
+                    val entry = AcquireTrackingEntry(
                         requestId = outcome.requestId,
-                        onStage = { stageLabel ->
-                            _uiState.update { st ->
-                                st.copy(acquiringStages = st.acquiringStages + (key to stageLabel))
-                            }
-                        },
+                        trackKey = key,
+                        title = match.title,
+                        artist = match.artist,
                     )
-                    _uiState.update { it.copy(acquiringStages = it.acquiringStages - key) }
-                    when (terminal) {
-                        is AcquireWsEvent.Ready -> {
-                            val songId = terminal.songId
-                            if (!songId.isNullOrBlank()) {
-                                playAcquiredSongById(songId, match.title)
-                            } else {
-                                withContext(Dispatchers.IO) {
-                                    runCatching { SoulbeetCoreProvider.getOrNull()?.syncNow(forceFull = false) }
-                                }
-                                refreshLibrarySnapshot()
-                                showNotice("\"${match.title}\" imported into library")
-                            }
-                        }
-
-                        is AcquireWsEvent.NeedsManualChoice -> {
-                            showNotice("\"${match.title}\" needs attention in Transfers")
-                            setShowTransfersSheet(true)
-                        }
-
-                        is AcquireWsEvent.Failed -> {
-                            showNotice(terminal.message)
-                        }
-
-                        is AcquireWsEvent.Progress -> Unit
+                    activeAcquireEntries[outcome.requestId] = entry
+                    _uiState.update { st ->
+                        st.copy(
+                            acquireStates = st.acquireStates + (
+                                key to RemoteAcquireUiState.Queued(
+                                    requestId = outcome.requestId,
+                                    stageLabel = "QUEUED",
+                                    title = match.title,
+                                    artist = match.artist,
+                                    isDownloading = false,
+                                )
+                            ),
+                        )
                     }
+                    showNotice("Queued \"${match.title}\" — tracking in Transfers")
+                    replayBufferedAcquireEvents(outcome.requestId)
+                    scheduleAcquireWatchdog(outcome.requestId, entry)
+                    refreshTransferSnapshotAsync()
                 }
 
                 is AcquireAndPlayOutcome.Failed -> {
-                    _uiState.update { it.copy(acquiringStages = it.acquiringStages - key) }
-                    showNotice(outcome.message)
+                    _uiState.update { it.copy(acquireStates = it.acquireStates - key) }
+                    showNotice(outcome.message, isError = true)
                 }
             }
         }
     }
 
-    private suspend fun playAcquiredSongById(songId: String, fallbackTitle: String) {
-        val core = SoulbeetCoreProvider.getOrNull()
+    fun openSourceChoicePicker(trackKey: String) {
+        val state = _uiState.value.acquireStates[trackKey] as? RemoteAcquireUiState.NeedsChoice ?: return
+        _uiState.update {
+            it.copy(
+                activeSourceChoice = ActiveSourceChoiceUi(
+                    trackKey = trackKey,
+                    title = state.title,
+                    artist = state.artist,
+                    requestId = state.requestId,
+                    searchId = state.searchId,
+                    bestScore = state.bestScore,
+                    threshold = state.threshold,
+                    candidates = state.candidates,
+                ),
+            )
+        }
+    }
+
+    fun dismissSourceChoicePicker() {
+        _uiState.update { it.copy(activeSourceChoice = null) }
+    }
+
+    fun pickAcquireCandidate(candidate: AcquireCandidateGroup) {
+        val choice = _uiState.value.activeSourceChoice ?: return
+        if (choice.isSubmitting) return
+        val cfg = _uiState.value.config
+        if (cfg.offlineOnly || !cfg.isConfigured) {
+            _uiState.update {
+                it.copy(activeSourceChoice = choice.copy(error = "Connect online to queue download"))
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(activeSourceChoice = choice.copy(isSubmitting = true, error = null))
+        }
+
+        viewModelScope.launch {
+            ensureAcquireUpdatesSocket(cfg)
+            val result = apiClient.queueManualDownload(
+                config = cfg,
+                searchId = choice.searchId,
+                candidate = candidate,
+            )
+            result.fold(
+                onSuccess = {
+                    val entry = AcquireTrackingEntry(
+                        requestId = choice.requestId,
+                        trackKey = choice.trackKey,
+                        title = choice.title,
+                        artist = choice.artist,
+                    )
+                    activeAcquireEntries[choice.requestId] = entry
+                    _uiState.update { st ->
+                        st.copy(
+                            activeSourceChoice = null,
+                            acquireStates = st.acquireStates + (
+                                choice.trackKey to RemoteAcquireUiState.Queued(
+                                    requestId = choice.requestId,
+                                    stageLabel = "DOWNLOADING",
+                                    title = choice.title,
+                                    artist = choice.artist,
+                                    isDownloading = true,
+                                )
+                            ),
+                        )
+                    }
+                    scheduleAcquireWatchdog(choice.requestId, entry)
+                    refreshTransferSnapshotAsync()
+                    showNotice("Downloading \"${choice.title}\" from ${candidate.source}")
+                },
+                onFailure = { err ->
+                    _uiState.update { st ->
+                        val cur = st.activeSourceChoice ?: return@update st
+                        st.copy(
+                            activeSourceChoice = cur.copy(
+                                isSubmitting = false,
+                                error = err.localizedMessage ?: "Failed to queue source",
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    private suspend fun ensureAcquireUpdatesSocket(cfg: PersistedAppConfig) {
+        val normalizedUrl = cfg.serverUrl.trim().trimEnd('/')
+        val needsOpen = acquireWsMutex.withLock {
+            val current = acquireWsSocket
+            if (current != null && acquireWsServerUrl == normalizedUrl) {
+                false
+            } else {
+                current?.cancel()
+                acquireWsSocket = null
+                acquireWsServerUrl = normalizedUrl
+                true
+            }
+        }
+        if (!needsOpen) return
+
+        val opened = apiClient.connectAcquireUpdatesSocket(
+            config = cfg,
+            onEvent = { requestId, event ->
+                handleIncomingAcquireEvent(requestId, event)
+            },
+            onDisconnected = { _ ->
+                viewModelScope.launch {
+                    acquireWsMutex.withLock {
+                        acquireWsSocket = null
+                    }
+                    if (activeAcquireEntries.isNotEmpty()) {
+                        delay(1_500L)
+                        val latestCfg = _uiState.value.config
+                        if (activeAcquireEntries.isNotEmpty() && !latestCfg.offlineOnly && latestCfg.isConfigured) {
+                            ensureAcquireUpdatesSocket(latestCfg)
+                            refreshTransferSnapshotAsync()
+                        }
+                    }
+                }
+            },
+        )
+        acquireWsMutex.withLock {
+            if (opened != null && acquireWsServerUrl == normalizedUrl) {
+                acquireWsSocket?.cancel()
+                acquireWsSocket = opened
+            } else {
+                opened?.cancel()
+            }
+        }
+    }
+
+    private fun closeAcquireUpdatesSocket() {
+        acquireWatchdogJobs.values.forEach { it.cancel() }
+        acquireWatchdogJobs.clear()
+        activeAcquireEntries.clear()
+        earlyAcquireEvents.clear()
+        acquireWsSocket?.cancel()
+        acquireWsSocket = null
+        acquireWsServerUrl = null
+    }
+
+    private fun handleIncomingAcquireEvent(requestId: String, event: AcquireWsEvent) {
+        val entry = activeAcquireEntries[requestId]
+        if (entry == null) {
+            val now = System.currentTimeMillis()
+            earlyAcquireEvents.entries.removeIf { (_, events) ->
+                events.lastOrNull()?.first?.let { now - it > 60_000L } ?: true
+            }
+            val list = earlyAcquireEvents.computeIfAbsent(requestId) { java.util.Collections.synchronizedList(mutableListOf()) }
+            list.add(now to event)
+            return
+        }
+        viewModelScope.launch {
+            applyAcquireEvent(entry, event)
+        }
+    }
+
+    private fun replayBufferedAcquireEvents(requestId: String) {
+        val buffered = earlyAcquireEvents.remove(requestId) ?: return
+        val entry = activeAcquireEntries[requestId] ?: return
+        val snapshot = synchronized(buffered) { buffered.map { it.second } }
+        if (snapshot.isEmpty()) return
+        viewModelScope.launch {
+            snapshot.forEach { event ->
+                if (activeAcquireEntries.containsKey(requestId)) {
+                    applyAcquireEvent(entry, event)
+                }
+            }
+        }
+    }
+
+    private suspend fun applyAcquireEvent(entry: AcquireTrackingEntry, event: AcquireWsEvent) {
+        when (event) {
+            is AcquireWsEvent.Progress -> {
+                val previous = _uiState.value.acquireStates[entry.trackKey]
+                if (previous is RemoteAcquireUiState.InLibrary) return
+                val becameDownloading = event.isDownloading &&
+                    (previous as? RemoteAcquireUiState.Queued)?.isDownloading != true
+                _uiState.update { st ->
+                    st.copy(
+                        acquireStates = st.acquireStates + (
+                            entry.trackKey to RemoteAcquireUiState.Queued(
+                                requestId = entry.requestId,
+                                stageLabel = event.stageLabel,
+                                title = entry.title,
+                                artist = entry.artist,
+                                isDownloading = event.isDownloading,
+                            )
+                        ),
+                    )
+                }
+                if (becameDownloading) {
+                    refreshTransferSnapshotAsync()
+                }
+            }
+
+            is AcquireWsEvent.NeedsManualChoice -> {
+                if (event.candidates.isEmpty()) {
+                    cleanupAcquireTracking(entry.requestId)
+                    _uiState.update { it.copy(acquireStates = it.acquireStates - entry.trackKey) }
+                    showNotice("No Soulseek sources matched \"${entry.title}\"", isError = true)
+                    return
+                }
+                _uiState.update { st ->
+                    st.copy(
+                        acquireStates = st.acquireStates + (
+                            entry.trackKey to RemoteAcquireUiState.NeedsChoice(
+                                requestId = entry.requestId,
+                                title = entry.title,
+                                artist = entry.artist,
+                                searchId = event.searchId,
+                                bestScore = event.bestScore,
+                                threshold = event.threshold,
+                                candidates = event.candidates,
+                            )
+                        ),
+                    )
+                }
+                refreshTransferSnapshotAsync()
+                showNotice("\"${entry.title}\" needs a source choice — tap Pick Source")
+            }
+
+            is AcquireWsEvent.Ready -> {
+                cleanupAcquireTracking(entry.requestId)
+                val songId = event.songId?.takeIf { it.isNotBlank() }
+                val resolvedTrack = if (songId != null) {
+                    syncAndFindTrackById(songId)
+                } else {
+                    withContext(Dispatchers.IO) {
+                        runCatching { SoulbeetCoreProvider.getOrNull()?.syncNow(forceFull = false) }
+                    }
+                    refreshLibrarySnapshot()
+                    null
+                }
+                val resolvedSongId = songId ?: resolvedTrack?.id
+                _uiState.update { st ->
+                    val nextAcquireStates = if (resolvedSongId != null) {
+                        st.acquireStates + (entry.trackKey to RemoteAcquireUiState.InLibrary(resolvedSongId))
+                    } else {
+                        st.acquireStates - entry.trackKey
+                    }
+                    val nextOwned = if (resolvedTrack != null) {
+                        st.ownedRemoteTracks + (entry.trackKey to resolvedTrack)
+                    } else {
+                        st.ownedRemoteTracks
+                    }
+                    val nextChoice = st.activeSourceChoice?.takeUnless { it.requestId == entry.requestId }
+                    st.copy(
+                        acquireStates = nextAcquireStates,
+                        ownedRemoteTracks = nextOwned,
+                        activeSourceChoice = nextChoice,
+                    )
+                }
+                refreshTransferSnapshotAsync()
+                showNotice("\"${entry.title}\" added to library")
+            }
+
+            is AcquireWsEvent.Failed -> {
+                cleanupAcquireTracking(entry.requestId)
+                _uiState.update { st ->
+                    st.copy(
+                        acquireStates = st.acquireStates - entry.trackKey,
+                        activeSourceChoice = st.activeSourceChoice?.takeUnless { it.requestId == entry.requestId },
+                    )
+                }
+                refreshTransferSnapshotAsync()
+                showNotice(event.message, isError = true)
+            }
+        }
+    }
+
+    private fun scheduleAcquireWatchdog(requestId: String, entry: AcquireTrackingEntry) {
+        acquireWatchdogJobs.remove(requestId)?.cancel()
+        acquireWatchdogJobs[requestId] = viewModelScope.launch {
+            delay(10 * 60 * 1000L)
+            if (!activeAcquireEntries.containsKey(requestId)) return@launch
+            cleanupAcquireTracking(requestId)
+            val current = _uiState.value.acquireStates[entry.trackKey]
+            if (current is RemoteAcquireUiState.Queued) {
+                _uiState.update { it.copy(acquireStates = it.acquireStates - entry.trackKey) }
+                showNotice("\"${entry.title}\" status timed out — check Transfers")
+            }
+        }
+    }
+
+    private fun cleanupAcquireTracking(requestId: String) {
+        activeAcquireEntries.remove(requestId)
+        acquireWatchdogJobs.remove(requestId)?.cancel()
+        if (activeAcquireEntries.isEmpty()) {
+            acquireWsSocket?.close(1000, "idle")
+            acquireWsSocket = null
+        }
+    }
+
+    private fun refreshTransferSnapshotAsync() {
+        val core = SoulbeetCoreProvider.getOrNull() ?: return
+        if (_uiState.value.config.offlineOnly) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = runCatching { core.transferSnapshot() }.getOrNull() ?: return@launch
+            _uiState.update { it.copy(transferSnapshot = snap) }
+            if (!snap.connected && connectTransfersWsJob?.isActive != true) {
+                connectTransfersWsJob = viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { core.connectTransfersWs() }
+                }
+            }
+        }
+    }
+
+    private suspend fun syncAndFindTrackById(songId: String): FfiTrack? {
+        val core = SoulbeetCoreProvider.getOrNull() ?: return null
         val track = withContext(Dispatchers.IO) {
-            core?.getTrack(songId) ?: run {
-                runCatching { core?.syncNow(forceFull = false) }
-                core?.getTrack(songId)
+            core.getTrack(songId) ?: run {
+                runCatching { core.syncNow(forceFull = false) }
+                core.getTrack(songId)
             }
         }
         refreshLibrarySnapshot()
+        return track
+    }
+
+    private suspend fun playLibrarySongById(songId: String, fallbackTitle: String) {
+        val track = syncAndFindTrackById(songId)
         if (track != null) {
-            playTrack(track, sourceLabel = "Acquire & Play")
-            showNotice("Playing \"${track.title}\"")
+            playTrack(track, sourceLabel = "Library")
         } else {
             mediaBridge.playContainer("${AutoBrowseTree.PREFIX_TRACK}$songId", fallbackTitle)
+        }
+    }
+
+    private fun resolveOwnedRemoteTracksFor(matches: List<FfiOnlineTrackMatch>) {
+        if (matches.isEmpty()) return
+        val core = SoulbeetCoreProvider.getOrNull() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val state = _uiState.value
+            val inMemoryPool = buildList {
+                addAll(state.libraryTracks)
+                state.searchResults?.localTracks?.let(::addAll)
+                addAll(state.recentTracks)
+            }
+            val found = mutableMapOf<String, FfiTrack>()
+            val remaining = mutableListOf<Pair<String, FfiOnlineTrackMatch>>()
+
+            for (match in matches) {
+                val key = acquireTrackKey(match)
+                val cached = state.ownedRemoteTracks[key] ?: findMatchingLocalTrack(match, inMemoryPool)
+                if (cached != null) {
+                    found[key] = cached
+                } else {
+                    remaining.add(key to match)
+                }
+            }
+
+            if (remaining.isNotEmpty()) {
+                val searchedByArtist = HashMap<String, List<FfiTrack>>()
+                val uniqueArtists = remaining.map { (_, m) -> m.artist.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase(java.util.Locale.ROOT) }
+                    .take(12)
+                for (artist in uniqueArtists) {
+                    val hits = runCatching { core.searchLocal(query = artist, limit = 100u).localTracks }.getOrDefault(emptyList())
+                    searchedByArtist[artist.lowercase(java.util.Locale.ROOT)] = hits
+                }
+                for ((key, match) in remaining) {
+                    val artistPool = searchedByArtist[match.artist.trim().lowercase(java.util.Locale.ROOT)].orEmpty()
+                    val candidate = findMatchingLocalTrack(match, artistPool)
+                        ?: runCatching {
+                            core.searchLocal(query = "${match.title} ${match.artist}", limit = 10u).localTracks
+                        }.getOrNull()?.let { findMatchingLocalTrack(match, it) }
+                    if (candidate != null) {
+                        found[key] = candidate
+                    }
+                }
+            }
+
+            if (found.isNotEmpty()) {
+                _uiState.update { st ->
+                    val updatedAcquire = st.acquireStates.toMutableMap()
+                    for ((key, track) in found) {
+                        if (updatedAcquire[key] == null || updatedAcquire[key] is RemoteAcquireUiState.InLibrary) {
+                            updatedAcquire[key] = RemoteAcquireUiState.InLibrary(track.id)
+                        }
+                    }
+                    st.copy(
+                        ownedRemoteTracks = st.ownedRemoteTracks + found,
+                        acquireStates = updatedAcquire,
+                    )
+                }
+            }
         }
     }
 
@@ -5724,6 +6244,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     recentTracks = recent,
                 )
             }
+            val currentSnapshot = _uiState.value
+            val visibleRemoteTracks = buildList<FfiOnlineTrackMatch> {
+                currentSnapshot.searchResults?.onlineTracks?.let(::addAll)
+                currentSnapshot.remoteAlbumDetail?.tracks?.let(::addAll)
+                currentSnapshot.remoteArtistDetail?.detail?.topTracks?.let(::addAll)
+            }
+            if (visibleRemoteTracks.isNotEmpty()) {
+                resolveOwnedRemoteTracksFor(visibleRemoteTracks)
+            }
         }
     }
 
@@ -6116,4 +6645,37 @@ internal fun trackSortLabel(sort: FfiTrackSort): String = when (sort) {
     FfiTrackSort.RATING -> "Rating"
     FfiTrackSort.YEAR -> "Year"
     FfiTrackSort.DURATION -> "Duration"
+}
+
+private val MULTI_SPACE_REGEX = Regex("\\s+")
+
+internal fun normalizeAcquireLookupText(raw: String): String =
+    raw.trim()
+        .lowercase(java.util.Locale.ROOT)
+        .replace(MULTI_SPACE_REGEX, " ")
+
+internal fun normalizeAcquireLookupKey(artist: String, title: String): String =
+    "${normalizeAcquireLookupText(artist)}::${normalizeAcquireLookupText(title)}"
+
+internal fun findMatchingLocalTrack(
+    match: FfiOnlineTrackMatch,
+    candidates: List<FfiTrack>,
+): FfiTrack? {
+    val targetTitle = normalizeAcquireLookupText(match.title)
+    val targetArtist = normalizeAcquireLookupText(match.artist)
+    if (targetTitle.isEmpty() || targetArtist.isEmpty()) return null
+
+    var looseMatch: FfiTrack? = null
+    for (candidate in candidates) {
+        val candTitle = normalizeAcquireLookupText(candidate.title)
+        if (candTitle != targetTitle) continue
+        val candArtist = normalizeAcquireLookupText(candidate.artistName)
+        if (candArtist == targetArtist) {
+            return candidate
+        }
+        if (looseMatch == null && (candArtist.contains(targetArtist) || targetArtist.contains(candArtist))) {
+            looseMatch = candidate
+        }
+    }
+    return looseMatch
 }
