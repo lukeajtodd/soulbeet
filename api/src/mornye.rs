@@ -804,7 +804,7 @@ async fn run_acquire_batch(
                             }),
                             snapshot_target: false,
                             cleanup_root: Some(download_path.clone()),
-                            choice: DriverChoice::Auto,
+                            choice: DriverChoice::AsIs,
                             choices: None,
                             duplicates: Duplicates::Guarded {
                                 actor: ctx.id(),

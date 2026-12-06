@@ -115,6 +115,7 @@ import org.soulbeet.core.FfiShareTracksResponse
 import org.soulbeet.core.FfiSyncReport
 import org.soulbeet.core.FfiTrack
 import org.soulbeet.core.FfiTrackSort
+import org.soulbeet.core.FfiTransferItem
 import org.soulbeet.core.FfiTransferSnapshot
 import org.soulbeet.core.FfiTransferState
 import org.soulbeet.core.TransferEventListener
@@ -334,6 +335,7 @@ sealed interface RemoteAcquireUiState {
         val title: String,
         val artist: String,
         val isDownloading: Boolean = false,
+        val queuedAtMs: Long = System.currentTimeMillis(),
     ) : RemoteAcquireUiState
 
     data class NeedsChoice(
@@ -369,6 +371,7 @@ private data class AcquireTrackingEntry(
     val trackKey: String,
     val title: String,
     val artist: String,
+    val queuedAtMs: Long = System.currentTimeMillis(),
 )
 
 data class AppUiState(
@@ -652,9 +655,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val acquireWsMutex = Mutex()
     private var acquireWsSocket: WebSocket? = null
     private var acquireWsServerUrl: String? = null
+    private var acquireWsHadDisconnect: Boolean = false
     private val activeAcquireEntries = ConcurrentHashMap<String, AcquireTrackingEntry>()
     private val earlyAcquireEvents = ConcurrentHashMap<String, MutableList<Pair<Long, AcquireWsEvent>>>()
     private val acquireWatchdogJobs = ConcurrentHashMap<String, Job>()
+    private val reconcileAcquiresMutex = Mutex()
+    private var lastAcquireReconcileSyncMs: Long = 0L
     private val pendingImportedTitles = mutableListOf<String>()
     private var coverArtWarmJob: Job? = null
     private var lyricsJob: Job? = null
@@ -1463,7 +1469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         runCatching { core.transferSnapshot() }.getOrNull()
                     }
                     if (snap != null) {
-                        _uiState.update { it.copy(transferSnapshot = snap) }
+                        applyTransferSnapshot(snap)
                         if (!snap.connected && connectTransfersWsJob?.isActive != true) {
                             connectTransfersWsJob = viewModelScope.launch(Dispatchers.IO) {
                                 runCatching { core.connectTransfersWs() }
@@ -4864,11 +4870,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 is AcquireAndPlayOutcome.Queued -> {
+                    val now = System.currentTimeMillis()
                     val entry = AcquireTrackingEntry(
                         requestId = outcome.requestId,
                         trackKey = key,
                         title = match.title,
                         artist = match.artist,
+                        queuedAtMs = now,
                     )
                     activeAcquireEntries[outcome.requestId] = entry
                     _uiState.update { st ->
@@ -4880,6 +4888,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     title = match.title,
                                     artist = match.artist,
                                     isDownloading = false,
+                                    queuedAtMs = now,
                                 )
                             ),
                         )
@@ -4944,11 +4953,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             result.fold(
                 onSuccess = {
+                    val now = System.currentTimeMillis()
                     val entry = AcquireTrackingEntry(
                         requestId = choice.requestId,
                         trackKey = choice.trackKey,
                         title = choice.title,
                         artist = choice.artist,
+                        queuedAtMs = now,
                     )
                     activeAcquireEntries[choice.requestId] = entry
                     _uiState.update { st ->
@@ -4961,6 +4972,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     title = choice.title,
                                     artist = choice.artist,
                                     isDownloading = true,
+                                    queuedAtMs = now,
                                 )
                             ),
                         )
@@ -4986,6 +4998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun ensureAcquireUpdatesSocket(cfg: PersistedAppConfig) {
         val normalizedUrl = cfg.serverUrl.trim().trimEnd('/')
+        var wasReconnect = false
         val needsOpen = acquireWsMutex.withLock {
             val current = acquireWsSocket
             if (current != null && acquireWsServerUrl == normalizedUrl) {
@@ -4994,6 +5007,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 current?.cancel()
                 acquireWsSocket = null
                 acquireWsServerUrl = normalizedUrl
+                wasReconnect = acquireWsHadDisconnect
                 true
             }
         }
@@ -5006,13 +5020,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             },
             onDisconnected = { _ ->
                 viewModelScope.launch {
+                    val hasPending = activeAcquireEntries.isNotEmpty() ||
+                        _uiState.value.acquireStates.values.any { it is RemoteAcquireUiState.Queued }
                     acquireWsMutex.withLock {
                         acquireWsSocket = null
+                        if (hasPending) {
+                            acquireWsHadDisconnect = true
+                        }
                     }
-                    if (activeAcquireEntries.isNotEmpty()) {
+                    if (hasPending) {
                         delay(1_500L)
                         val latestCfg = _uiState.value.config
-                        if (activeAcquireEntries.isNotEmpty() && !latestCfg.offlineOnly && latestCfg.isConfigured) {
+                        val stillPending = activeAcquireEntries.isNotEmpty() ||
+                            _uiState.value.acquireStates.values.any { it is RemoteAcquireUiState.Queued }
+                        if (stillPending && !latestCfg.offlineOnly && latestCfg.isConfigured) {
                             ensureAcquireUpdatesSocket(latestCfg)
                             refreshTransferSnapshotAsync()
                         }
@@ -5020,13 +5041,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             },
         )
+        var reconnectedNow = false
         acquireWsMutex.withLock {
             if (opened != null && acquireWsServerUrl == normalizedUrl) {
                 acquireWsSocket?.cancel()
                 acquireWsSocket = opened
+                if (wasReconnect) {
+                    acquireWsHadDisconnect = false
+                    reconnectedNow = true
+                }
             } else {
                 opened?.cancel()
             }
+        }
+        if (reconnectedNow) {
+            refreshTransferSnapshotAsync()
+            reconcilePendingAcquires()
         }
     }
 
@@ -5038,6 +5068,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         acquireWsSocket?.cancel()
         acquireWsSocket = null
         acquireWsServerUrl = null
+        acquireWsHadDisconnect = false
     }
 
     private fun handleIncomingAcquireEvent(requestId: String, event: AcquireWsEvent) {
@@ -5078,17 +5109,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val becameDownloading = event.isDownloading &&
                     (previous as? RemoteAcquireUiState.Queued)?.isDownloading != true
                 _uiState.update { st ->
-                    st.copy(
-                        acquireStates = st.acquireStates + (
-                            entry.trackKey to RemoteAcquireUiState.Queued(
-                                requestId = entry.requestId,
-                                stageLabel = event.stageLabel,
-                                title = entry.title,
-                                artist = entry.artist,
-                                isDownloading = event.isDownloading,
-                            )
-                        ),
-                    )
+                    val existing = st.acquireStates[entry.trackKey]
+                    if (existing is RemoteAcquireUiState.InLibrary) {
+                        st
+                    } else {
+                        val queuedAtMs = (existing as? RemoteAcquireUiState.Queued)?.queuedAtMs ?: entry.queuedAtMs
+                        st.copy(
+                            acquireStates = st.acquireStates + (
+                                entry.trackKey to RemoteAcquireUiState.Queued(
+                                    requestId = entry.requestId,
+                                    stageLabel = event.stageLabel,
+                                    title = entry.title,
+                                    artist = entry.artist,
+                                    isDownloading = event.isDownloading,
+                                    queuedAtMs = queuedAtMs,
+                                )
+                            ),
+                        )
+                    }
                 }
                 if (becameDownloading) {
                     refreshTransferSnapshotAsync()
@@ -5173,7 +5211,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun scheduleAcquireWatchdog(requestId: String, entry: AcquireTrackingEntry) {
         acquireWatchdogJobs.remove(requestId)?.cancel()
         acquireWatchdogJobs[requestId] = viewModelScope.launch {
-            delay(10 * 60 * 1000L)
+            val reconcileCheckDelayMs = STALE_ACQUIRE_CLEAR_THRESHOLD_MS + 5_000L
+            delay(reconcileCheckDelayMs)
+            if (!activeAcquireEntries.containsKey(requestId)) return@launch
+            refreshTransferSnapshotAsync()
+            delay((10 * 60 * 1000L) - reconcileCheckDelayMs)
             if (!activeAcquireEntries.containsKey(requestId)) return@launch
             cleanupAcquireTracking(requestId)
             val current = _uiState.value.acquireStates[entry.trackKey]
@@ -5188,8 +5230,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeAcquireEntries.remove(requestId)
         acquireWatchdogJobs.remove(requestId)?.cancel()
         if (activeAcquireEntries.isEmpty()) {
-            acquireWsSocket?.close(1000, "idle")
+            val socket = acquireWsSocket
             acquireWsSocket = null
+            acquireWsHadDisconnect = false
+            socket?.close(1000, "idle")
+        }
+    }
+
+    private fun applyTransferSnapshot(snapshot: FfiTransferSnapshot) {
+        _uiState.update { it.copy(transferSnapshot = snapshot) }
+        reconcilePendingAcquires()
+    }
+
+    fun onAppResumed() {
+        checkForAppUpdateIfStale()
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+        val hasQueued = _uiState.value.acquireStates.values.any { it is RemoteAcquireUiState.Queued }
+        if (hasQueued || activeAcquireEntries.isNotEmpty()) {
+            viewModelScope.launch {
+                ensureAcquireUpdatesSocket(cfg)
+            }
+            refreshTransferSnapshotAsync()
+            reconcilePendingAcquires()
+        }
+    }
+
+    fun reconcilePendingAcquires() {
+        if (_uiState.value.acquireStates.values.none { it is RemoteAcquireUiState.Queued }) return
+        viewModelScope.launch {
+            reconcileAcquiresMutex.withLock {
+                val core = SoulbeetCoreProvider.getOrNull()
+                val now = System.currentTimeMillis()
+                val didSync = reconcilePendingAcquiresState(
+                    readState = { _uiState.value },
+                    updateState = { transform -> _uiState.update(transform) },
+                    searchLocalTracks = { artist, title ->
+                        if (core == null) {
+                            emptyList()
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                buildList {
+                                    runCatching {
+                                        core.searchLocal(query = "$title $artist", limit = 15u).localTracks
+                                    }.getOrNull()?.let(::addAll)
+                                    if (isEmpty() && artist.isNotBlank()) {
+                                        runCatching {
+                                            core.searchLocal(query = artist, limit = 100u).localTracks
+                                        }.getOrNull()?.let(::addAll)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    refreshLibrary = {
+                        if (core != null && !core.isOfflineOnly() && !_uiState.value.config.offlineOnly) {
+                            withContext(Dispatchers.IO) {
+                                runCatching { core.syncNow(forceFull = false) }
+                            }
+                            refreshLibrarySnapshot()
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onAcquireSettled = { requestId ->
+                        cleanupAcquireTracking(requestId)
+                    },
+                    lastSyncMs = lastAcquireReconcileSyncMs,
+                    nowMs = now,
+                )
+                if (didSync) {
+                    lastAcquireReconcileSyncMs = now
+                }
+            }
         }
     }
 
@@ -5198,7 +5312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.config.offlineOnly) return
         viewModelScope.launch(Dispatchers.IO) {
             val snap = runCatching { core.transferSnapshot() }.getOrNull() ?: return@launch
-            _uiState.update { it.copy(transferSnapshot = snap) }
+            applyTransferSnapshot(snap)
             if (!snap.connected && connectTransfersWsJob?.isActive != true) {
                 connectTransfersWsJob = viewModelScope.launch(Dispatchers.IO) {
                     runCatching { core.connectTransfersWs() }
@@ -6452,7 +6566,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         core.setTransferListener(
             object : TransferEventListener {
                 override fun onTransfersChanged(snapshot: FfiTransferSnapshot) {
-                    vmRef.get()?._uiState?.update { it.copy(transferSnapshot = snapshot) }
+                    vmRef.get()?.applyTransferSnapshot(snapshot)
                 }
 
                 override fun onTransferImported(item: String, title: String, batchId: String?) {
@@ -6539,6 +6653,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     connectState = liveState ?: st.connectState,
                     transferSnapshot = liveTransfers ?: st.transferSnapshot,
                 )
+            }
+            if (liveTransfers != null) {
+                reconcilePendingAcquires()
             }
         }
     }
@@ -7000,6 +7117,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val LOCAL_SEARCH_DEBOUNCE_MS = 60L
         private const val REMOTE_SEARCH_DEBOUNCE_MS = 250L
         private const val UPDATE_CHECK_STALE_MS = 15L * 60L * 1000L
+        internal const val STALE_ACQUIRE_SYNC_THRESHOLD_MS = 25_000L
+        internal const val STALE_ACQUIRE_CLEAR_THRESHOLD_MS = 60_000L
+        internal const val STALE_ACQUIRE_SYNC_COOLDOWN_MS = 10_000L
     }
 }
 
@@ -7173,11 +7293,12 @@ internal fun normalizeAcquireLookupKey(artist: String, title: String): String =
     "${normalizeAcquireLookupText(artist)}::${normalizeAcquireLookupText(title)}"
 
 internal fun findMatchingLocalTrack(
-    match: FfiOnlineTrackMatch,
+    artist: String,
+    title: String,
     candidates: List<FfiTrack>,
 ): FfiTrack? {
-    val targetTitle = normalizeAcquireLookupText(match.title)
-    val targetArtist = normalizeAcquireLookupText(match.artist)
+    val targetTitle = normalizeAcquireLookupText(title)
+    val targetArtist = normalizeAcquireLookupText(artist)
     if (targetTitle.isEmpty() || targetArtist.isEmpty()) return null
 
     var looseMatch: FfiTrack? = null
@@ -7193,4 +7314,217 @@ internal fun findMatchingLocalTrack(
         }
     }
     return looseMatch
+}
+
+internal fun findMatchingLocalTrack(
+    match: FfiOnlineTrackMatch,
+    candidates: List<FfiTrack>,
+): FfiTrack? = findMatchingLocalTrack(
+    artist = match.artist,
+    title = match.title,
+    candidates = candidates,
+)
+
+private val TERMINAL_TRANSFER_STATES = setOf(
+    FfiTransferState.IN_LIBRARY,
+    FfiTransferState.FAILED,
+    FfiTransferState.CANCELLED,
+)
+
+internal fun transferItemMatchesQueued(
+    item: FfiTransferItem,
+    queued: RemoteAcquireUiState.Queued,
+): Boolean {
+    val reqId = queued.requestId.trim()
+    if (reqId.isNotEmpty() && (item.id == reqId || item.item == reqId || item.batchId == reqId)) {
+        return true
+    }
+    val itemKey = normalizeAcquireLookupKey(item.artist, item.title)
+    val queuedKey = normalizeAcquireLookupKey(queued.artist, queued.title)
+    return itemKey != "::" && itemKey == queuedKey
+}
+
+internal fun hasMatchingActiveTransfer(
+    queued: RemoteAcquireUiState.Queued,
+    snapshot: FfiTransferSnapshot?,
+): Boolean {
+    if (snapshot == null) return false
+    val reqId = queued.requestId.trim()
+    val allItems = snapshot.items + snapshot.groups.flatMap { it.items }
+    if (allItems.any { it.state !in TERMINAL_TRANSFER_STATES && transferItemMatchesQueued(it, queued) }) {
+        return true
+    }
+    return reqId.isNotEmpty() && snapshot.groups.any { group ->
+        (group.groupId == reqId || group.batchId == reqId) &&
+            group.items.any { it.state !in TERMINAL_TRANSFER_STATES }
+    }
+}
+
+internal fun hasMatchingInLibraryTransfer(
+    queued: RemoteAcquireUiState.Queued,
+    snapshot: FfiTransferSnapshot?,
+): Boolean {
+    if (snapshot == null) return false
+    val allItems = snapshot.items + snapshot.groups.flatMap { it.items }
+    return allItems.any { it.state == FfiTransferState.IN_LIBRARY && transferItemMatchesQueued(it, queued) }
+}
+
+internal fun hasMatchingTerminalTransfer(
+    queued: RemoteAcquireUiState.Queued,
+    snapshot: FfiTransferSnapshot?,
+): Boolean {
+    if (snapshot == null) return false
+    val allItems = snapshot.items + snapshot.groups.flatMap { it.items }
+    return allItems.any {
+        (it.state == FfiTransferState.FAILED || it.state == FfiTransferState.CANCELLED) &&
+            transferItemMatchesQueued(it, queued)
+    }
+}
+
+internal fun hasZeroActiveServerTransfers(snapshot: FfiTransferSnapshot): Boolean {
+    if (snapshot.activeCount > 0u) return false
+    val allItems = snapshot.items + snapshot.groups.flatMap { it.items }
+    return allItems.none { item ->
+        item.isActive ||
+            item.state == FfiTransferState.QUEUED ||
+            item.state == FfiTransferState.DOWNLOADING ||
+            item.state == FfiTransferState.ORGANIZING
+    }
+}
+
+private fun AppUiState.localAcquireTrackPool(): List<FfiTrack> = buildList {
+    addAll(libraryTracks)
+    searchResults?.localTracks?.let(::addAll)
+    addAll(recentTracks)
+    addAll(starredTracks)
+    addAll(offlineTracks)
+    addAll(queueTracks)
+    triageDeck.mapNotNullTo(this) { it.track }
+}
+
+/**
+ * Reconciles pending `RemoteAcquireUiState.Queued` entries against the local library and server
+ * transfer snapshot so WS drops or completed background imports never leave stale queued entries.
+ * Returns `true` if a library refresh was triggered.
+ */
+internal suspend fun reconcilePendingAcquiresState(
+    readState: () -> AppUiState,
+    updateState: ((AppUiState) -> AppUiState) -> Unit,
+    searchLocalTracks: suspend (artist: String, title: String) -> List<FfiTrack>,
+    refreshLibrary: suspend () -> Boolean,
+    onAcquireSettled: (requestId: String) -> Unit,
+    lastSyncMs: Long = 0L,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean {
+    val initialState = readState()
+    val queuedEntries = initialState.acquireStates.entries.mapNotNull { (key, value) ->
+        (value as? RemoteAcquireUiState.Queued)?.let { key to it }
+    }
+    if (queuedEntries.isEmpty()) return false
+
+    suspend fun resolveInLibrary(
+        artist: String,
+        title: String,
+        inMemoryPool: List<FfiTrack>,
+    ): FfiTrack? {
+        findMatchingLocalTrack(artist, title, inMemoryPool)?.let { return it }
+        val searched = searchLocalTracks(artist, title)
+        return if (searched.isNotEmpty()) findMatchingLocalTrack(artist, title, searched) else null
+    }
+
+    val initialPool = initialState.localAcquireTrackPool()
+    val matchedNow = linkedMapOf<String, FfiTrack>()
+    val settledNow = linkedSetOf<String>()
+    val unresolved = mutableListOf<Pair<String, RemoteAcquireUiState.Queued>>()
+
+    for ((trackKey, queued) in queuedEntries) {
+        val found = resolveInLibrary(queued.artist, queued.title, initialPool)
+        if (found != null) {
+            matchedNow[trackKey] = found
+            settledNow.add(queued.requestId)
+        } else {
+            unresolved.add(trackKey to queued)
+        }
+    }
+
+    if (matchedNow.isNotEmpty()) {
+        updateState { st ->
+            val nextAcquire = st.acquireStates.toMutableMap()
+            for ((trackKey, track) in matchedNow) {
+                if (nextAcquire[trackKey] is RemoteAcquireUiState.Queued) {
+                    nextAcquire[trackKey] = RemoteAcquireUiState.InLibrary(track.id)
+                }
+            }
+            st.copy(
+                acquireStates = nextAcquire,
+                ownedRemoteTracks = st.ownedRemoteTracks + matchedNow,
+                activeSourceChoice = st.activeSourceChoice?.takeUnless { it.requestId in settledNow },
+            )
+        }
+        settledNow.forEach(onAcquireSettled)
+    }
+
+    if (unresolved.isEmpty()) return false
+
+    val currentSnapshot = readState().transferSnapshot
+    val candidatesForCheck = unresolved.filter { (_, queued) ->
+        if (hasMatchingActiveTransfer(queued, currentSnapshot)) return@filter false
+        val ageMs = (nowMs - queued.queuedAtMs).coerceAtLeast(0L)
+        ageMs >= MainViewModel.STALE_ACQUIRE_SYNC_THRESHOLD_MS ||
+            hasMatchingInLibraryTransfer(queued, currentSnapshot)
+    }
+    if (candidatesForCheck.isEmpty()) return false
+
+    val syncAllowed = lastSyncMs == 0L ||
+        (nowMs - lastSyncMs) >= MainViewModel.STALE_ACQUIRE_SYNC_COOLDOWN_MS
+    val didSync = if (syncAllowed) refreshLibrary() else false
+
+    val stateAfterSync = readState()
+    val postSyncPool = stateAfterSync.localAcquireTrackPool()
+    val latestSnapshot = stateAfterSync.transferSnapshot
+
+    val matchedAfterSync = linkedMapOf<String, FfiTrack>()
+    val staleToClear = mutableListOf<Pair<String, String>>()
+    val settledAfterSync = linkedSetOf<String>()
+
+    for ((trackKey, queued) in candidatesForCheck) {
+        val found = resolveInLibrary(queued.artist, queued.title, postSyncPool)
+        if (found != null) {
+            matchedAfterSync[trackKey] = found
+            settledAfterSync.add(queued.requestId)
+        } else if (latestSnapshot != null && !hasMatchingActiveTransfer(queued, latestSnapshot)) {
+            val ageMs = (nowMs - queued.queuedAtMs).coerceAtLeast(0L)
+            val canClearAsStale = ageMs >= MainViewModel.STALE_ACQUIRE_CLEAR_THRESHOLD_MS &&
+                (hasZeroActiveServerTransfers(latestSnapshot) || hasMatchingTerminalTransfer(queued, latestSnapshot))
+            if (canClearAsStale) {
+                staleToClear.add(trackKey to queued.requestId)
+                settledAfterSync.add(queued.requestId)
+            }
+        }
+    }
+
+    if (matchedAfterSync.isNotEmpty() || staleToClear.isNotEmpty()) {
+        updateState { st ->
+            val nextAcquire = st.acquireStates.toMutableMap()
+            for ((trackKey, track) in matchedAfterSync) {
+                if (nextAcquire[trackKey] is RemoteAcquireUiState.Queued) {
+                    nextAcquire[trackKey] = RemoteAcquireUiState.InLibrary(track.id)
+                }
+            }
+            for ((trackKey, reqId) in staleToClear) {
+                val current = nextAcquire[trackKey]
+                if (current is RemoteAcquireUiState.Queued && current.requestId == reqId) {
+                    nextAcquire.remove(trackKey)
+                }
+            }
+            st.copy(
+                acquireStates = nextAcquire,
+                ownedRemoteTracks = st.ownedRemoteTracks + matchedAfterSync,
+                activeSourceChoice = st.activeSourceChoice?.takeUnless { it.requestId in settledAfterSync },
+            )
+        }
+        settledAfterSync.forEach(onAcquireSettled)
+    }
+
+    return didSync
 }
