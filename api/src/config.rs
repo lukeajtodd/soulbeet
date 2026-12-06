@@ -515,6 +515,46 @@ impl ProxyAuthConfig {
     }
 }
 
+/// Mornye sidecar configuration loaded from `MORNYE_URL`, `MORNYE_WEB_TOKEN` (or
+/// `MORNYE_API_TOKEN`), and optional `MORNYE_DOWNLOAD_PATH`.
+#[cfg(feature = "server")]
+#[derive(Clone)]
+pub struct MornyeConfig {
+    pub url: String,
+    pub token: Option<String>,
+    pub download_path: Option<PathBuf>,
+}
+
+#[cfg(feature = "server")]
+impl std::fmt::Debug for MornyeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MornyeConfig")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("download_path", &self.download_path)
+            .finish()
+    }
+}
+
+#[cfg(feature = "server")]
+impl MornyeConfig {
+    pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let clean = |key: &str| {
+            get(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let url = clean("MORNYE_URL")?;
+        let token = clean("MORNYE_WEB_TOKEN").or_else(|| clean("MORNYE_API_TOKEN"));
+        let download_path = clean("MORNYE_DOWNLOAD_PATH").map(PathBuf::from);
+        Some(Self {
+            url,
+            token,
+            download_path,
+        })
+    }
+}
+
 /// Application configuration loaded from environment variables.
 #[cfg(feature = "server")]
 #[derive(Debug, Clone)]
@@ -569,6 +609,8 @@ pub struct AppConfig {
     /// What the YouTube Music backend's helper runs with (`YTDLP_PYTHON`, `YTDLP_SITE_PACKAGES`,
     /// `YTDLP_DENO`, ffmpeg on PATH)
     ytdlp: soulbeet::ytdlp::Tools,
+    /// Optional Mornye sidecar settings (`MORNYE_URL`, `MORNYE_WEB_TOKEN`).
+    mornye: Option<MornyeConfig>,
 }
 
 #[cfg(feature = "server")]
@@ -683,7 +725,13 @@ impl AppConfig {
             oidc,
             oidc_off,
             ytdlp: ytdlp_tools(|key| std::env::var_os(key)),
+            mornye: MornyeConfig::from_lookup(|key| std::env::var(key).ok()),
         }
+    }
+
+    /// Mornye sidecar settings, when `MORNYE_URL` is configured.
+    pub fn mornye(&self) -> Option<&MornyeConfig> {
+        self.mornye.as_ref()
     }
 
     /// What the YouTube Music backend's helper runs with.

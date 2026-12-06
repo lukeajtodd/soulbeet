@@ -18,6 +18,7 @@ mod auth;
 mod compression;
 mod fonts;
 mod jam;
+mod mornye_web;
 mod navidrome_web;
 mod shortcuts;
 mod views;
@@ -147,6 +148,7 @@ fn main() {
                     .merge(api::healthz::router())
                     .merge(api::cover_art::router())
                     .merge(api::navidrome_proxy::router())
+                    .merge(api::mornye::router())
                     .merge(api::jam_stream_router())
                     .layer(CookieManagerLayer::new()),
             );

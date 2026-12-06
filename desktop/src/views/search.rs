@@ -13,6 +13,10 @@ use client_core::models::{
 };
 use client_core::SoulbeetCore;
 use dioxus::prelude::*;
+use shared::mornye::{
+    looks_like_music_url, MornyeAcquireBatchRequest, MornyeAcquireTrack, MornyeResolveResponse,
+    MornyeSearchResponse, MornyeSourcesResponse,
+};
 use shared::search_norm::canonical_artist_key;
 use ui::{
     use_player, AcquireStageBadge, IconCheck, IconChevronLeft, IconChevronRight, IconDisc3,
@@ -24,6 +28,12 @@ use crate::desktop_state::{
     desktop_cover_art_url, load_cached_track_ids, load_pending_discovery_map,
     load_tracks_for_album, local_track_to_player_track, remote_album_download_key,
     remote_track_acquire_key, use_desktop_studio, RemoteAlbumDownloadState,
+};
+use crate::mornye::{
+    acquire_mornye_batch, fetch_mornye_search, fetch_mornye_sources, initial_selected_providers,
+    resolve_mornye_url, resolve_provider_chips, toggle_provider_selection,
+    MornyeDownloadOptionsModal, MornyeDownloadOptionsState, MornyeResolvePreviewCard, SourceBadge,
+    DEFAULT_PROVIDER_CHIPS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +131,59 @@ pub fn SearchView() -> Element {
     let mut remote_error = use_signal(|| None::<String>);
     let remote_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
 
+    // Mornye multi-provider search, paste-a-link preview & Download Options modal state
+    let mut mornye_sources = use_signal(|| None::<MornyeSourcesResponse>);
+    let mut selected_providers = use_signal(|| {
+        studio.saved_mornye_providers().unwrap_or_else(|| {
+            DEFAULT_PROVIDER_CHIPS
+                .iter()
+                .map(|(id, _)| (*id).to_string())
+                .collect()
+        })
+    });
+    let mut mornye_results = use_signal(|| None::<MornyeSearchResponse>);
+    let mut mornye_loading = use_signal(|| false);
+    let mut mornye_error = use_signal(|| None::<String>);
+    let mornye_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
+    let mut mornye_resolved = use_signal(|| None::<MornyeResolveResponse>);
+    let mut mornye_resolve_loading = use_signal(|| false);
+    let mut mornye_resolve_error = use_signal(|| None::<String>);
+    let mornye_resolve_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
+    let mut mornye_dl_options = use_signal(|| None::<MornyeDownloadOptionsState>);
+    let mut mornye_dl_submitting = use_signal(|| false);
+    let mut mornye_dl_error = use_signal(|| None::<String>);
+
+    // Fetch available Mornye search providers when online and configured
+    use_effect(move || {
+        let is_offline = player.offline_only();
+        let server_url = studio.config.read().soulbeet_base_url.clone();
+        if is_offline || server_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            mornye_sources.set(None);
+            mornye_results.set(None);
+            mornye_loading.set(false);
+            mornye_error.set(None);
+            return;
+        }
+        let Ok((base, auth, client)) = studio.mornye_endpoint_context() else {
+            return;
+        };
+        let saved = studio.saved_mornye_providers();
+        spawn(async move {
+            match fetch_mornye_sources(&client, &base, auth.as_ref()).await {
+                Ok(srcs) => {
+                    if saved.is_none() && srcs.available {
+                        selected_providers.set(initial_selected_providers(None, &srcs));
+                    }
+                    mornye_sources.set(Some(srcs));
+                }
+                Err(err) => {
+                    tracing::debug!("mornye sources unavailable: {err}");
+                    mornye_sources.set(None);
+                }
+            }
+        });
+    });
+
     // Drill-down navigation stack supporting Search -> Artist -> Album -> Back to Artist -> Back to Search
     let mut detail_stack = use_signal(Vec::<CatalogDetailView>::new);
     let detail_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
@@ -160,13 +223,20 @@ pub fn SearchView() -> Element {
         }
     });
 
-    // 2. Debounced (250ms) remote catalog search with monotonic request generation counter
+    // 2. Debounced (250ms) remote catalog & Mornye search + instant Paste-a-URL detection
     use_effect(move || {
         let raw_q = query();
         let core_opt = studio.core.read().clone();
         let is_offline = player.offline_only();
+        let mornye_is_available = mornye_sources
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.available);
         let gen_arc = remote_gen.peek().clone();
         let req_gen = gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+        let m_gen_arc = mornye_gen.peek().clone();
+        let m_req_gen = m_gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+        let r_gen_arc = mornye_resolve_gen.peek().clone();
 
         let trimmed = raw_q.trim().to_string();
         if is_offline {
@@ -175,11 +245,119 @@ pub fn SearchView() -> Element {
                 .retain(|v| matches!(v, CatalogDetailView::LocalArtist { .. }));
         }
         if is_offline || trimmed.is_empty() {
+            r_gen_arc.fetch_add(1, Ordering::SeqCst);
             remote_loading.set(false);
             remote_error.set(None);
             remote_results.set(None);
+            mornye_loading.set(false);
+            mornye_error.set(None);
+            mornye_results.set(None);
+            mornye_resolve_loading.set(false);
+            mornye_resolve_error.set(None);
+            mornye_resolved.set(None);
             return;
         }
+
+        // Paste-a-URL detection (`shared::mornye::looks_like_music_url`): auto-resolve via POST /api/mornye/resolve
+        if looks_like_music_url(&trimmed) {
+            remote_loading.set(false);
+            remote_error.set(None);
+            remote_results.set(None);
+            mornye_loading.set(false);
+            mornye_error.set(None);
+            mornye_results.set(None);
+
+            let res_req_gen = r_gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+            mornye_resolved.set(None);
+            mornye_resolve_error.set(None);
+            mornye_resolve_loading.set(true);
+
+            match studio.mornye_endpoint_context() {
+                Ok((base, auth, client)) => {
+                    let target_url = trimmed.clone();
+                    spawn(async move {
+                        let res = resolve_mornye_url(&client, &base, auth.as_ref(), &target_url).await;
+                        if r_gen_arc.load(Ordering::SeqCst) != res_req_gen || player.offline_only() {
+                            return;
+                        }
+                        match res {
+                            Ok(preview) => {
+                                mornye_resolved.set(Some(preview));
+                                mornye_resolve_error.set(None);
+                            }
+                            Err(err) => {
+                                mornye_resolve_error.set(Some(err));
+                            }
+                        }
+                        mornye_resolve_loading.set(false);
+                    });
+                }
+                Err(err) => {
+                    mornye_resolve_loading.set(false);
+                    mornye_resolve_error.set(Some(err));
+                }
+            }
+            return;
+        }
+
+        // Plain search query: clear any prior resolved URL preview
+        r_gen_arc.fetch_add(1, Ordering::SeqCst);
+        mornye_resolve_loading.set(false);
+        mornye_resolve_error.set(None);
+        mornye_resolved.set(None);
+
+        let providers = selected_providers.peek().clone();
+        if mornye_is_available && !providers.is_empty() {
+            if let Ok((base, auth, client)) = studio.mornye_endpoint_context() {
+                if mornye_results
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|r| !r.query.trim().eq_ignore_ascii_case(&trimmed))
+                {
+                    mornye_results.set(None);
+                }
+                mornye_error.set(None);
+                mornye_loading.set(true);
+                let q_mornye = trimmed.clone();
+                let m_gen_clone = m_gen_arc.clone();
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if m_gen_clone.load(Ordering::SeqCst) != m_req_gen || player.offline_only() {
+                        return;
+                    }
+                    match fetch_mornye_search(&client, &base, auth.as_ref(), &q_mornye, &providers, 15)
+                        .await
+                    {
+                        Ok(res) => {
+                            if m_gen_clone.load(Ordering::SeqCst) != m_req_gen
+                                || player.offline_only()
+                            {
+                                return;
+                            }
+                            mornye_results.set(Some(res));
+                            mornye_error.set(None);
+                            mornye_loading.set(false);
+                        }
+                        Err(err) => {
+                            if m_gen_clone.load(Ordering::SeqCst) != m_req_gen
+                                || player.offline_only()
+                            {
+                                return;
+                            }
+                            tracing::warn!("mornye search failed: {err}");
+                            mornye_results.set(None);
+                            mornye_error.set(Some(err));
+                            mornye_loading.set(false);
+                        }
+                    }
+                });
+            }
+        } else {
+            mornye_loading.set(false);
+            mornye_error.set(None);
+            mornye_results.set(None);
+        }
+
         let Some(core) = core_opt else {
             remote_loading.set(false);
             remote_error.set(None);
@@ -224,6 +402,117 @@ pub fn SearchView() -> Element {
         });
     });
 
+    // Helper closure to resolve a music URL immediately into the Resolved Preview card
+    let trigger_resolve_url = move |target_url: String| {
+        if player.offline_only() {
+            let mut studio_copy = studio;
+            studio_copy.show_notice("Disable Offline Only mode to resolve music links.");
+            return;
+        }
+        let trimmed = target_url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let r_gen_arc = mornye_resolve_gen.peek().clone();
+        let res_req_gen = r_gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut mornye_resolved = mornye_resolved;
+        let mut mornye_resolve_loading = mornye_resolve_loading;
+        let mut mornye_resolve_error = mornye_resolve_error;
+
+        mornye_resolved.set(None);
+        mornye_resolve_error.set(None);
+        mornye_resolve_loading.set(true);
+
+        match studio.mornye_endpoint_context() {
+            Ok((base, auth, client)) => {
+                spawn(async move {
+                    let res = resolve_mornye_url(&client, &base, auth.as_ref(), &trimmed).await;
+                    if r_gen_arc.load(Ordering::SeqCst) != res_req_gen || player.offline_only() {
+                        return;
+                    }
+                    match res {
+                        Ok(preview) => {
+                            mornye_resolved.set(Some(preview));
+                            mornye_resolve_error.set(None);
+                        }
+                        Err(err) => {
+                            mornye_resolve_error.set(Some(err));
+                        }
+                    }
+                    mornye_resolve_loading.set(false);
+                });
+            }
+            Err(err) => {
+                mornye_resolve_loading.set(false);
+                mornye_resolve_error.set(Some(err));
+            }
+        }
+    };
+
+    // Helper closure to run Mornye multi-provider search immediately (Enter key or provider chip toggle)
+    let trigger_mornye_now = move |providers_override: Option<Vec<String>>| {
+        if player.offline_only() {
+            return;
+        }
+        let trimmed = query.peek().trim().to_string();
+        if trimmed.is_empty() || looks_like_music_url(&trimmed) {
+            return;
+        }
+        let is_avail = mornye_sources
+            .peek()
+            .as_ref()
+            .is_some_and(|s| s.available);
+        let providers = providers_override.unwrap_or_else(|| selected_providers.peek().clone());
+        let m_gen_arc = mornye_gen.peek().clone();
+        let m_req_gen = m_gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut mornye_results = mornye_results;
+        let mut mornye_loading = mornye_loading;
+        let mut mornye_error = mornye_error;
+
+        if !is_avail || providers.is_empty() {
+            mornye_results.set(None);
+            mornye_error.set(None);
+            mornye_loading.set(false);
+            return;
+        }
+
+        let Ok((base, auth, client)) = studio.mornye_endpoint_context() else {
+            return;
+        };
+
+        if mornye_results
+            .peek()
+            .as_ref()
+            .is_some_and(|r| !r.query.trim().eq_ignore_ascii_case(&trimmed))
+        {
+            mornye_results.set(None);
+        }
+        mornye_error.set(None);
+        mornye_loading.set(true);
+
+        spawn(async move {
+            match fetch_mornye_search(&client, &base, auth.as_ref(), &trimmed, &providers, 15).await
+            {
+                Ok(res) => {
+                    if m_gen_arc.load(Ordering::SeqCst) != m_req_gen || player.offline_only() {
+                        return;
+                    }
+                    mornye_results.set(Some(res));
+                    mornye_error.set(None);
+                    mornye_loading.set(false);
+                }
+                Err(err) => {
+                    if m_gen_arc.load(Ordering::SeqCst) != m_req_gen || player.offline_only() {
+                        return;
+                    }
+                    mornye_results.set(None);
+                    mornye_error.set(Some(err));
+                    mornye_loading.set(false);
+                }
+            }
+        });
+    };
+
     // Helper closure to execute a remote search immediately (Enter key or deeper catalog button)
     let trigger_remote_now = move |provider: Option<&'static str>| {
         if player.offline_only() {
@@ -232,6 +521,13 @@ pub fn SearchView() -> Element {
         let trimmed = query.peek().trim().to_string();
         if trimmed.is_empty() {
             return;
+        }
+        if looks_like_music_url(&trimmed) {
+            trigger_resolve_url(trimmed);
+            return;
+        }
+        if provider.is_none() {
+            trigger_mornye_now(None);
         }
         let Some(core) = studio.core.peek().clone() else {
             return;
@@ -369,61 +665,131 @@ pub fn SearchView() -> Element {
     let current_id = player.current_track().map(|t| t.id);
     let is_playing = player.is_playing();
 
+    let mornye_available = !offline_only
+        && mornye_sources
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.available);
+    let provider_chips = resolve_provider_chips(mornye_sources.read().as_ref());
+    let active_providers = selected_providers.read().clone();
+    let mornye_resolved_snapshot = mornye_resolved.read().clone();
+    let is_mornye_resolve_loading = !offline_only && mornye_resolve_loading();
+    let mornye_resolve_err = if offline_only {
+        None
+    } else {
+        mornye_resolve_error.read().clone()
+    };
+
     rsx! {
         div { class: "p-6 space-y-6 max-w-6xl mx-auto",
-            // Sticky Unified Search Bar
-            div { class: "flex items-center gap-3 px-4 h-12 rounded-[12px] bg-beet-surface border border-beet-border-default focus-within:border-beet-leaf-solid transition-colors",
-                IconSearch { size: 18, class: "text-beet-text-tertiary shrink-0".to_string() }
-                input {
-                    r#type: "text",
-                    value: "{query}",
-                    placeholder: if offline_only {
-                        "Search your downloaded offline library..."
-                    } else {
-                        "Search library & global catalog (artists, albums, tracks)..."
-                    },
-                    class: "flex-1 bg-transparent text-[15px] text-beet-text-primary placeholder:text-beet-text-tertiary outline-none",
-                    oninput: move |evt| {
-                        let next = evt.value();
-                        query.set(next);
-                        if !detail_stack.peek().is_empty() {
-                            detail_gen.peek().fetch_add(1, Ordering::SeqCst);
-                            detail_stack.write().clear();
-                        }
-                    },
-                    onkeydown: move |evt| {
-                        if evt.key() == Key::Enter {
-                            evt.prevent_default();
+            // Sticky Unified Search Bar + Provider Selector Chips
+            div { class: "space-y-2.5",
+                div { class: "flex items-center gap-3 px-4 h-12 rounded-[12px] bg-beet-surface border border-beet-border-default focus-within:border-beet-leaf-solid transition-colors",
+                    IconSearch { size: 18, class: "text-beet-text-tertiary shrink-0".to_string() }
+                    input {
+                        r#type: "text",
+                        value: "{query}",
+                        placeholder: if offline_only {
+                            "Search your downloaded offline library..."
+                        } else {
+                            "Search library, catalog, or paste a music URL..."
+                        },
+                        class: "flex-1 bg-transparent text-[15px] text-beet-text-primary placeholder:text-beet-text-tertiary outline-none",
+                        oninput: move |evt| {
+                            let next = evt.value();
+                            query.set(next);
                             if !detail_stack.peek().is_empty() {
                                 detail_gen.peek().fetch_add(1, Ordering::SeqCst);
                                 detail_stack.write().clear();
                             }
-                            trigger_remote_now(None);
-                        }
-                    },
-                }
-                if !query().is_empty() {
-                    button {
-                        r#type: "button",
-                        aria_label: "Clear search",
-                        title: "Clear search",
-                        class: "w-7 h-7 rounded-full inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high transition-colors cursor-pointer",
-                        onclick: move |_| {
-                            remote_gen.peek().fetch_add(1, Ordering::SeqCst);
-                            detail_gen.peek().fetch_add(1, Ordering::SeqCst);
-                            query.set(String::new());
-                            detail_stack.write().clear();
-                            remote_results.set(None);
-                            remote_error.set(None);
-                            remote_loading.set(false);
                         },
-                        IconX { size: 14 }
+                        onkeydown: move |evt| {
+                            if evt.key() == Key::Enter {
+                                evt.prevent_default();
+                                if !detail_stack.peek().is_empty() {
+                                    detail_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                    detail_stack.write().clear();
+                                }
+                                trigger_remote_now(None);
+                            }
+                        },
+                    }
+                    if !query().is_empty() {
+                        button {
+                            r#type: "button",
+                            aria_label: "Clear search",
+                            title: "Clear search",
+                            class: "w-7 h-7 rounded-full inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high transition-colors cursor-pointer",
+                            onclick: move |_| {
+                                remote_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                mornye_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                mornye_resolve_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                detail_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                query.set(String::new());
+                                detail_stack.write().clear();
+                                remote_results.set(None);
+                                remote_error.set(None);
+                                remote_loading.set(false);
+                                mornye_results.set(None);
+                                mornye_error.set(None);
+                                mornye_loading.set(false);
+                                mornye_resolved.set(None);
+                                mornye_resolve_error.set(None);
+                                mornye_resolve_loading.set(false);
+                            },
+                            IconX { size: 14 }
+                        }
+                    }
+                    if offline_only {
+                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-leaf-surface text-beet-leaf-text tabular-nums-mono text-[10px] font-semibold shrink-0",
+                            IconWifiOff { size: 11 }
+                            "OFFLINE"
+                        }
                     }
                 }
-                if offline_only {
-                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-leaf-surface text-beet-leaf-text tabular-nums-mono text-[10px] font-semibold shrink-0",
-                        IconWifiOff { size: 11 }
-                        "OFFLINE"
+
+                // Step 1: Provider Selector Chips (hidden gracefully when !available or offline)
+                if mornye_available && matches!(active_detail, CatalogDetailView::None) {
+                    div {
+                        class: "flex flex-wrap items-center gap-1.5",
+                        role: "group",
+                        aria_label: "Catalog providers",
+                        span { class: "text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary mr-1",
+                            "Providers:"
+                        }
+                        for (pid, pname) in provider_chips.iter() {
+                            {
+                                let is_on = active_providers.iter().any(|p| p == pid);
+                                let cls = if is_on {
+                                    "bg-beet-leaf-surface border-beet-leaf/40 text-beet-leaf-text"
+                                } else {
+                                    "bg-beet-surface border-beet-border-subtle text-beet-text-tertiary hover:text-beet-text-primary"
+                                };
+                                let pid_toggle = pid.clone();
+                                rsx! {
+                                    button {
+                                        key: "mornye-prov-{pid}",
+                                        r#type: "button",
+                                        aria_pressed: if is_on { "true" } else { "false" },
+                                        class: "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer {cls}",
+                                        onclick: move |_| {
+                                            let next = toggle_provider_selection(&selected_providers.peek(), &pid_toggle);
+                                            selected_providers.set(next.clone());
+                                            studio.set_mornye_providers(next.clone());
+                                            if !detail_stack.peek().is_empty() {
+                                                detail_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                                detail_stack.write().clear();
+                                            }
+                                            trigger_mornye_now(Some(next));
+                                        },
+                                        if is_on {
+                                            IconCheck { size: 10 }
+                                        }
+                                        span { "{pname}" }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -715,7 +1081,56 @@ pub fn SearchView() -> Element {
                 }
                 CatalogDetailView::None => {
                     let trimmed_q = query().trim().to_string();
-                    if trimmed_q.is_empty() {
+                    if is_mornye_resolve_loading {
+                        rsx! {
+                            div { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-10 flex flex-col items-center justify-center gap-3",
+                                IconLoader { size: 22, class: "animate-spin text-beet-leaf-text".to_string() }
+                                p { class: "text-[13px] tabular-nums-mono text-beet-text-tertiary",
+                                    "Resolving music link..."
+                                }
+                            }
+                        }
+                    } else if let Some(ref err_msg) = mornye_resolve_err {
+                        rsx! {
+                            div { class: "rounded-[12px] bg-beet-crimson-surface border border-beet-crimson-text/30 p-4 flex items-center justify-between gap-3",
+                                p { class: "text-[13px] text-beet-crimson-text break-words",
+                                    "Could not resolve link: {err_msg}"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "text-[12px] text-beet-text-secondary hover:text-beet-text-primary underline shrink-0 cursor-pointer",
+                                    onclick: move |_| {
+                                        mornye_resolve_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                        mornye_resolve_error.set(None);
+                                        mornye_resolve_loading.set(false);
+                                        if looks_like_music_url(&query.peek()) {
+                                            query.set(String::new());
+                                        }
+                                    },
+                                    "Dismiss"
+                                }
+                            }
+                        }
+                    } else if let Some(preview) = mornye_resolved_snapshot {
+                        rsx! {
+                            MornyeResolvePreviewCard {
+                                preview,
+                                on_close: move |_| {
+                                    mornye_resolve_gen.peek().fetch_add(1, Ordering::SeqCst);
+                                    mornye_resolved.set(None);
+                                    mornye_resolve_error.set(None);
+                                    mornye_resolve_loading.set(false);
+                                    if looks_like_music_url(&query.peek()) {
+                                        query.set(String::new());
+                                    }
+                                },
+                                on_open_options: move |opts: MornyeDownloadOptionsState| {
+                                    mornye_dl_error.set(None);
+                                    mornye_dl_options.set(Some(opts));
+                                },
+                            }
+                        }
+                    } else if trimmed_q.is_empty() {
                         rsx! {
                             div { class: "rounded-[14px] bg-beet-surface border border-beet-border-subtle p-8 text-center space-y-2",
                                 IconSearch { size: 28, class: "mx-auto text-beet-text-disabled".to_string() }
@@ -726,7 +1141,7 @@ pub fn SearchView() -> Element {
                                     if offline_only {
                                         "Type any artist, track, album, or genre for instant offline results."
                                     } else {
-                                        "Your library matches appear right away, with catalog artists, albums, and tracks loading below."
+                                        "Search your library and streaming catalogs, or paste any Spotify, Apple Music, YT Music, Deezer, Tidal, or Qobuz URL."
                                     }
                                 }
                             }
@@ -778,8 +1193,36 @@ pub fn SearchView() -> Element {
                             .map(|r| r.artists.clone())
                             .unwrap_or_default();
 
-                        let total_tracks = local_tracks.len() + remote_tracks.len();
-                        let total_albums = local_albums.len() + remote_albums.len();
+                        let mornye_data = if offline_only {
+                            None
+                        } else {
+                            mornye_results.read().clone()
+                        };
+                        let is_mornye_loading = !offline_only && mornye_loading();
+                        let mornye_err = if offline_only {
+                            None
+                        } else {
+                            mornye_error.read().clone()
+                        };
+                        let mornye_tracks = mornye_data
+                            .as_ref()
+                            .map(|m| m.tracks.clone())
+                            .unwrap_or_default();
+                        let mornye_albums = mornye_data
+                            .as_ref()
+                            .map(|m| m.albums.clone())
+                            .unwrap_or_default();
+                        let mornye_playlists = mornye_data
+                            .as_ref()
+                            .map(|m| m.playlists.clone())
+                            .unwrap_or_default();
+
+                        let total_tracks =
+                            local_tracks.len() + remote_tracks.len() + mornye_tracks.len();
+                        let total_albums = local_albums.len()
+                            + remote_albums.len()
+                            + mornye_albums.len()
+                            + mornye_playlists.len();
                         let total_artists = local_artists.len() + remote_artists.len();
                         let total_all = total_tracks + total_albums + total_artists;
 
@@ -791,6 +1234,9 @@ pub fn SearchView() -> Element {
                         let has_visible_local = (show_artists && !local_artists.is_empty())
                             || (show_tracks && !local_tracks.is_empty())
                             || (show_albums && !local_albums.is_empty());
+                        let has_visible_mornye = (show_tracks && !mornye_tracks.is_empty())
+                            || (show_albums
+                                && (!mornye_albums.is_empty() || !mornye_playlists.is_empty()));
                         let has_visible_remote = (show_artists && !remote_artists.is_empty())
                             || (show_tracks && !remote_tracks.is_empty())
                             || (show_albums && !remote_albums.is_empty());
@@ -1026,6 +1472,216 @@ pub fn SearchView() -> Element {
                                     }
                                 }
 
+                                // SECTION 1.5: MORNYE MULTI-PROVIDER STREAMING CATALOG (when online & available)
+                                if !offline_only
+                                    && (is_mornye_loading
+                                        || mornye_err.is_some()
+                                        || has_visible_mornye)
+                                {
+                                    section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-4 sm:p-5 space-y-4",
+                                        div { class: "flex flex-wrap items-center justify-between gap-2 border-b border-beet-border-subtle pb-3",
+                                            div { class: "flex flex-wrap items-center gap-2",
+                                                h3 { class: "text-[17px] font-semibold tracking-[-0.015em] text-beet-text-primary",
+                                                    "Streaming Catalog"
+                                                }
+                                                if let Some(ref mres) = mornye_data {
+                                                    for src in mres.sources.iter() {
+                                                        SourceBadge { key: "m-hdr-{src}", source: src.clone() }
+                                                    }
+                                                }
+                                            }
+                                            if is_mornye_loading {
+                                                span { class: "inline-flex items-center gap-1.5 text-[12px] text-beet-text-tertiary",
+                                                    IconLoader { size: 13, class: "animate-spin text-beet-leaf-text".to_string() }
+                                                    "Searching providers..."
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(ref err_msg) = mornye_err {
+                                            div { class: "rounded-[10px] bg-beet-crimson-surface/40 border border-beet-crimson-text/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px] text-beet-crimson-text",
+                                                span { "Streaming search failed: {err_msg}" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-primary text-[11px] font-medium cursor-pointer",
+                                                    onclick: move |_| trigger_mornye_now(None),
+                                                    IconRefreshCw { size: 11 }
+                                                    "Retry"
+                                                }
+                                            }
+                                        }
+
+                                        if show_albums && (!mornye_albums.is_empty() || !mornye_playlists.is_empty()) {
+                                            div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3",
+                                                for (idx, alb) in mornye_albums.iter().take(10).enumerate() {
+                                                    {
+                                                        let ext_url = alb.external_url.clone();
+                                                        let title = alb.title.clone();
+                                                        rsx! {
+                                                            button {
+                                                                key: "m-alb-{idx}-{alb.id}",
+                                                                r#type: "button",
+                                                                class: "flex flex-col text-left p-2.5 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default transition-colors cursor-pointer space-y-2 min-w-0",
+                                                                onclick: move |_| {
+                                                                    if let Some(ref u) = ext_url {
+                                                                        trigger_resolve_url(u.clone());
+                                                                    } else {
+                                                                        studio.show_notice("This album does not have a resolvable link.");
+                                                                    }
+                                                                },
+                                                                div { class: "w-full aspect-square rounded-[8px] bg-beet-sunken overflow-hidden flex items-center justify-center",
+                                                                    RemoteCoverImage {
+                                                                        url: alb.cover_url.clone(),
+                                                                        alt: title.clone(),
+                                                                        icon_size: 24,
+                                                                    }
+                                                                }
+                                                                div { class: "min-w-0 w-full space-y-1",
+                                                                    div { class: "flex items-center gap-1.5",
+                                                                        SourceBadge { source: alb.source.clone() }
+                                                                        if alb.in_library {
+                                                                            span { class: "inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-beet-leaf-surface text-[9px] font-medium text-beet-leaf-text",
+                                                                                IconCheck { size: 8 }
+                                                                                "Library"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[13px] font-semibold text-beet-text-primary truncate", "{alb.title}" }
+                                                                    p { class: "text-[11px] text-beet-text-secondary truncate", "{alb.artist}" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                for (idx, pl) in mornye_playlists.iter().take(5).enumerate() {
+                                                    {
+                                                        let ext_url = pl.external_url.clone();
+                                                        let title = pl.title.clone();
+                                                        rsx! {
+                                                            button {
+                                                                key: "m-pl-{idx}-{pl.id}",
+                                                                r#type: "button",
+                                                                class: "flex flex-col text-left p-2.5 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default transition-colors cursor-pointer space-y-2 min-w-0",
+                                                                onclick: move |_| {
+                                                                    if let Some(ref u) = ext_url {
+                                                                        trigger_resolve_url(u.clone());
+                                                                    } else {
+                                                                        studio.show_notice("This playlist does not have a resolvable link.");
+                                                                    }
+                                                                },
+                                                                div { class: "w-full aspect-square rounded-[8px] bg-beet-sunken overflow-hidden flex items-center justify-center",
+                                                                    RemoteCoverImage {
+                                                                        url: pl.cover_url.clone(),
+                                                                        alt: title.clone(),
+                                                                        icon_size: 24,
+                                                                    }
+                                                                }
+                                                                div { class: "min-w-0 w-full space-y-1",
+                                                                    div { class: "flex items-center gap-1.5",
+                                                                        SourceBadge { source: pl.source.clone() }
+                                                                        span { class: "text-[10px] text-beet-text-tertiary uppercase", "Playlist" }
+                                                                    }
+                                                                    p { class: "text-[13px] font-semibold text-beet-text-primary truncate", "{pl.title}" }
+                                                                    if let Some(ref owner) = pl.owner {
+                                                                        p { class: "text-[11px] text-beet-text-secondary truncate", "{owner}" }
+                                                                    } else if let Some(cnt) = pl.track_count {
+                                                                        p { class: "text-[11px] text-beet-text-secondary tabular-nums-mono", "{cnt} tracks" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if show_tracks && !mornye_tracks.is_empty() {
+                                            div { class: "divide-y divide-beet-border-subtle/50 rounded-[12px] bg-beet-surface border border-beet-border-subtle",
+                                                for (idx, trk) in mornye_tracks.iter().enumerate() {
+                                                    {
+                                                        let dur = trk.duration_s.map(|s| format!("{}:{:02}", s / 60, s % 60));
+                                                        let acq = MornyeAcquireTrack {
+                                                            title: trk.title.clone(),
+                                                            artist: trk.artist.clone(),
+                                                            album: trk.album.clone(),
+                                                            duration_s: trk.duration_s,
+                                                            external_url: trk.external_url.clone(),
+                                                            isrc: trk.isrc.clone(),
+                                                            in_library: trk.in_library,
+                                                        };
+                                                        let trk_title = trk.title.clone();
+                                                        let acq_row = acq.clone();
+                                                        let trk_title_row = trk_title.clone();
+                                                        rsx! {
+                                                            div {
+                                                                key: "m-trk-{idx}-{trk.id}",
+                                                                role: "button",
+                                                                tabindex: "0",
+                                                                class: "flex items-center gap-3 px-3 py-2.5 hover:bg-beet-surface-low transition-colors cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    mornye_dl_error.set(None);
+                                                                    mornye_dl_options.set(Some(MornyeDownloadOptionsState {
+                                                                        title: trk_title_row.clone(),
+                                                                        tracks: vec![acq_row.clone()],
+                                                                        default_create_playlist: false,
+                                                                        suggested_playlist_name: trk_title_row.clone(),
+                                                                    }));
+                                                                },
+                                                                div { class: "w-10 h-10 shrink-0 rounded-[6px] bg-beet-sunken border border-beet-border-subtle overflow-hidden flex items-center justify-center",
+                                                                    RemoteCoverImage {
+                                                                        url: trk.cover_url.clone(),
+                                                                        alt: trk.title.clone(),
+                                                                        icon_size: 16,
+                                                                    }
+                                                                }
+                                                                div { class: "flex-1 min-w-0",
+                                                                    div { class: "flex items-center gap-2 min-w-0",
+                                                                        span { class: "text-[14px] font-medium text-beet-text-primary truncate", "{trk.title}" }
+                                                                        SourceBadge { source: trk.source.clone() }
+                                                                        if trk.in_library {
+                                                                            span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-beet-leaf-surface border border-beet-leaf/30 text-[10px] font-medium text-beet-leaf-text shrink-0",
+                                                                                IconCheck { size: 9 }
+                                                                                span { "In Library" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    div { class: "text-[12px] text-beet-text-secondary truncate",
+                                                                        "{trk.artist}"
+                                                                        if let Some(ref alb) = trk.album {
+                                                                            span { class: "text-beet-text-tertiary", " · {alb}" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if let Some(d) = dur {
+                                                                    span { class: "hidden sm:inline tabular-nums-mono text-[11px] text-beet-text-tertiary shrink-0",
+                                                                        "{d}"
+                                                                    }
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-beet-surface-high hover:bg-beet-leaf-surface border border-beet-border-subtle hover:border-beet-leaf/40 text-[12px] font-medium text-beet-text-primary transition-colors cursor-pointer shrink-0",
+                                                                    onclick: move |evt| {
+                                                                        evt.stop_propagation();
+                                                                        mornye_dl_error.set(None);
+                                                                        mornye_dl_options.set(Some(MornyeDownloadOptionsState {
+                                                                            title: trk_title.clone(),
+                                                                            tracks: vec![acq.clone()],
+                                                                            default_create_playlist: false,
+                                                                            suggested_playlist_name: trk_title.clone(),
+                                                                        }));
+                                                                    },
+                                                                    IconDownload { size: 13 }
+                                                                    span { "Acquire" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // SECTION 2: REMOTE CATALOG (when online)
                                 if !offline_only {
                                     section { class: "space-y-5",
@@ -1235,7 +1891,14 @@ pub fn SearchView() -> Element {
                                 }
 
                                 // Empty States
-                                if !has_visible_local && !has_visible_remote && !is_remote_loading && remote_err.is_none() {
+                                if !has_visible_local
+                                    && !has_visible_mornye
+                                    && !has_visible_remote
+                                    && !is_mornye_loading
+                                    && !is_remote_loading
+                                    && mornye_err.is_none()
+                                    && remote_err.is_none()
+                                {
                                     div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-6 text-center space-y-2.5",
                                         if filter != SearchFilter::All && total_all > 0 {
                                             p { class: "text-[13px] text-beet-text-secondary",
@@ -1257,6 +1920,52 @@ pub fn SearchView() -> Element {
                             }
                         }
                     }
+                }
+            }
+            // Step 4: Download Options Modal before batch queueing
+            if let Some(opts) = mornye_dl_options.read().clone() {
+                MornyeDownloadOptionsModal {
+                    state: opts,
+                    submitting: mornye_dl_submitting(),
+                    error: mornye_dl_error.read().clone(),
+                    on_close: move |_| {
+                        if !*mornye_dl_submitting.peek() {
+                            mornye_dl_options.set(None);
+                            mornye_dl_error.set(None);
+                        }
+                    },
+                    on_submit: move |req: MornyeAcquireBatchRequest| {
+                        let (base, auth, client) = match studio.mornye_endpoint_context() {
+                            Ok(v) => v,
+                            Err(err) => {
+                                mornye_dl_error.set(Some(err));
+                                return;
+                            }
+                        };
+                        mornye_dl_submitting.set(true);
+                        mornye_dl_error.set(None);
+                        let mut studio_submit = studio;
+                        spawn(async move {
+                            match acquire_mornye_batch(&client, &base, auth.as_ref(), &req).await {
+                                Ok(resp) => {
+                                    mornye_dl_submitting.set(false);
+                                    mornye_dl_options.set(None);
+                                    let count = resp.queued_count;
+                                    let msg = if count == 1 {
+                                        "Added 1 track to queue".to_string()
+                                    } else {
+                                        format!("Added {count} tracks to queue")
+                                    };
+                                    studio_submit.show_notice(msg);
+                                    studio_submit.refresh_transfers_after_batch(player).await;
+                                }
+                                Err(err) => {
+                                    mornye_dl_submitting.set(false);
+                                    mornye_dl_error.set(Some(err));
+                                }
+                            }
+                        });
+                    },
                 }
             }
         }

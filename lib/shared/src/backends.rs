@@ -152,8 +152,23 @@ pub const AIRDCPP: BackendMeta = BackendMeta {
     blocked: None,
 };
 
+pub const MORNYE: BackendMeta = BackendMeta {
+    id: crate::mornye::BACKEND_ID,
+    name: "Mornye",
+    service: "Mornye",
+    delivery: Delivery::AsFound,
+    switch: Switch::AdminToggle,
+    about: &[
+        "Off until an admin turns it on. Uses the Mornye sidecar (MORNYE_URL) to search Spotify, Apple Music, YouTube Music, and Deezer, resolve streaming links, and acquire lossless FLAC or best-available audio.",
+        "Downloads stage into the shared downloads folder, pass verification and beets import, and automatically fall back to Soulseek when unavailable.",
+    ],
+    link: None,
+    attribution: None,
+    blocked: None,
+};
+
 /// Every backend this build has, the default one first.
-pub const ALL: &[BackendMeta] = &[SLSKD, ARCHIVE, YTDLP, GDSTUDIO, AIRDCPP];
+pub const ALL: &[BackendMeta] = &[SLSKD, ARCHIVE, YTDLP, GDSTUDIO, AIRDCPP, MORNYE];
 
 /// The backend a search or a send uses when none is named.
 pub const DEFAULT_ID: &str = SLSKD.id;
@@ -227,7 +242,16 @@ mod tests {
         assert_eq!(meta("ytdlp"), Some(&YTDLP));
         assert_eq!(meta("gdstudio"), Some(&GDSTUDIO));
         assert_eq!(meta("airdcpp"), Some(&AIRDCPP));
+        assert_eq!(meta("mornye"), Some(&MORNYE));
         assert_eq!(meta("nicotine"), None);
+    }
+
+    #[test]
+    fn mornye_is_off_until_an_admin_turns_it_on_and_delivers_as_found() {
+        assert_eq!(MORNYE.switch, Switch::AdminToggle);
+        assert_eq!(MORNYE.delivery, Delivery::AsFound);
+        assert_eq!(delivery("mornye"), Delivery::AsFound);
+        assert_eq!(blocked("mornye"), "Mornye will not give files from this source");
     }
 
     #[test]

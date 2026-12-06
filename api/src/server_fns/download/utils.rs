@@ -146,7 +146,24 @@ pub fn resolve_in_destination(
         }
     }
 
-    resolve_in_folder(remote_name, &base.join(destination), exclude)
+    match resolve_in_folder(remote_name, &base.join(destination), exclude) {
+        Ok(path) => Ok(path),
+        Err(Unresolved::NotOnDisk) if normalized.starts_with("mornye/") => {
+            let stem = match remote_name.rfind('.') {
+                Some(dot) if dot > 0 => &remote_name[..dot],
+                _ => remote_name,
+            };
+            let folder = base.join(destination);
+            for ext in soulbeet::mornye::AUDIO_EXTENSIONS {
+                let candidate = format!("{stem}.{ext}");
+                if let Ok(path) = resolve_in_folder(&candidate, &folder, exclude) {
+                    return Ok(path);
+                }
+            }
+            Err(Unresolved::NotOnDisk)
+        }
+        Err(other) => Err(other),
+    }
 }
 
 #[cfg(feature = "server")]

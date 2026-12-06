@@ -28,10 +28,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
@@ -49,16 +51,23 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -71,12 +80,21 @@ import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import org.soulbeet.app.AppUiState
+import org.soulbeet.app.MornyeDownloadOptionsUi
 import org.soulbeet.app.RemoteAcquireUiState
 import org.soulbeet.app.RemoteAlbumDetailUi
 import org.soulbeet.app.RemoteArtistDetailUi
 import org.soulbeet.app.SearchFilter
 import org.soulbeet.app.acquireTrackKey
 import org.soulbeet.app.data.FormattingUtils
+import org.soulbeet.app.data.MornyeAcquireBackend
+import org.soulbeet.app.data.MornyeAcquireQuality
+import org.soulbeet.app.data.MornyeResolveResponse
+import org.soulbeet.app.data.MornyeResolvedTrack
+import org.soulbeet.app.data.MornyeSearchAlbum
+import org.soulbeet.app.data.MornyeSearchPlaylist
+import org.soulbeet.app.data.MornyeSearchTrack
+import org.soulbeet.app.data.SoulbeetApiClient
 import org.soulbeet.app.formatFanCount
 import org.soulbeet.app.formatReleaseYear
 import org.soulbeet.app.formatRemoteAlbumMeta
@@ -130,6 +148,12 @@ fun SearchScreen(
     onOpenRemoteAlbum: (FfiOnlineAlbumMatch) -> Unit,
     onOpenRemoteArtist: (FfiOnlineArtistMatch) -> Unit,
     onSearchDeepCatalog: () -> Unit,
+    onToggleMornyeProvider: (String) -> Unit = {},
+    onAcquireMornyeTrack: (MornyeSearchTrack) -> Unit = {},
+    onOpenMornyeAlbum: (MornyeSearchAlbum) -> Unit = {},
+    onOpenMornyePlaylist: (MornyeSearchPlaylist) -> Unit = {},
+    onRetryMornyeResolve: () -> Unit = {},
+    onReopenMornyePreview: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalSoulbeetColors.current
@@ -150,13 +174,15 @@ fun SearchScreen(
                 onValueChange = onQueryChange,
                 placeholder = {
                     Text(
-                        text = if (state.config.offlineOnly) {
-                            "Search offline library..."
-                        } else {
-                            "Search library & global catalog..."
+                        text = when {
+                            state.config.offlineOnly -> "Search offline library..."
+                            state.mornyeAvailable -> "Search or paste Spotify / Apple / YT Music link..."
+                            else -> "Search library & global catalog..."
                         },
                         style = type.body,
                         color = colors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 leadingIcon = {
@@ -227,9 +253,51 @@ fun SearchScreen(
                     }
                 }
             }
+
+            if (state.mornyeAvailable && state.activeMornyeProviders.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(state.activeMornyeProviders, key = { "mp_${it.id}" }) { provider ->
+                        val selected = provider.id in state.selectedMornyeProviders
+                        val style = mornyeProviderStyle(provider.id)
+                        Surface(
+                            onClick = { onToggleMornyeProvider(provider.id) },
+                            color = if (selected) style.container else colors.surface,
+                            shape = SoulbeetShapes.full,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) style.border else colors.borderSubtle,
+                            ),
+                            modifier = Modifier.heightIn(min = 38.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = null,
+                                        tint = style.content,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                Text(
+                                    text = provider.name,
+                                    style = type.bodySm,
+                                    color = if (selected) style.content else colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        SeamLightBar(active = state.isSearching)
+        SeamLightBar(active = state.isSearching || state.isSearchingMornye || state.isResolvingMornyeUrl)
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -335,12 +403,157 @@ fun SearchScreen(
                         }
                     }
                 }
+            } else if (SoulbeetApiClient.looksLikeMusicUrl(state.searchQuery)) {
+                item(key = "mornye_url_resolver_card") {
+                    when {
+                        state.config.offlineOnly -> {
+                            Surface(
+                                color = colors.surface,
+                                shape = SoulbeetShapes.md,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                            ) {
+                                Text(
+                                    text = "Connect online to resolve streaming links.",
+                                    style = type.body,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                )
+                            }
+                        }
+
+                        state.isResolvingMornyeUrl -> {
+                            Surface(
+                                color = colors.surface,
+                                shape = SoulbeetShapes.md,
+                                border = BorderStroke(1.dp, colors.leafText.copy(alpha = 0.35f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = colors.leafSolid,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Resolving music link...",
+                                            style = type.body,
+                                            color = colors.textPrimary,
+                                        )
+                                        Text(
+                                            text = state.searchQuery.trim(),
+                                            style = type.monoXs,
+                                            color = colors.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        state.mornyeResolveError != null -> {
+                            Surface(
+                                color = colors.crimsonSurface,
+                                shape = SoulbeetShapes.md,
+                                border = BorderStroke(1.dp, colors.crimsonText.copy(alpha = 0.35f)),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = state.mornyeResolveError,
+                                        style = type.bodySm,
+                                        color = colors.crimsonText,
+                                    )
+                                    OutlinedButton(
+                                        onClick = onRetryMornyeResolve,
+                                        shape = SoulbeetShapes.full,
+                                        border = BorderStroke(1.dp, colors.crimsonText.copy(alpha = 0.5f)),
+                                    ) {
+                                        Text("Retry", style = type.bodySm, color = colors.crimsonText)
+                                    }
+                                }
+                            }
+                        }
+
+                        state.mornyeResolvedPreview != null -> {
+                            val preview = state.mornyeResolvedPreview
+                            Surface(
+                                onClick = onReopenMornyePreview,
+                                color = colors.surface,
+                                shape = SoulbeetShapes.md,
+                                border = BorderStroke(1.dp, colors.leafText.copy(alpha = 0.4f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    RemoteArtwork(
+                                        imageUrl = preview.coverUrl,
+                                        fallbackTitle = preview.title,
+                                        size = 48.dp,
+                                        shape = SoulbeetShapes.xs,
+                                        preferMusicIcon = true,
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            MornyeSourceBadge(source = preview.source)
+                                            Text(
+                                                text = preview.kind.uppercase(Locale.ROOT),
+                                                style = type.monoXs,
+                                                color = colors.textMuted,
+                                            )
+                                        }
+                                        Text(
+                                            text = preview.title,
+                                            style = type.body,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${preview.trackCount} tracks · Tap to preview & download",
+                                            style = type.monoXs,
+                                            color = colors.leafText,
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Filled.Link,
+                                        contentDescription = "Open preview",
+                                        tint = colors.leafText,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 val showTracks = state.searchFilter == SearchFilter.ALL || state.searchFilter == SearchFilter.TRACKS
                 val showAlbums = state.searchFilter == SearchFilter.ALL || state.searchFilter == SearchFilter.ALBUMS
                 val showArtists = state.searchFilter == SearchFilter.ALL || state.searchFilter == SearchFilter.ARTISTS
-                val showPlaylists = state.searchFilter == SearchFilter.ALL
+                val showPlaylists = state.searchFilter == SearchFilter.ALL || state.searchFilter == SearchFilter.PLAYLISTS
                 val showCatalog = !state.config.offlineOnly
+                val showMornye = !state.config.offlineOnly && state.mornyeAvailable
 
                 val localArtists = if (showArtists) results?.localArtists.orEmpty() else emptyList()
                 val localTracks = if (showTracks) results?.localTracks.orEmpty() else emptyList()
@@ -352,6 +565,10 @@ fun SearchScreen(
                     emptyList()
                 }
 
+                val mornyeTracks = if (showMornye && showTracks) state.mornyeSearchResults?.tracks.orEmpty() else emptyList()
+                val mornyeAlbums = if (showMornye && showAlbums) state.mornyeSearchResults?.albums.orEmpty() else emptyList()
+                val mornyePlaylists = if (showMornye && showPlaylists) state.mornyeSearchResults?.playlists.orEmpty() else emptyList()
+
                 val onlineArtists = if (showCatalog && showArtists) results?.onlineArtists.orEmpty() else emptyList()
                 val onlineTracks = if (showCatalog && showTracks) results?.onlineTracks.orEmpty() else emptyList()
                 val onlineAlbums = if (showCatalog && showAlbums) results?.onlineAlbums.orEmpty() else emptyList()
@@ -360,6 +577,9 @@ fun SearchScreen(
                     localTracks.isNotEmpty() ||
                     localAlbums.isNotEmpty() ||
                     matchingPlaylists.isNotEmpty()
+                val hasMornyeHits = mornyeTracks.isNotEmpty() ||
+                    mornyeAlbums.isNotEmpty() ||
+                    mornyePlaylists.isNotEmpty()
                 val hasCatalogHits = onlineArtists.isNotEmpty() ||
                     onlineTracks.isNotEmpty() ||
                     onlineAlbums.isNotEmpty()
@@ -368,13 +588,21 @@ fun SearchScreen(
                     item(key = "search_telemetry") {
                         val localTotal = results.localTracks.size + results.localAlbums.size + results.localArtists.size
                         val catalogTotal = results.onlineTracks.size + results.onlineAlbums.size + results.onlineArtists.size
+                        val mornyeTotal = (state.mornyeSearchResults?.tracks?.size ?: 0) +
+                            (state.mornyeSearchResults?.albums?.size ?: 0) +
+                            (state.mornyeSearchResults?.playlists?.size ?: 0)
                         val catalogSuffix = when {
                             state.config.offlineOnly -> " · OFFLINE"
                             state.isSearchingRemote -> " · SEARCHING CATALOG..."
                             else -> " · $catalogTotal CATALOG"
                         }
+                        val mornyeSuffix = when {
+                            !showMornye -> ""
+                            state.isSearchingMornye -> " · SEARCHING PROVIDERS..."
+                            else -> " · $mornyeTotal STREAMING"
+                        }
                         Text(
-                            text = "${results.elapsedMs}MS · $localTotal LIBRARY$catalogSuffix",
+                            text = "${results.elapsedMs}MS · $localTotal LIBRARY$mornyeSuffix$catalogSuffix",
                             style = type.monoXs,
                             color = colors.textMuted,
                         )
@@ -576,12 +804,198 @@ fun SearchScreen(
                 }
 
                 // =============================================================
+                // Section 1B: Streaming Providers (Mornye multi-provider)
+                // =============================================================
+                if (showMornye && (state.isSearchingMornye || hasMornyeHits || state.mornyeSearchError != null)) {
+                    item(key = "header_mornye_section") {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (hasLibraryHits) {
+                                HorizontalDivider(
+                                    color = colors.borderSubtle,
+                                    modifier = Modifier.padding(bottom = 8.dp),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Streaming Providers",
+                                    style = type.titleMd,
+                                    color = colors.textPrimary,
+                                )
+                                if (state.isSearchingMornye) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = colors.leafSolid,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            text = "Searching providers...",
+                                            style = type.monoXs,
+                                            color = colors.textMuted,
+                                        )
+                                    }
+                                }
+                            }
+                            if (hasMornyeHits && !state.isSearchingMornye) {
+                                Text(
+                                    text = "Tap a track to acquire, or open an album or playlist to preview & batch download.",
+                                    style = type.bodySm,
+                                    color = colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+
+                    if (!state.mornyeSearchError.isNullOrBlank() && !state.isSearchingMornye) {
+                        item(key = "mornye_search_error") {
+                            Surface(
+                                color = colors.crimsonSurface,
+                                shape = SoulbeetShapes.md,
+                                border = BorderStroke(1.dp, colors.crimsonText.copy(alpha = 0.35f)),
+                            ) {
+                                Text(
+                                    text = state.mornyeSearchError,
+                                    style = type.bodySm,
+                                    color = colors.crimsonText,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (mornyeTracks.isNotEmpty()) {
+                        if (state.searchFilter == SearchFilter.ALL) {
+                            item(key = "sub_mornye_tracks") {
+                                Text(text = "TRACKS", style = type.monoXs, color = colors.textMuted)
+                            }
+                        }
+                        itemsIndexed(
+                            mornyeTracks,
+                            key = { idx, tr -> "mtr_${idx}_${tr.source}_${tr.id}" },
+                        ) { _, track ->
+                            val match = track.toFfiOnlineTrackMatch()
+                            val acqKey = acquireTrackKey(match)
+                            val acquireState = resolveRemoteRowAcquireState(state, match, acqKey)
+                                ?: if (track.inLibrary) RemoteAcquireUiState.InLibrary("") else null
+                            MornyeSearchTrackRow(
+                                track = track,
+                                acquireState = acquireState,
+                                onClick = { onAcquireMornyeTrack(track) },
+                            )
+                        }
+                    }
+
+                    if (mornyeAlbums.isNotEmpty()) {
+                        if (state.searchFilter == SearchFilter.ALL) {
+                            item(key = "sub_mornye_albums") {
+                                Text(text = "ALBUMS", style = type.monoXs, color = colors.textMuted)
+                            }
+                            item(key = "mornye_albums_row") {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    contentPadding = PaddingValues(vertical = 2.dp),
+                                ) {
+                                    itemsIndexed(
+                                        mornyeAlbums,
+                                        key = { idx, al -> "mal_${idx}_${al.source}_${al.id}" },
+                                    ) { _, album ->
+                                        MornyeAlbumCard(
+                                            album = album,
+                                            onClick = { onOpenMornyeAlbum(album) },
+                                            modifier = Modifier.width(152.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            val albumRows = mornyeAlbums.chunked(2)
+                            itemsIndexed(
+                                albumRows,
+                                key = { idx, row -> "mal_grid_${idx}_${row.first().id}" },
+                            ) { _, pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    pair.forEach { album ->
+                                        MornyeAlbumCard(
+                                            album = album,
+                                            onClick = { onOpenMornyeAlbum(album) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (mornyePlaylists.isNotEmpty()) {
+                        if (state.searchFilter == SearchFilter.ALL) {
+                            item(key = "sub_mornye_playlists") {
+                                Text(text = "PLAYLISTS", style = type.monoXs, color = colors.textMuted)
+                            }
+                            item(key = "mornye_playlists_row") {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    contentPadding = PaddingValues(vertical = 2.dp),
+                                ) {
+                                    itemsIndexed(
+                                        mornyePlaylists,
+                                        key = { idx, pl -> "mpl_${idx}_${pl.source}_${pl.id}" },
+                                    ) { _, playlist ->
+                                        MornyePlaylistCard(
+                                            playlist = playlist,
+                                            onClick = { onOpenMornyePlaylist(playlist) },
+                                            modifier = Modifier.width(156.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            val playlistRows = mornyePlaylists.chunked(2)
+                            itemsIndexed(
+                                playlistRows,
+                                key = { idx, row -> "mpl_grid_${idx}_${row.first().id}" },
+                            ) { _, pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    pair.forEach { playlist ->
+                                        MornyePlaylistCard(
+                                            playlist = playlist,
+                                            onClick = { onOpenMornyePlaylist(playlist) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // =============================================================
                 // Section 2: Remote Catalog (debounced Deezer / MusicBrainz)
                 // =============================================================
                 if (showCatalog && (state.isSearchingRemote || hasCatalogHits || state.remoteSearchError != null)) {
                     item(key = "header_remote_catalog") {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (hasLibraryHits) {
+                            if (hasLibraryHits || hasMornyeHits) {
                                 HorizontalDivider(
                                     color = colors.borderSubtle,
                                     modifier = Modifier.padding(bottom = 8.dp),
@@ -760,16 +1174,19 @@ fun SearchScreen(
                     }
                 }
 
-                // Empty state only when both local and remote have settled with 0 shown results
+                // Empty state only when local, Mornye, and remote have settled with 0 shown results
                 val totalShown = localArtists.size +
                     localTracks.size +
                     localAlbums.size +
                     matchingPlaylists.size +
+                    mornyeTracks.size +
+                    mornyeAlbums.size +
+                    mornyePlaylists.size +
                     onlineArtists.size +
                     onlineTracks.size +
                     onlineAlbums.size
 
-                if (totalShown == 0 && !state.isSearching && !state.isSearchingRemote) {
+                if (totalShown == 0 && !state.isSearching && !state.isSearchingRemote && !state.isSearchingMornye) {
                     item(key = "no_results") {
                         Surface(
                             color = colors.surface,
@@ -1825,6 +2242,1090 @@ internal fun RemoteArtistDetailSheet(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class MornyeProviderBadgeStyle(
+    val container: Color,
+    val border: Color,
+    val content: Color,
+)
+
+@Composable
+private fun mornyeProviderStyle(source: String): MornyeProviderBadgeStyle {
+    val colors = LocalSoulbeetColors.current
+    return when (source.trim().lowercase(Locale.ROOT)) {
+        "spotify", "spotify-web", "spotify_web" -> MornyeProviderBadgeStyle(
+            container = Color(0x241DB954),
+            border = Color(0x6634D399),
+            content = Color(0xFF6EE7B7),
+        )
+        "apple_music", "apple-music", "apple" -> MornyeProviderBadgeStyle(
+            container = Color(0x24FB7185),
+            border = Color(0x66FB7185),
+            content = Color(0xFFFDA4AF),
+        )
+        "youtube_music", "youtube-music", "ytmusic-spotiflac", "yt_music", "ytmusic", "youtube" -> MornyeProviderBadgeStyle(
+            container = Color(0x24F59E0B),
+            border = Color(0x66FBBF24),
+            content = Color(0xFFFCD34D),
+        )
+        "deezer", "deezer-web" -> MornyeProviderBadgeStyle(
+            container = Color(0x24A855F7),
+            border = Color(0x66C084FC),
+            content = Color(0xFFD8B4FE),
+        )
+        "tidal", "tidal-web", "tidal_web" -> MornyeProviderBadgeStyle(
+            container = Color(0x2406B6D4),
+            border = Color(0x6622D3EE),
+            content = Color(0xFF67E8F9),
+        )
+        "qobuz", "qobuz-web", "qobuz_web" -> MornyeProviderBadgeStyle(
+            container = Color(0x240EA5E9),
+            border = Color(0x6638BDF8),
+            content = Color(0xFF7DD3FC),
+        )
+        else -> MornyeProviderBadgeStyle(
+            container = colors.surfaceHigh,
+            border = colors.borderDefault,
+            content = colors.textSecondary,
+        )
+    }
+}
+
+@Composable
+internal fun MornyeSourceBadge(
+    source: String,
+    modifier: Modifier = Modifier,
+) {
+    val type = LocalSoulbeetTypography.current
+    val style = mornyeProviderStyle(source)
+    val label = SoulbeetApiClient.mornyeSourceDisplayName(source)
+    if (label.isBlank()) return
+    Surface(
+        color = style.container,
+        shape = SoulbeetShapes.xs,
+        border = BorderStroke(1.dp, style.border),
+        modifier = modifier,
+    ) {
+        Text(
+            text = label,
+            style = type.monoXs,
+            color = style.content,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+private fun MornyeSearchTrack.toFfiOnlineTrackMatch(): FfiOnlineTrackMatch = FfiOnlineTrackMatch(
+    id = id,
+    mbid = "",
+    releaseMbid = null,
+    title = title,
+    artist = artist,
+    artistId = null,
+    album = album.orEmpty(),
+    albumId = null,
+    durationSecs = (durationSecs ?: 0L).coerceAtLeast(0L).toUInt(),
+    year = null,
+    coverUrl = coverUrl,
+    variantLabel = null,
+    provider = source,
+)
+
+private fun MornyeResolvedTrack.toFfiOnlineTrackMatch(): FfiOnlineTrackMatch = FfiOnlineTrackMatch(
+    id = externalUrl ?: "$artist::$title::$index",
+    mbid = "",
+    releaseMbid = null,
+    title = title,
+    artist = artist,
+    artistId = null,
+    album = album.orEmpty(),
+    albumId = null,
+    durationSecs = (durationSecs ?: 0L).coerceAtLeast(0L).toUInt(),
+    year = null,
+    coverUrl = coverUrl,
+    variantLabel = null,
+    provider = "mornye",
+)
+
+@Composable
+private fun MornyeSearchTrackRow(
+    track: MornyeSearchTrack,
+    acquireState: RemoteAcquireUiState?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val isQueuing = acquireState is RemoteAcquireUiState.Queuing
+    val subtitle = buildString {
+        append(track.artist)
+        track.album?.trim()?.takeIf { it.isNotEmpty() }?.let { alb ->
+            append(" · ")
+            append(alb)
+        }
+    }
+    val durationText = track.durationSecs?.takeIf { it > 0L }?.let {
+        FormattingUtils.formatDurationSecs(it)
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 60.dp)
+                .clip(SoulbeetShapes.sm)
+                .clickable(enabled = !isQueuing, onClick = onClick)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RemoteArtwork(
+                imageUrl = track.coverUrl,
+                fallbackTitle = track.title,
+                size = 44.dp,
+                shape = SoulbeetShapes.xs,
+                preferMusicIcon = true,
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = track.title,
+                        style = type.body,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    MornyeSourceBadge(source = track.source)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = subtitle,
+                        style = type.bodySm,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (durationText != null) {
+                        Text(
+                            text = durationText,
+                            style = type.monoXs,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            MornyeAcquirePill(
+                acquireState = acquireState,
+                onClick = onClick,
+            )
+        }
+        if (isQueuing) {
+            SeamLightBar(active = true)
+        }
+    }
+}
+
+@Composable
+private fun MornyeAcquirePill(
+    acquireState: RemoteAcquireUiState?,
+    onClick: () -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val isQueuing = acquireState is RemoteAcquireUiState.Queuing
+    val pillLabel: String
+    val pillContainer: Color
+    val pillBorder: Color
+    val pillContentColor: Color
+    when (acquireState) {
+        RemoteAcquireUiState.Queuing -> {
+            pillLabel = "QUEUING…"
+            pillContainer = colors.accentSurface
+            pillBorder = colors.accentText.copy(alpha = 0.45f)
+            pillContentColor = colors.accentText
+        }
+        is RemoteAcquireUiState.Queued -> {
+            pillLabel = acquireState.stageLabel
+            pillContainer = colors.accentSurface
+            pillBorder = colors.accentText.copy(alpha = 0.45f)
+            pillContentColor = colors.accentText
+        }
+        is RemoteAcquireUiState.NeedsChoice -> {
+            pillLabel = "PICK SOURCE"
+            pillContainer = colors.goldSurface
+            pillBorder = colors.gold.copy(alpha = 0.55f)
+            pillContentColor = colors.gold
+        }
+        is RemoteAcquireUiState.InLibrary -> {
+            pillLabel = "IN LIBRARY"
+            pillContainer = colors.leafSurface
+            pillBorder = colors.leafText.copy(alpha = 0.45f)
+            pillContentColor = colors.leafText
+        }
+        null -> {
+            pillLabel = "ACQUIRE"
+            pillContainer = colors.surfaceHigh
+            pillBorder = colors.borderDefault
+            pillContentColor = colors.textPrimary
+        }
+    }
+
+    Surface(
+        onClick = onClick,
+        enabled = !isQueuing,
+        modifier = Modifier.height(32.dp),
+        color = pillContainer,
+        shape = SoulbeetShapes.full,
+        border = BorderStroke(1.dp, pillBorder),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            when (acquireState) {
+                RemoteAcquireUiState.Queuing -> CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = colors.accentText,
+                )
+                is RemoteAcquireUiState.Queued -> Icon(
+                    imageVector = if (acquireState.isDownloading) {
+                        Icons.Filled.CloudDownload
+                    } else {
+                        Icons.Filled.Schedule
+                    },
+                    contentDescription = acquireState.stageLabel,
+                    tint = colors.accentText,
+                    modifier = Modifier.size(14.dp),
+                )
+                is RemoteAcquireUiState.NeedsChoice -> Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = "Pick Source",
+                    tint = colors.gold,
+                    modifier = Modifier.size(14.dp),
+                )
+                is RemoteAcquireUiState.InLibrary -> Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = "In Library",
+                    tint = colors.leafText,
+                    modifier = Modifier.size(14.dp),
+                )
+                null -> Icon(
+                    imageVector = Icons.Filled.CloudDownload,
+                    contentDescription = "Acquire track",
+                    tint = colors.leafText,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Text(
+                text = pillLabel,
+                style = type.monoXs,
+                color = pillContentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MornyeAlbumCard(
+    album: MornyeSearchAlbum,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val year = formatReleaseYear(album.releaseDate)
+
+    Surface(
+        color = colors.surface,
+        shape = SoulbeetShapes.md,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = modifier
+            .clip(SoulbeetShapes.md)
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RemoteArtwork(
+                imageUrl = album.coverUrl,
+                fallbackTitle = album.title,
+                size = null,
+                shape = SoulbeetShapes.sm,
+                preferMusicIcon = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    MornyeSourceBadge(source = album.source)
+                    if (album.inLibrary) {
+                        Surface(
+                            color = colors.leafSurface,
+                            shape = SoulbeetShapes.xs,
+                            border = BorderStroke(1.dp, colors.leafText.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = "IN LIB",
+                                style = type.monoXs,
+                                color = colors.leafText,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = album.title,
+                    style = type.body,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOfNotNull(album.artist, year).joinToString(" · "),
+                    style = type.bodySm,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MornyePlaylistCard(
+    playlist: MornyeSearchPlaylist,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val countLabel = playlist.trackCount?.takeIf { it > 0 }?.let {
+        if (it == 1) "1 track" else "$it tracks"
+    }
+    val meta = listOfNotNull(
+        playlist.owner?.trim()?.takeIf { it.isNotEmpty() },
+        countLabel,
+    ).joinToString(" · ")
+
+    Surface(
+        color = colors.surface,
+        shape = SoulbeetShapes.md,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = modifier
+            .clip(SoulbeetShapes.md)
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RemoteArtwork(
+                imageUrl = playlist.coverUrl,
+                fallbackTitle = playlist.title,
+                size = null,
+                shape = SoulbeetShapes.sm,
+                preferMusicIcon = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                MornyeSourceBadge(source = playlist.source)
+                Text(
+                    text = playlist.title,
+                    style = type.body,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (meta.isNotEmpty()) {
+                    Text(
+                        text = meta,
+                        style = type.bodySm,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MornyeResolvePreviewSheet(
+    state: AppUiState,
+    onDismiss: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenDownloadOptions: (MornyeResolveResponse) -> Unit,
+    onAcquireTrack: (MornyeResolvedTrack) -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val preview = state.mornyeResolvedPreview
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surfaceLow,
+        contentColor = colors.textPrimary,
+        scrimColor = colors.scrim,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            when {
+                state.isResolvingMornyeUrl && preview == null -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            color = colors.leafSolid,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = state.mornyeResolveTitleHint ?: "Resolving link...",
+                                style = type.body,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Fetching tracklist & matching your library",
+                                style = type.bodySm,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+
+                state.mornyeResolveError != null && preview == null -> {
+                    Surface(
+                        color = colors.crimsonSurface,
+                        shape = SoulbeetShapes.md,
+                        border = BorderStroke(1.dp, colors.crimsonText.copy(alpha = 0.35f)),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = state.mornyeResolveError,
+                                style = type.bodySm,
+                                color = colors.crimsonText,
+                            )
+                            OutlinedButton(
+                                onClick = onRetry,
+                                shape = SoulbeetShapes.full,
+                                border = BorderStroke(1.dp, colors.crimsonText.copy(alpha = 0.5f)),
+                            ) {
+                                Text("Retry", style = type.bodySm, color = colors.crimsonText)
+                            }
+                        }
+                    }
+                }
+
+                preview != null -> {
+                    val total = preview.tracks.size
+                    val inLibraryCount = preview.tracks.count { it.inLibrary }
+                    val missingCount = (total - inLibraryCount).coerceAtLeast(0)
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        RemoteArtwork(
+                            imageUrl = preview.coverUrl,
+                            fallbackTitle = preview.title,
+                            size = 84.dp,
+                            shape = SoulbeetShapes.md,
+                            preferMusicIcon = true,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                MornyeSourceBadge(source = preview.source)
+                                Surface(
+                                    color = colors.surfaceHigh,
+                                    shape = SoulbeetShapes.xs,
+                                    border = BorderStroke(1.dp, colors.borderSubtle),
+                                ) {
+                                    Text(
+                                        text = preview.kind.uppercase(Locale.ROOT),
+                                        style = type.monoXs,
+                                        color = colors.textMuted,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = preview.title,
+                                style = type.titleMd,
+                                color = colors.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "$total ${if (total == 1) "track" else "tracks"} · $inLibraryCount in library · $missingCount missing",
+                                style = type.monoXs,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = { onOpenDownloadOptions(preview) },
+                        enabled = total > 0,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.leafSolid,
+                            contentColor = colors.leafInk,
+                            disabledContainerColor = colors.leafSurface,
+                            disabledContentColor = colors.leafText,
+                        ),
+                        shape = SoulbeetShapes.full,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Download All ($total)", style = type.body)
+                    }
+
+                    HorizontalDivider(color = colors.borderSubtle)
+
+                    if (preview.tracks.isEmpty()) {
+                        Text(
+                            text = "No tracks were found in this link.",
+                            style = type.bodySm,
+                            color = colors.textMuted,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 400.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            itemsIndexed(
+                                preview.tracks,
+                                key = { idx, tr -> "mrp_${idx}_${tr.index}_${tr.title}" },
+                            ) { idx, track ->
+                                val match = track.toFfiOnlineTrackMatch()
+                                val acqKey = acquireTrackKey(match)
+                                val liveAcquireState = resolveRemoteRowAcquireState(state, match, acqKey)
+                                    ?: if (track.inLibrary) {
+                                        RemoteAcquireUiState.InLibrary(track.matchedSongId.orEmpty())
+                                    } else {
+                                        null
+                                    }
+                                val durationText = track.durationSecs?.takeIf { it > 0L }?.let {
+                                    FormattingUtils.formatDurationSecs(it)
+                                }
+                                val subtitle = buildString {
+                                    append(track.artist)
+                                    track.album?.trim()?.takeIf { it.isNotEmpty() }?.let { alb ->
+                                        append(" · ")
+                                        append(alb)
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .clip(SoulbeetShapes.sm)
+                                        .clickable { onAcquireTrack(track) }
+                                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        style = type.monoSm,
+                                        color = colors.textMuted,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(24.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = track.title,
+                                            style = type.body,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = subtitle,
+                                                style = type.bodySm,
+                                                color = colors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (durationText != null) {
+                                                Text(
+                                                    text = durationText,
+                                                    style = type.monoXs,
+                                                    color = colors.textMuted,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    MornyeAcquirePill(
+                                        acquireState = liveAcquireState,
+                                        onClick = { onAcquireTrack(track) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MornyeDownloadOptionsSheet(
+    options: MornyeDownloadOptionsUi,
+    isSubmitting: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (
+        backend: MornyeAcquireBackend,
+        quality: MornyeAcquireQuality,
+        createPlaylist: Boolean,
+        playlistName: String?,
+        skipInLibrary: Boolean,
+    ) -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var selectedBackend by remember(options) { mutableStateOf(MornyeAcquireBackend.AUTO) }
+    var selectedQuality by remember(options) { mutableStateOf(MornyeAcquireQuality.LOSSLESS) }
+    var createPlaylist by remember(options) { mutableStateOf(options.defaultCreatePlaylist) }
+    var playlistName by remember(options) { mutableStateOf(options.suggestedPlaylistName) }
+    var skipInLibrary by remember(options) { mutableStateOf(true) }
+
+    val totalCount = options.tracks.size
+    val ownedCount = options.tracks.count { it.inLibrary }
+    val effectiveCount = if (skipInLibrary) (totalCount - ownedCount).coerceAtLeast(0) else totalCount
+
+    val backendOptions = remember {
+        listOf(
+            MornyeAcquireBackend.AUTO,
+            MornyeAcquireBackend.YOUTUBE_MUSIC,
+            MornyeAcquireBackend.SLSKD,
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        sheetState = sheetState,
+        containerColor = colors.surfaceLow,
+        contentColor = colors.textPrimary,
+        scrimColor = colors.scrim,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Download Options",
+                    style = type.titleMd,
+                    color = colors.textPrimary,
+                )
+                Text(
+                    text = "${options.title} · $totalCount ${if (totalCount == 1) "track" else "tracks"}",
+                    style = type.bodySm,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            // Download From
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "DOWNLOAD FROM",
+                    style = type.monoXs,
+                    color = colors.textMuted,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    backendOptions.forEach { backend ->
+                        val active = selectedBackend == backend
+                        Surface(
+                            onClick = {
+                                if (!isSubmitting) {
+                                    selectedBackend = backend
+                                    if (backend == MornyeAcquireBackend.YOUTUBE_MUSIC) {
+                                        selectedQuality = MornyeAcquireQuality.BEST
+                                    }
+                                }
+                            },
+                            color = if (active) colors.leafSurface else colors.surface,
+                            shape = SoulbeetShapes.md,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) colors.leafSolid else colors.borderSubtle,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = backend.label,
+                                        style = type.body,
+                                        color = if (active) colors.leafText else colors.textPrimary,
+                                    )
+                                    Text(
+                                        text = backend.subtitle,
+                                        style = type.bodySm,
+                                        color = colors.textSecondary,
+                                    )
+                                }
+                                if (active) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = "Selected",
+                                        tint = colors.leafText,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Select Quality
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "SELECT QUALITY",
+                    style = type.monoXs,
+                    color = colors.textMuted,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MornyeAcquireQuality.entries.forEach { quality ->
+                        val disabledByYtm = selectedBackend == MornyeAcquireBackend.YOUTUBE_MUSIC &&
+                            quality == MornyeAcquireQuality.LOSSLESS
+                        val active = selectedQuality == quality && !disabledByYtm
+                        Surface(
+                            onClick = { if (!isSubmitting && !disabledByYtm) selectedQuality = quality },
+                            enabled = !isSubmitting && !disabledByYtm,
+                            color = when {
+                                disabledByYtm -> colors.sunken
+                                active -> colors.accentSurface
+                                else -> colors.surface
+                            },
+                            shape = SoulbeetShapes.md,
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    disabledByYtm -> colors.borderSubtle
+                                    active -> colors.accentText.copy(alpha = 0.55f)
+                                    else -> colors.borderSubtle
+                                },
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .alpha(if (disabledByYtm) 0.45f else 1f),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = quality.label,
+                                    style = type.bodySm,
+                                    color = if (active) colors.accentText else colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = quality.subtitle,
+                                    style = type.monoXs,
+                                    color = colors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Skip already in library switch
+            Surface(
+                color = colors.surface,
+                shape = SoulbeetShapes.md,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Skip already in library",
+                            style = type.body,
+                            color = colors.textPrimary,
+                        )
+                        Text(
+                            text = if (ownedCount > 0) {
+                                "$ownedCount of $totalCount already in your library"
+                            } else {
+                                "Avoid re-downloading tracks you already own"
+                            },
+                            style = type.bodySm,
+                            color = colors.textSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = skipInLibrary,
+                        onCheckedChange = { if (!isSubmitting) skipInLibrary = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.leafInk,
+                            checkedTrackColor = colors.leafSolid,
+                            uncheckedThumbColor = colors.textMuted,
+                            uncheckedTrackColor = colors.surfaceHigh,
+                        ),
+                    )
+                }
+            }
+
+            // Create Playlist in Library switch + name input
+            Surface(
+                color = colors.surface,
+                shape = SoulbeetShapes.md,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Create Playlist in Library",
+                                style = type.body,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = "Creates or updates a playlist after import",
+                                style = type.bodySm,
+                                color = colors.textSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = createPlaylist,
+                            onCheckedChange = { if (!isSubmitting) createPlaylist = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = colors.leafInk,
+                                checkedTrackColor = colors.leafSolid,
+                                uncheckedThumbColor = colors.textMuted,
+                                uncheckedTrackColor = colors.surfaceHigh,
+                            ),
+                        )
+                    }
+                    if (createPlaylist) {
+                        OutlinedTextField(
+                            value = playlistName,
+                            onValueChange = { playlistName = it },
+                            enabled = !isSubmitting,
+                            singleLine = true,
+                            placeholder = {
+                                Text("Playlist name", style = type.bodySm, color = colors.textMuted)
+                            },
+                            shape = SoulbeetShapes.sm,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.leafSolid,
+                                unfocusedBorderColor = colors.borderDefault,
+                                focusedContainerColor = colors.sunken,
+                                unfocusedContainerColor = colors.sunken,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary,
+                                cursorColor = colors.leafSolid,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    color = colors.crimsonSurface,
+                    shape = SoulbeetShapes.md,
+                    border = BorderStroke(1.dp, colors.crimsonText.copy(alpha = 0.35f)),
+                ) {
+                    Text(
+                        text = errorMessage,
+                        style = type.bodySm,
+                        color = colors.crimsonText,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !isSubmitting,
+                    shape = SoulbeetShapes.full,
+                    border = BorderStroke(1.dp, colors.borderDefault),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", style = type.body, color = colors.textSecondary)
+                }
+
+                Button(
+                    onClick = {
+                        onConfirm(
+                            selectedBackend,
+                            selectedQuality,
+                            createPlaylist,
+                            playlistName,
+                            skipInLibrary,
+                        )
+                    },
+                    enabled = !isSubmitting && (effectiveCount > 0 || createPlaylist),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.leafSolid,
+                        contentColor = colors.leafInk,
+                        disabledContainerColor = colors.leafSurface,
+                        disabledContentColor = colors.leafText,
+                    ),
+                    shape = SoulbeetShapes.full,
+                    modifier = Modifier
+                        .weight(1.6f)
+                        .heightIn(min = 48.dp),
+                ) {
+                    if (isSubmitting) {
+                        CircularProgressIndicator(
+                            color = colors.leafText,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Queueing...", style = type.body)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        val label = when (effectiveCount) {
+                            0 -> "Create Playlist"
+                            1 -> "Queue 1 Track"
+                            else -> "Queue $effectiveCount Tracks"
+                        }
+                        Text(label, style = type.body)
                     }
                 }
             }

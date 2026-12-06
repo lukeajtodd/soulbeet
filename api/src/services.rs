@@ -19,6 +19,7 @@ use soulbeet::{
     archive::{ArchiveBackend, EngineCell, EngineSettings},
     beets::{BeetsImporter, BeetsSettings},
     gdstudio::GdStudioBackend,
+    mornye::{MornyeBackend, MornyeClient, MornyeError},
     slskd::{DownloadConfig, SoulseekClientBuilder},
     ytdlp::YtDlpBackend,
     BackendError, DownloadBackend, MusicImporter, NavidromeClient,
@@ -39,6 +40,7 @@ pub mod downloaders {
     pub const YTDLP: &str = shared::ytdlp::BACKEND_ID;
     pub const GDSTUDIO: &str = shared::gdstudio::BACKEND_ID;
     pub const AIRDCPP: &str = shared::airdcpp::BACKEND_ID;
+    pub const MORNYE: &str = shared::mornye::BACKEND_ID;
 }
 
 pub mod importers {
@@ -232,6 +234,14 @@ async fn init_download_backend(id: &str) -> Result<Arc<dyn DownloadBackend>, Bac
                 airdcpp_backend(&soulbeet::airdcpp::ENGINE, airdcpp_settings(), connection).await?;
             Ok(backend)
         }
+        downloaders::MORNYE => {
+            let settings = mornye_settings().await?;
+            let engine = soulbeet::mornye::ENGINE
+                .get_or_start(settings)
+                .await
+                .map_err(|e| BackendLookupError::Backend(e.into()))?;
+            Ok(Arc::new(MornyeBackend::new(engine)))
+        }
         _ => Err(BackendLookupError::Unknown(id.to_string())),
     }
 }
@@ -304,6 +314,34 @@ async fn gdstudio_backend(
     let engine =
         (cell.get_or_start(settings).await).map_err(|e| BackendLookupError::Backend(e.into()))?;
     Ok(Arc::new(GdStudioBackend::new(engine)))
+}
+
+/// What the Mornye engine runs on: this install's downloads folder, its id, and `MORNYE_URL` / `MORNYE_WEB_TOKEN`.
+#[cfg(feature = "server")]
+async fn mornye_settings() -> Result<soulbeet::mornye::EngineSettings, BackendLookupError> {
+    let cfg = crate::config::CONFIG.mornye().ok_or_else(|| {
+        BackendLookupError::Backend(MornyeError::NotConfigured("MORNYE_URL is not set").into())
+    })?;
+    Ok(soulbeet::mornye::EngineSettings {
+        download_path: crate::config::CONFIG.download_path().clone(),
+        mornye_download_path: cfg.download_path.clone(),
+        instance: instance_id().await.map_err(BackendLookupError::Settings)?,
+        url: cfg.url.clone(),
+        token: cfg.token.clone(),
+    })
+}
+
+/// Builds a lightweight [`MornyeClient`] from `CONFIG.mornye()`, if `MORNYE_URL` is set.
+#[cfg(feature = "server")]
+pub fn mornye_client() -> Option<MornyeClient> {
+    let cfg = crate::config::CONFIG.mornye()?;
+    match MornyeClient::new(&cfg.url, cfg.token.clone()) {
+        Ok(client) => Some(client),
+        Err(err) => {
+            tracing::warn!("Invalid MORNYE_URL configuration: {err}");
+            None
+        }
+    }
 }
 
 /// What the Direct Connect engine runs on: this install's downloads folder and the transfer
@@ -512,6 +550,9 @@ pub(crate) async fn stop_backend(id: &str) {
             (soulbeet::airdcpp::ENGINE)
                 .stop(airdcpp_settings(), sidecar.as_ref())
                 .await;
+        }
+        downloaders::MORNYE => {
+            soulbeet::mornye::ENGINE.stop().await;
         }
         _ => {}
     }

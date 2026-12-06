@@ -463,12 +463,31 @@ pub(crate) async fn search_tier_with_priority(
     Found { groups, stops }
 }
 
-/// Sorts `groups` by score, best first, keeping the order of equal ones.
+/// Sorts `groups` by score, best first, prioritizing confident lossless Mornye
+/// groups ahead of other primary sources while keeping equal-score order intact.
 fn best_first(groups: &mut [DownloadableGroup]) {
+    let mornye_priority = |g: &DownloadableGroup| -> u8 {
+        let is_mornye = g
+            .items
+            .first()
+            .is_some_and(|i| i.backend == shared::mornye::BACKEND_ID);
+        let is_lossy_ytm = g.source == "mornye:youtube_music"
+            || g.items
+                .first()
+                .and_then(|i| i.facts.extension.as_deref())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("opus"));
+        if is_mornye && !is_lossy_ytm && g.score >= 0.7 {
+            0
+        } else {
+            1
+        }
+    };
     groups.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        mornye_priority(a).cmp(&mornye_priority(b)).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
 }
 

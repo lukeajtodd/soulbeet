@@ -78,6 +78,7 @@ pub(crate) fn logged(f: &Failure) -> String {
         Service::Youtube => "youtube",
         Service::GdStudio => "gd_studio",
         Service::Airdcpp => "airdcpp",
+        Service::Mornye => "mornye",
     };
     let status = cause.status.map(|s| format!(" {s}")).unwrap_or_default();
     format!("{} (cause: {service}{status}: {})", f.message, cause.raw)

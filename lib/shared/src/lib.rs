@@ -9,6 +9,7 @@ pub mod gdstudio;
 pub mod jam;
 pub mod library_import;
 pub mod metadata;
+pub mod mornye;
 pub mod navidrome;
 pub mod oauth;
 pub mod playlist_import;

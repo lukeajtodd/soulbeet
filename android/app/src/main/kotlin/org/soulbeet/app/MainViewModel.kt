@@ -60,6 +60,18 @@ import org.soulbeet.app.data.JamRoomUi
 import org.soulbeet.app.data.JamServerEvent
 import org.soulbeet.app.data.JamSummaryUi
 import org.soulbeet.app.data.JamWsListener
+import org.soulbeet.app.data.MornyeAcquireBackend
+import org.soulbeet.app.data.MornyeAcquireBatchRequest
+import org.soulbeet.app.data.MornyeAcquireQuality
+import org.soulbeet.app.data.MornyeAcquireTrackInput
+import org.soulbeet.app.data.MornyeProviderInfo
+import org.soulbeet.app.data.MornyeResolveResponse
+import org.soulbeet.app.data.MornyeResolvedTrack
+import org.soulbeet.app.data.MornyeSearchAlbum
+import org.soulbeet.app.data.MornyeSearchPlaylist
+import org.soulbeet.app.data.MornyeSearchResponse
+import org.soulbeet.app.data.MornyeSearchTrack
+import org.soulbeet.app.data.MornyeSourcesResponse
 import org.soulbeet.app.data.PendingDropAction
 import org.soulbeet.app.data.PendingDropMode
 import org.soulbeet.app.data.PendingDropUndoController
@@ -134,8 +146,16 @@ enum class SearchFilter(val label: String) {
     ALL("All"),
     TRACKS("Tracks"),
     ALBUMS("Albums"),
+    PLAYLISTS("Playlists"),
     ARTISTS("Artists"),
 }
+
+data class MornyeDownloadOptionsUi(
+    val title: String,
+    val tracks: List<MornyeAcquireTrackInput>,
+    val defaultCreatePlaylist: Boolean,
+    val suggestedPlaylistName: String,
+)
 
 enum class LibraryCategory(val label: String) {
     PLAYLISTS("Playlists"),
@@ -384,6 +404,20 @@ data class AppUiState(
     val acquireStates: Map<String, RemoteAcquireUiState> = emptyMap(),
     val ownedRemoteTracks: Map<String, FfiTrack> = emptyMap(),
     val activeSourceChoice: ActiveSourceChoiceUi? = null,
+    // Mornye multi-provider search, link resolution & batch acquire
+    val mornyeSources: MornyeSourcesResponse? = null,
+    val selectedMornyeProviders: Set<String> = emptySet(),
+    val mornyeSearchResults: MornyeSearchResponse? = null,
+    val isSearchingMornye: Boolean = false,
+    val mornyeSearchError: String? = null,
+    val isResolvingMornyeUrl: Boolean = false,
+    val mornyeResolveSheetOpen: Boolean = false,
+    val mornyeResolveTitleHint: String? = null,
+    val mornyeResolveError: String? = null,
+    val mornyeResolvedPreview: MornyeResolveResponse? = null,
+    val mornyeDownloadOptions: MornyeDownloadOptionsUi? = null,
+    val isSubmittingMornyeBatch: Boolean = false,
+    val mornyeBatchError: String? = null,
     // Library
     val libraryCategory: LibraryCategory = LibraryCategory.PLAYLISTS,
     val playlists: List<FfiPlaylist> = emptyList(),
@@ -505,6 +539,10 @@ data class AppUiState(
         return ownedId != null && ownedId in offlineTrackIds
     }
     val pendingDiscoveryCount: Int get() = triageDeck.size
+    val mornyeAvailable: Boolean
+        get() = !config.offlineOnly && (mornyeSources?.available == true)
+    val activeMornyeProviders: List<MornyeProviderInfo>
+        get() = mornyeSources?.searchProviders?.filter { it.enabled }.orEmpty()
     val seasonalHeroMix: ContextualMixUi?
         get() = contextualMixes.firstOrNull { it.kind == "seasonal" && it.trackCount > 0 }
             ?: contextualMixes.firstOrNull { !(it.kind == "seasonal" && it.trackCount == 0) }
@@ -584,6 +622,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var remoteSearchJob: Job? = null
     private val localSearchGen = java.util.concurrent.atomic.AtomicLong(0L)
     private val remoteSearchGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var mornyeSearchJob: Job? = null
+    private val mornyeSearchGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var mornyeResolveJob: Job? = null
+    private val mornyeResolveGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val mornyeSourcesGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var lastResolvingMornyeUrl: String? = null
     private var remoteAlbumJob: Job? = null
     private val remoteAlbumGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var remoteArtistJob: Job? = null
@@ -691,6 +735,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     if (_uiState.value.contextualMixes.isEmpty()) {
                         refreshRemoteDiscoveryData(cfg)
+                    } else if (_uiState.value.mornyeSources == null) {
+                        refreshMornyeSources(cfg)
                     }
                 }
             }
@@ -1064,6 +1110,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             localSearchGen.incrementAndGet()
             remoteSearchJob?.cancel()
             remoteSearchGen.incrementAndGet()
+            mornyeSearchJob?.cancel()
+            mornyeSearchGen.incrementAndGet()
+            mornyeResolveJob?.cancel()
+            mornyeResolveGen.incrementAndGet()
+            mornyeSourcesGen.incrementAndGet()
+            lastResolvingMornyeUrl = null
             remoteAlbumJob?.cancel()
             remoteAlbumGen.incrementAndGet()
             remoteArtistJob?.cancel()
@@ -1178,6 +1230,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             closeJamWebSocket(userInitiated = true)
             remoteSearchJob?.cancel()
             remoteSearchGen.incrementAndGet()
+            mornyeSearchJob?.cancel()
+            mornyeSearchGen.incrementAndGet()
+            mornyeResolveJob?.cancel()
+            mornyeResolveGen.incrementAndGet()
+            lastResolvingMornyeUrl = null
             remoteAlbumJob?.cancel()
             remoteAlbumGen.incrementAndGet()
             remoteArtistJob?.cancel()
@@ -1209,6 +1266,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 remoteSearchError = if (next) null else state.remoteSearchError,
                 remoteAlbumDetail = if (next) null else state.remoteAlbumDetail,
                 remoteArtistDetail = if (next) null else state.remoteArtistDetail,
+                mornyeSearchResults = if (next) null else state.mornyeSearchResults,
+                isSearchingMornye = if (next) false else state.isSearchingMornye,
+                mornyeSearchError = if (next) null else state.mornyeSearchError,
+                isResolvingMornyeUrl = if (next) false else state.isResolvingMornyeUrl,
+                mornyeResolveSheetOpen = if (next) false else state.mornyeResolveSheetOpen,
+                mornyeResolveTitleHint = if (next) null else state.mornyeResolveTitleHint,
+                mornyeResolveError = if (next) null else state.mornyeResolveError,
+                mornyeResolvedPreview = if (next) null else state.mornyeResolvedPreview,
+                mornyeDownloadOptions = if (next) null else state.mornyeDownloadOptions,
+                isSubmittingMornyeBatch = if (next) false else state.isSubmittingMornyeBatch,
+                mornyeBatchError = if (next) null else state.mornyeBatchError,
             )
         }
         viewModelScope.launch {
@@ -1226,6 +1294,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 connectWsIfOnline(core)
                 SoulbeetWorkScheduler.enqueueImmediateOutboxDrain(appContext)
                 shareController.onReturnOnline()
+                refreshMornyeSources()
             }
 
             val shouldReloadTracks = _uiState.value.libraryCategory == LibraryCategory.TRACKS ||
@@ -3862,17 +3931,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty()) {
             localSearchJob?.cancel()
             remoteSearchJob?.cancel()
+            mornyeSearchJob?.cancel()
+            mornyeResolveJob?.cancel()
             localSearchGen.incrementAndGet()
             remoteSearchGen.incrementAndGet()
+            mornyeSearchGen.incrementAndGet()
+            mornyeResolveGen.incrementAndGet()
+            lastResolvingMornyeUrl = null
             _uiState.update {
                 it.copy(
                     searchResults = null,
                     isSearching = false,
                     isSearchingRemote = false,
                     remoteSearchError = null,
+                    mornyeSearchResults = null,
+                    isSearchingMornye = false,
+                    mornyeSearchError = null,
+                    isResolvingMornyeUrl = false,
+                    mornyeResolveError = null,
                 )
             }
             return
+        }
+        if (SoulbeetApiClient.looksLikeMusicUrl(trimmed)) {
+            localSearchJob?.cancel()
+            remoteSearchJob?.cancel()
+            mornyeSearchJob?.cancel()
+            localSearchGen.incrementAndGet()
+            remoteSearchGen.incrementAndGet()
+            mornyeSearchGen.incrementAndGet()
+            _uiState.update {
+                it.copy(
+                    isSearching = false,
+                    isSearchingRemote = false,
+                    isSearchingMornye = false,
+                    mornyeSearchError = null,
+                )
+            }
+            if (!_uiState.value.config.offlineOnly) {
+                launchMornyeUrlResolve(
+                    url = trimmed,
+                    delayMs = REMOTE_SEARCH_DEBOUNCE_MS,
+                    openSheetImmediately = false,
+                    titleHint = null,
+                )
+            }
+            return
+        }
+        mornyeResolveJob?.cancel()
+        mornyeResolveGen.incrementAndGet()
+        lastResolvingMornyeUrl = null
+        _uiState.update {
+            it.copy(
+                isResolvingMornyeUrl = false,
+                mornyeResolveError = null,
+            )
         }
         launchSplitSearch(
             query = trimmed,
@@ -3888,16 +4001,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty()) {
             localSearchJob?.cancel()
             remoteSearchJob?.cancel()
+            mornyeSearchJob?.cancel()
+            mornyeResolveJob?.cancel()
             localSearchGen.incrementAndGet()
             remoteSearchGen.incrementAndGet()
+            mornyeSearchGen.incrementAndGet()
+            mornyeResolveGen.incrementAndGet()
+            lastResolvingMornyeUrl = null
             _uiState.update {
                 it.copy(
                     searchResults = null,
                     isSearching = false,
                     isSearchingRemote = false,
                     remoteSearchError = null,
+                    mornyeSearchResults = null,
+                    isSearchingMornye = false,
+                    mornyeSearchError = null,
+                    isResolvingMornyeUrl = false,
+                    mornyeResolveError = null,
                 )
             }
+            return
+        }
+        if (SoulbeetApiClient.looksLikeMusicUrl(trimmed)) {
+            if (_uiState.value.config.offlineOnly) {
+                showNotice("Connect online to resolve music links")
+                return
+            }
+            localSearchJob?.cancel()
+            remoteSearchJob?.cancel()
+            mornyeSearchJob?.cancel()
+            localSearchGen.incrementAndGet()
+            remoteSearchGen.incrementAndGet()
+            mornyeSearchGen.incrementAndGet()
+            launchMornyeUrlResolve(
+                url = trimmed,
+                delayMs = 0L,
+                openSheetImmediately = true,
+                titleHint = null,
+            )
             return
         }
         viewModelScope.launch { prefsStore.addRecentSearch(trimmed) }
@@ -3915,6 +4057,243 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSearchFilter(filter: SearchFilter) {
         _uiState.update { it.copy(searchFilter = filter) }
+    }
+
+    fun toggleMornyeProvider(providerId: String) {
+        val current = _uiState.value.selectedMornyeProviders
+        val next = if (providerId in current) current - providerId else current + providerId
+        _uiState.update { it.copy(selectedMornyeProviders = next) }
+        val activeQuery = _uiState.value.searchQuery.trim()
+        if (activeQuery.isNotEmpty() && !SoulbeetApiClient.looksLikeMusicUrl(activeQuery)) {
+            mornyeSearchJob?.cancel()
+            val mGen = mornyeSearchGen.incrementAndGet()
+            if (next.isEmpty() || _uiState.value.config.offlineOnly || !_uiState.value.mornyeAvailable) {
+                _uiState.update {
+                    it.copy(
+                        mornyeSearchResults = null,
+                        isSearchingMornye = false,
+                        mornyeSearchError = null,
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isSearchingMornye = true, mornyeSearchError = null) }
+                mornyeSearchJob = viewModelScope.launch {
+                    runMornyeSearch(
+                        query = activeQuery,
+                        sources = next.toList(),
+                        gen = mGen,
+                    )
+                }
+            }
+        }
+    }
+
+    fun openMornyeAlbum(album: MornyeSearchAlbum) {
+        val url = album.externalUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (url == null) {
+            showNotice("No link available for \"${album.title}\"", isError = true)
+            return
+        }
+        launchMornyeUrlResolve(
+            url = url,
+            delayMs = 0L,
+            openSheetImmediately = true,
+            titleHint = album.title,
+        )
+    }
+
+    fun openMornyePlaylist(playlist: MornyeSearchPlaylist) {
+        val url = playlist.externalUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (url == null) {
+            showNotice("No link available for \"${playlist.title}\"", isError = true)
+            return
+        }
+        launchMornyeUrlResolve(
+            url = url,
+            delayMs = 0L,
+            openSheetImmediately = true,
+            titleHint = playlist.title,
+        )
+    }
+
+    fun retryMornyeResolve() {
+        val url = lastResolvingMornyeUrl ?: _uiState.value.searchQuery.trim().takeIf {
+            SoulbeetApiClient.looksLikeMusicUrl(it)
+        } ?: return
+        launchMornyeUrlResolve(
+            url = url,
+            delayMs = 0L,
+            openSheetImmediately = true,
+            titleHint = _uiState.value.mornyeResolveTitleHint,
+        )
+    }
+
+    fun closeMornyeResolvePreview() {
+        mornyeResolveJob?.cancel()
+        mornyeResolveGen.incrementAndGet()
+        lastResolvingMornyeUrl = null
+        val keepInlinePreview = SoulbeetApiClient.looksLikeMusicUrl(_uiState.value.searchQuery.trim())
+        _uiState.update {
+            it.copy(
+                isResolvingMornyeUrl = false,
+                mornyeResolveSheetOpen = false,
+                mornyeResolveTitleHint = if (keepInlinePreview) it.mornyeResolveTitleHint else null,
+                mornyeResolveError = if (keepInlinePreview) it.mornyeResolveError else null,
+                mornyeResolvedPreview = if (keepInlinePreview) it.mornyeResolvedPreview else null,
+            )
+        }
+    }
+
+    fun reopenMornyePreview() {
+        if (_uiState.value.mornyeResolvedPreview != null) {
+            _uiState.update { it.copy(mornyeResolveSheetOpen = true) }
+        }
+    }
+
+    fun openMornyeDownloadOptions(preview: MornyeResolveResponse) {
+        val inputs = preview.tracks.map { t ->
+            MornyeAcquireTrackInput(
+                title = t.title,
+                artist = t.artist,
+                album = t.album,
+                durationSecs = t.durationSecs,
+                externalUrl = t.externalUrl,
+                isrc = t.isrc,
+                inLibrary = t.inLibrary,
+            )
+        }
+        _uiState.update {
+            it.copy(
+                mornyeDownloadOptions = MornyeDownloadOptionsUi(
+                    title = preview.title,
+                    tracks = inputs,
+                    defaultCreatePlaylist = preview.kind.equals("playlist", ignoreCase = true),
+                    suggestedPlaylistName = preview.title,
+                ),
+                mornyeBatchError = null,
+            )
+        }
+    }
+
+    fun dismissMornyeDownloadOptions() {
+        _uiState.update {
+            it.copy(
+                mornyeDownloadOptions = null,
+                isSubmittingMornyeBatch = false,
+                mornyeBatchError = null,
+            )
+        }
+    }
+
+    fun acquireMornyeBatch(
+        backend: MornyeAcquireBackend,
+        quality: MornyeAcquireQuality,
+        createPlaylist: Boolean,
+        playlistName: String?,
+        skipInLibrary: Boolean,
+    ) {
+        val options = _uiState.value.mornyeDownloadOptions ?: return
+        val cfg = _uiState.value.config
+        if (cfg.offlineOnly || !cfg.isConfigured) {
+            _uiState.update {
+                it.copy(mornyeBatchError = "Connect online to queue downloads")
+            }
+            return
+        }
+        if (_uiState.value.isSubmittingMornyeBatch) return
+
+        val resolvedPlaylistName = if (createPlaylist) {
+            playlistName?.trim()?.takeIf { it.isNotEmpty() } ?: options.suggestedPlaylistName
+        } else {
+            null
+        }
+        val batchRequest = MornyeAcquireBatchRequest(
+            tracks = options.tracks,
+            backend = backend,
+            quality = quality,
+            createPlaylist = createPlaylist,
+            playlistName = resolvedPlaylistName,
+            skipInLibrary = skipInLibrary,
+        )
+
+        _uiState.update { it.copy(isSubmittingMornyeBatch = true, mornyeBatchError = null) }
+        viewModelScope.launch {
+            val result = apiClient.acquireMornyeBatch(cfg, batchRequest)
+            result.fold(
+                onSuccess = { resp ->
+                    _uiState.update {
+                        it.copy(
+                            mornyeDownloadOptions = null,
+                            isSubmittingMornyeBatch = false,
+                            mornyeBatchError = null,
+                            mornyeResolveSheetOpen = false,
+                            mornyeResolvedPreview = null,
+                        )
+                    }
+                    val count = resp.queuedCount
+                    val label = if (count == 1) "1 track" else "$count tracks"
+                    showNotice("Added $label to queue")
+                    refreshTransferSnapshotAsync()
+                    viewModelScope.launch {
+                        delay(650L)
+                        refreshTransferSnapshotAsync()
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSubmittingMornyeBatch = false,
+                            mornyeBatchError = err.localizedMessage ?: "Failed to queue download",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun acquireMornyeTrack(track: MornyeSearchTrack) {
+        val match = FfiOnlineTrackMatch(
+            id = track.id,
+            mbid = "",
+            releaseMbid = null,
+            title = track.title,
+            artist = track.artist,
+            artistId = null,
+            album = track.album.orEmpty(),
+            albumId = null,
+            durationSecs = (track.durationSecs ?: 0L).coerceAtLeast(0L).toUInt(),
+            year = null,
+            coverUrl = track.coverUrl,
+            variantLabel = null,
+            provider = track.source,
+        )
+        acquireAndPlayTrack(match)
+    }
+
+    fun acquireMornyeResolvedTrack(track: MornyeResolvedTrack) {
+        val matchedId = track.matchedSongId?.trim()?.takeIf { it.isNotEmpty() }
+        if (track.inLibrary && matchedId != null) {
+            viewModelScope.launch {
+                playLibrarySongById(matchedId, track.title)
+            }
+            return
+        }
+        val match = FfiOnlineTrackMatch(
+            id = track.externalUrl ?: "${track.artist}::${track.title}::${track.index}",
+            mbid = "",
+            releaseMbid = null,
+            title = track.title,
+            artist = track.artist,
+            artistId = null,
+            album = track.album.orEmpty(),
+            albumId = null,
+            durationSecs = (track.durationSecs ?: 0L).coerceAtLeast(0L).toUInt(),
+            year = null,
+            coverUrl = track.coverUrl,
+            variantLabel = null,
+            provider = "mornye",
+        )
+        acquireAndPlayTrack(match)
     }
 
     fun searchDeepCatalogMusicBrainz() {
@@ -3940,14 +4319,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         localSearchJob?.cancel()
         remoteSearchJob?.cancel()
+        mornyeSearchJob?.cancel()
         val lGen = localSearchGen.incrementAndGet()
         val rGen = remoteSearchGen.incrementAndGet()
+        val mGen = mornyeSearchGen.incrementAndGet()
+
+        val shouldSearchMornye = !isOfflineOnly &&
+            _uiState.value.mornyeAvailable &&
+            _uiState.value.selectedMornyeProviders.isNotEmpty()
+        val selectedProviders = _uiState.value.selectedMornyeProviders.toList()
 
         _uiState.update {
             it.copy(
                 isSearching = true,
                 isSearchingRemote = !isOfflineOnly,
                 remoteSearchError = null,
+                isSearchingMornye = shouldSearchMornye,
+                mornyeSearchError = null,
+                mornyeSearchResults = if (!shouldSearchMornye) null else it.mornyeSearchResults,
             )
         }
 
@@ -3961,6 +4350,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (remoteDelayMs > 0L) delay(remoteDelayMs)
                 runRemoteSearch(query = query, provider = null, gen = rGen, isOfflineOnly = false)
             }
+        }
+
+        if (shouldSearchMornye) {
+            mornyeSearchJob = viewModelScope.launch {
+                if (remoteDelayMs > 0L) delay(remoteDelayMs)
+                runMornyeSearch(query = query, sources = selectedProviders, gen = mGen)
+            }
+        }
+    }
+
+    private suspend fun runMornyeSearch(
+        query: String,
+        sources: List<String>,
+        gen: Long,
+    ) {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly || sources.isEmpty()) {
+            if (mornyeSearchGen.get() == gen) {
+                _uiState.update { it.copy(isSearchingMornye = false) }
+            }
+            return
+        }
+        val result = apiClient.searchMornye(cfg, query = query, sources = sources, limit = 15)
+        if (mornyeSearchGen.get() != gen || !_uiState.value.searchQuery.trim().equals(query, ignoreCase = true)) {
+            return
+        }
+        result.fold(
+            onSuccess = { resp ->
+                _uiState.update {
+                    it.copy(
+                        mornyeSearchResults = resp,
+                        isSearchingMornye = false,
+                        mornyeSearchError = null,
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        isSearchingMornye = false,
+                        mornyeSearchError = err.localizedMessage ?: "Provider search failed",
+                    )
+                }
+            },
+        )
+    }
+
+    private fun launchMornyeUrlResolve(
+        url: String,
+        delayMs: Long,
+        openSheetImmediately: Boolean,
+        titleHint: String?,
+    ) {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) {
+            showNotice("Connect online to resolve music links")
+            return
+        }
+        if (mornyeResolveJob?.isActive == true && lastResolvingMornyeUrl == url) {
+            if (openSheetImmediately) {
+                _uiState.update { it.copy(mornyeResolveSheetOpen = true) }
+            }
+            return
+        }
+        mornyeResolveJob?.cancel()
+        val gen = mornyeResolveGen.incrementAndGet()
+        lastResolvingMornyeUrl = url
+        _uiState.update {
+            it.copy(
+                isResolvingMornyeUrl = true,
+                mornyeResolveSheetOpen = openSheetImmediately || it.mornyeResolveSheetOpen,
+                mornyeResolveTitleHint = titleHint ?: it.mornyeResolveTitleHint,
+                mornyeResolveError = null,
+                mornyeResolvedPreview = if (openSheetImmediately) null else it.mornyeResolvedPreview,
+            )
+        }
+        mornyeResolveJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            val result = apiClient.resolveMornyeUrl(cfg, url)
+            if (mornyeResolveGen.get() != gen) return@launch
+            result.fold(
+                onSuccess = { resolved ->
+                    _uiState.update {
+                        it.copy(
+                            isResolvingMornyeUrl = false,
+                            mornyeResolveError = null,
+                            mornyeResolvedPreview = resolved,
+                            mornyeResolveSheetOpen = true,
+                            mornyeResolveTitleHint = resolved.title,
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isResolvingMornyeUrl = false,
+                            mornyeResolveError = err.localizedMessage ?: "Failed to resolve music link",
+                        )
+                    }
+                },
+            )
         }
     }
 
@@ -6298,22 +6788,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?.filterNot { it.kind == "seasonal" && it.trackCount == 0 }
     }
 
+    private suspend fun refreshMornyeSources(
+        cfg: PersistedAppConfig = _uiState.value.config,
+    ) {
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+        val gen = mornyeSourcesGen.incrementAndGet()
+        val fetched = apiClient.fetchMornyeSources(cfg).getOrNull() ?: return
+        if (mornyeSourcesGen.get() != gen) return
+        _uiState.update { state ->
+            val enabledIds = fetched.searchProviders.filter { it.enabled }.map { it.id }.toSet()
+            val nextSelected = state.selectedMornyeProviders
+                .intersect(enabledIds)
+                .ifEmpty { enabledIds }
+            state.copy(
+                mornyeSources = fetched,
+                selectedMornyeProviders = nextSelected,
+            )
+        }
+    }
+
     private suspend fun refreshRemoteDiscoveryData(
         cfg: PersistedAppConfig = _uiState.value.config,
     ) {
         if (!cfg.isConfigured || cfg.offlineOnly) return
         val gen = contextualMixesGen.incrementAndGet()
-        val mixes = fetchContextualMixesWithLocation(cfg)
-        val profile = apiClient.fetchCultureProfile(cfg).getOrNull()
-        _uiState.update { state ->
-            state.copy(
-                contextualMixes = if (mixes != null && contextualMixesGen.get() == gen) {
-                    mixes
-                } else {
-                    state.contextualMixes
-                },
-                cultureProfile = profile ?: state.cultureProfile,
-            )
+        coroutineScope {
+            val mixesDeferred = async { fetchContextualMixesWithLocation(cfg) }
+            val profileDeferred = async { apiClient.fetchCultureProfile(cfg).getOrNull() }
+            val mornyeDeferred = async { refreshMornyeSources(cfg) }
+            val mixes = mixesDeferred.await()
+            val profile = profileDeferred.await()
+            mornyeDeferred.await()
+            _uiState.update { state ->
+                state.copy(
+                    contextualMixes = if (mixes != null && contextualMixesGen.get() == gen) {
+                        mixes
+                    } else {
+                        state.contextualMixes
+                    },
+                    cultureProfile = profile ?: state.cultureProfile,
+                )
+            }
         }
     }
 

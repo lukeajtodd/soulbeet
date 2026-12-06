@@ -289,6 +289,8 @@ pub enum Service {
     GdStudio,
     /// The AirDC++ Web Client the Direct Connect download backend runs on.
     Airdcpp,
+    /// The Mornye sidecar download and metadata service.
+    Mornye,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

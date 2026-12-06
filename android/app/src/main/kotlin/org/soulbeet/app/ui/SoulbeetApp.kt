@@ -95,6 +95,8 @@ import org.soulbeet.app.ui.screens.HomeScreen
 import org.soulbeet.app.ui.screens.JamSheet
 import org.soulbeet.app.ui.screens.LibraryScreen
 import org.soulbeet.app.ui.screens.MixDetailSheet
+import org.soulbeet.app.ui.screens.MornyeDownloadOptionsSheet
+import org.soulbeet.app.ui.screens.MornyeResolvePreviewSheet
 import org.soulbeet.app.ui.screens.NowPlayingSheet
 import org.soulbeet.app.ui.screens.OnboardingScreen
 import org.soulbeet.app.ui.screens.RemoteAlbumDetailSheet
@@ -398,6 +400,12 @@ private fun MainStudioShell(
                     onOpenRemoteAlbum = { album -> viewModel.openRemoteAlbum(album) },
                     onOpenRemoteArtist = viewModel::openRemoteArtist,
                     onSearchDeepCatalog = viewModel::searchDeepCatalogMusicBrainz,
+                    onToggleMornyeProvider = viewModel::toggleMornyeProvider,
+                    onAcquireMornyeTrack = viewModel::acquireMornyeTrack,
+                    onOpenMornyeAlbum = viewModel::openMornyeAlbum,
+                    onOpenMornyePlaylist = viewModel::openMornyePlaylist,
+                    onRetryMornyeResolve = viewModel::retryMornyeResolve,
+                    onReopenMornyePreview = viewModel::reopenMornyePreview,
                 )
 
                 AppTab.LIBRARY -> LibraryScreen(
@@ -691,6 +699,34 @@ private fun MainStudioShell(
             onOpenAlbum = { album ->
                 val currentArtist = remoteArtist.detail?.artist ?: remoteArtist.artist
                 viewModel.openRemoteAlbum(album, returnToArtist = currentArtist)
+            },
+        )
+    }
+
+    if (state.mornyeResolveSheetOpen) {
+        MornyeResolvePreviewSheet(
+            state = state,
+            onDismiss = viewModel::closeMornyeResolvePreview,
+            onRetry = viewModel::retryMornyeResolve,
+            onOpenDownloadOptions = viewModel::openMornyeDownloadOptions,
+            onAcquireTrack = viewModel::acquireMornyeResolvedTrack,
+        )
+    }
+
+    state.mornyeDownloadOptions?.let { options ->
+        MornyeDownloadOptionsSheet(
+            options = options,
+            isSubmitting = state.isSubmittingMornyeBatch,
+            errorMessage = state.mornyeBatchError,
+            onDismiss = viewModel::dismissMornyeDownloadOptions,
+            onConfirm = { backend, quality, createPlaylist, playlistName, skipInLibrary ->
+                viewModel.acquireMornyeBatch(
+                    backend = backend,
+                    quality = quality,
+                    createPlaylist = createPlaylist,
+                    playlistName = playlistName,
+                    skipInLibrary = skipInLibrary,
+                )
             },
         )
     }

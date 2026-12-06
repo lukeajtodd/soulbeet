@@ -12,6 +12,7 @@ mod desktop_state;
 mod jam;
 mod media_controls;
 mod mini_player;
+mod mornye;
 mod oidc;
 mod updater;
 mod views;

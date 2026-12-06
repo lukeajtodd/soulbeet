@@ -14,6 +14,7 @@ pub mod knowledge;
 pub mod listenbrainz;
 pub mod matching;
 pub mod metadata_error;
+pub mod mornye;
 pub mod musicbrainz;
 pub mod navidrome;
 pub mod partial;

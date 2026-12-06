@@ -244,6 +244,123 @@ data class SeedRadioResponseUi(
     val prefetchCandidates: List<SeedRadioCandidateUi>,
 )
 
+data class MornyeProviderInfo(
+    val id: String,
+    val name: String,
+    val enabled: Boolean = true,
+)
+
+data class MornyeSourcesResponse(
+    val available: Boolean = false,
+    val searchProviders: List<MornyeProviderInfo> = emptyList(),
+    val downloadSources: List<String> = emptyList(),
+)
+
+data class MornyeSearchTrack(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String? = null,
+    val durationMs: Long? = null,
+    val durationSecs: Long? = null,
+    val coverUrl: String? = null,
+    val externalUrl: String? = null,
+    val isrc: String? = null,
+    val source: String,
+    val inLibrary: Boolean = false,
+)
+
+data class MornyeSearchAlbum(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val releaseDate: String? = null,
+    val coverUrl: String? = null,
+    val externalUrl: String? = null,
+    val source: String,
+    val inLibrary: Boolean = false,
+)
+
+data class MornyeSearchPlaylist(
+    val id: String,
+    val title: String,
+    val owner: String? = null,
+    val trackCount: Int? = null,
+    val coverUrl: String? = null,
+    val externalUrl: String? = null,
+    val source: String,
+)
+
+data class MornyeSearchResponse(
+    val query: String,
+    val sources: List<String> = emptyList(),
+    val tracks: List<MornyeSearchTrack> = emptyList(),
+    val albums: List<MornyeSearchAlbum> = emptyList(),
+    val playlists: List<MornyeSearchPlaylist> = emptyList(),
+    val providerErrors: Map<String, String> = emptyMap(),
+)
+
+data class MornyeResolvedTrack(
+    val index: Int,
+    val title: String,
+    val artist: String,
+    val album: String? = null,
+    val durationMs: Long? = null,
+    val durationSecs: Long? = null,
+    val trackNumber: Int? = null,
+    val discNumber: Int? = null,
+    val coverUrl: String? = null,
+    val externalUrl: String? = null,
+    val isrc: String? = null,
+    val inLibrary: Boolean = false,
+    val matchedSongId: String? = null,
+)
+
+data class MornyeResolveResponse(
+    val title: String,
+    val kind: String,
+    val source: String,
+    val coverUrl: String? = null,
+    val trackCount: Int = 0,
+    val tracks: List<MornyeResolvedTrack> = emptyList(),
+)
+
+enum class MornyeAcquireBackend(val wireValue: String, val label: String, val subtitle: String) {
+    AUTO("auto", "Mornye Lossless Auto", "Lossless + Soulseek fallback"),
+    MORNYE("mornye", "Mornye Direct", "Lossless providers only"),
+    YOUTUBE_MUSIC("youtube_music", "YouTube Music", "Opus / M4A fast stream"),
+    SLSKD("slskd", "Soulseek", "P2P network direct"),
+}
+
+enum class MornyeAcquireQuality(val wireValue: String, val label: String, val subtitle: String) {
+    LOSSLESS("lossless", "FLAC Lossless", "16-bit / 24-bit FLAC"),
+    BEST("best", "Best Audio (Opus/M4A)", "Highest lossy / stream"),
+}
+
+data class MornyeAcquireTrackInput(
+    val title: String,
+    val artist: String,
+    val album: String? = null,
+    val durationSecs: Long? = null,
+    val externalUrl: String? = null,
+    val isrc: String? = null,
+    val inLibrary: Boolean = false,
+)
+
+data class MornyeAcquireBatchRequest(
+    val tracks: List<MornyeAcquireTrackInput>,
+    val backend: MornyeAcquireBackend = MornyeAcquireBackend.AUTO,
+    val quality: MornyeAcquireQuality = MornyeAcquireQuality.LOSSLESS,
+    val createPlaylist: Boolean = false,
+    val playlistName: String? = null,
+    val skipInLibrary: Boolean = true,
+)
+
+data class MornyeAcquireBatchResponse(
+    val jobId: String,
+    val queuedCount: Int,
+)
+
 /**
  * Lightweight OkHttp client for Soulbeet REST & WebSocket endpoints complementing `lib/client-core`:
  * auth login/logout, structured lyrics, Multi-Listener Delete Guard preview, 1-tap Acquire & Play
@@ -1527,6 +1644,107 @@ class SoulbeetApiClient(
     fun sendJamMessage(webSocket: WebSocket, message: JamClientMessage): Boolean =
         webSocket.send(message.toJson())
 
+    fun looksLikeMusicUrl(query: String): Boolean = Companion.looksLikeMusicUrl(query)
+
+    suspend fun fetchMornyeSources(config: PersistedAppConfig): Result<MornyeSourcesResponse> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val base = normalizeBaseUrl(config.serverUrl)
+                val request = Request.Builder()
+                    .url("$base/api/mornye/sources")
+                    .get()
+                    .applyAuth(config)
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IOException(extractErrorMessage(raw) ?: "Mornye sources HTTP ${response.code}")
+                    }
+                    parseMornyeSourcesResponse(raw)
+                }
+            }
+        }
+
+    suspend fun searchMornye(
+        config: PersistedAppConfig,
+        query: String,
+        sources: List<String>,
+        limit: Int = 15,
+    ): Result<MornyeSearchResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val urlBuilder = "$base/api/mornye/search".toHttpUrlOrNull()?.newBuilder()
+                ?: throw IOException("Invalid server URL")
+            urlBuilder.addQueryParameter("q", query.trim())
+            val joinedSources = sources.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+            if (joinedSources.isNotEmpty()) {
+                urlBuilder.addQueryParameter("sources", joinedSources)
+            }
+            urlBuilder.addQueryParameter("limit", limit.coerceIn(1, 50).toString())
+
+            val request = Request.Builder()
+                .url(urlBuilder.build())
+                .get()
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Mornye search HTTP ${response.code}")
+                }
+                parseMornyeSearchResponse(raw)
+            }
+        }
+    }
+
+    suspend fun resolveMornyeUrl(
+        config: PersistedAppConfig,
+        url: String,
+    ): Result<MornyeResolveResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val payload = JSONObject().put("url", url.trim()).toString()
+            val request = Request.Builder()
+                .url("$base/api/mornye/resolve")
+                .post(payload.toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Resolve link failed (HTTP ${response.code})")
+                }
+                parseMornyeResolveResponse(raw)
+            }
+        }
+    }
+
+    suspend fun acquireMornyeBatch(
+        config: PersistedAppConfig,
+        batchRequest: MornyeAcquireBatchRequest,
+    ): Result<MornyeAcquireBatchResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val payload = serializeMornyeAcquireBatchRequest(batchRequest).toString()
+            val request = Request.Builder()
+                .url("$base/api/mornye/acquire-batch")
+                .post(payload.toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Batch acquire failed (HTTP ${response.code})")
+                }
+                parseMornyeAcquireBatchResponse(raw)
+            }
+        }
+    }
+
     private fun parseCandidateReasonLabel(reasonObj: JSONObject?): String? {
         if (reasonObj == null) return null
         return when (reasonObj.optNonNullString("kind")) {
@@ -1978,10 +2196,273 @@ class SoulbeetApiClient(
                 .ifBlank { "Curated Mix" }
             return title to "Contextual Soulbeet mix"
         }
+
+        private val MORNYE_URL_HOSTS = setOf(
+            "open.spotify.com",
+            "spotify.com",
+            "www.spotify.com",
+            "spotify.link",
+            "music.apple.com",
+            "itunes.apple.com",
+            "music.youtube.com",
+            "youtu.be",
+            "tidal.com",
+            "listen.tidal.com",
+            "www.tidal.com",
+            "deezer.com",
+            "www.deezer.com",
+            "deezer.page.link",
+            "link.deezer.com",
+            "qobuz.com",
+            "www.qobuz.com",
+            "open.qobuz.com",
+            "play.qobuz.com",
+            "listenbrainz.org",
+        )
+
+        private val YOUTUBE_WEB_HOSTS = setOf(
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+        )
+
+        fun looksLikeMusicUrl(query: String): Boolean {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return false
+            val lower = trimmed.lowercase(Locale.ROOT)
+            if (lower.startsWith("spotify:")) {
+                return lower.length > "spotify:".length
+            }
+            val afterScheme = when {
+                lower.startsWith("https://") -> lower.removePrefix("https://")
+                lower.startsWith("http://") -> lower.removePrefix("http://")
+                else -> return false
+            }
+            val hostAndPort = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            val host = hostAndPort.substringAfterLast('@').substringBefore(':')
+            if (host in MORNYE_URL_HOSTS) return true
+            return host in YOUTUBE_WEB_HOSTS && (
+                afterScheme.contains("/playlist") ||
+                    afterScheme.contains("list=") ||
+                    afterScheme.contains("/watch")
+                )
+        }
+
+        fun mornyeSourceDisplayName(source: String): String = when (source.trim().lowercase(Locale.ROOT)) {
+            "spotify", "spotify-web", "spotify_web" -> "Spotify"
+            "apple_music", "apple-music", "apple" -> "Apple Music"
+            "youtube_music", "youtube-music", "ytmusic-spotiflac", "yt_music", "ytmusic", "youtube" -> "YT Music"
+            "deezer", "deezer-web" -> "Deezer"
+            "tidal", "tidal-web", "tidal_web" -> "Tidal"
+            "qobuz", "qobuz-web", "qobuz_web" -> "Qobuz"
+            "listenbrainz" -> "ListenBrainz"
+            "musicbrainz" -> "MusicBrainz"
+            else -> source.trim()
+        }
+
+        internal fun parseMornyeSourcesResponse(raw: String): MornyeSourcesResponse {
+            val obj = JSONObject(raw)
+            val providersArr = obj.optJSONArray("search_providers") ?: JSONArray()
+            val providers = buildList {
+                for (i in 0 until providersArr.length()) {
+                    val p = providersArr.optJSONObject(i) ?: continue
+                    val id = p.optNonNullString("id") ?: continue
+                    val name = p.optNonNullString("name") ?: mornyeSourceDisplayName(id)
+                    add(
+                        MornyeProviderInfo(
+                            id = id,
+                            name = name,
+                            enabled = p.optBoolean("enabled", true),
+                        ),
+                    )
+                }
+            }
+            val dlArr = obj.optJSONArray("download_sources") ?: JSONArray()
+            val downloadSources = buildList {
+                for (i in 0 until dlArr.length()) {
+                    if (!dlArr.isNull(i)) {
+                        dlArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                }
+            }
+            return MornyeSourcesResponse(
+                available = obj.optBoolean("available", false),
+                searchProviders = providers,
+                downloadSources = downloadSources,
+            )
+        }
+
+        internal fun parseMornyeSearchResponse(raw: String): MornyeSearchResponse {
+            val obj = JSONObject(raw)
+            val sourcesArr = obj.optJSONArray("sources") ?: JSONArray()
+            val sources = buildList {
+                for (i in 0 until sourcesArr.length()) {
+                    if (!sourcesArr.isNull(i)) {
+                        sourcesArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                }
+            }
+            val tracksArr = obj.optJSONArray("tracks") ?: JSONArray()
+            val tracks = buildList {
+                for (i in 0 until tracksArr.length()) {
+                    val t = tracksArr.optJSONObject(i) ?: continue
+                    val durationMs = t.optNullableLong("duration_ms")
+                    val durationSecs = t.optNullableLong("duration_s") ?: durationMs?.div(1000L)
+                    add(
+                        MornyeSearchTrack(
+                            id = t.optNonNullString("id").orEmpty(),
+                            title = t.optNonNullString("title").orEmpty(),
+                            artist = t.optNonNullString("artist").orEmpty(),
+                            album = t.optNonNullString("album"),
+                            durationMs = durationMs,
+                            durationSecs = durationSecs,
+                            coverUrl = t.optNonNullString("cover_url"),
+                            externalUrl = t.optNonNullString("external_url"),
+                            isrc = t.optNonNullString("isrc"),
+                            source = t.optNonNullString("source").orEmpty(),
+                            inLibrary = t.optBoolean("in_library", false),
+                        ),
+                    )
+                }
+            }
+            val albumsArr = obj.optJSONArray("albums") ?: JSONArray()
+            val albums = buildList {
+                for (i in 0 until albumsArr.length()) {
+                    val a = albumsArr.optJSONObject(i) ?: continue
+                    add(
+                        MornyeSearchAlbum(
+                            id = a.optNonNullString("id").orEmpty(),
+                            title = a.optNonNullString("title").orEmpty(),
+                            artist = a.optNonNullString("artist").orEmpty(),
+                            releaseDate = a.optNonNullString("release_date"),
+                            coverUrl = a.optNonNullString("cover_url"),
+                            externalUrl = a.optNonNullString("external_url"),
+                            source = a.optNonNullString("source").orEmpty(),
+                            inLibrary = a.optBoolean("in_library", false),
+                        ),
+                    )
+                }
+            }
+            val playlistsArr = obj.optJSONArray("playlists") ?: JSONArray()
+            val playlists = buildList {
+                for (i in 0 until playlistsArr.length()) {
+                    val p = playlistsArr.optJSONObject(i) ?: continue
+                    add(
+                        MornyeSearchPlaylist(
+                            id = p.optNonNullString("id").orEmpty(),
+                            title = p.optNonNullString("title").orEmpty(),
+                            owner = p.optNonNullString("owner"),
+                            trackCount = p.optNullableInt("track_count"),
+                            coverUrl = p.optNonNullString("cover_url"),
+                            externalUrl = p.optNonNullString("external_url"),
+                            source = p.optNonNullString("source").orEmpty(),
+                        ),
+                    )
+                }
+            }
+            val errorsObj = obj.optJSONObject("provider_errors")
+            val providerErrors = buildMap {
+                if (errorsObj != null) {
+                    val keys = errorsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        errorsObj.optNonNullString(k)?.let { put(k, it) }
+                    }
+                }
+            }
+            return MornyeSearchResponse(
+                query = obj.optNonNullString("query").orEmpty(),
+                sources = sources,
+                tracks = tracks,
+                albums = albums,
+                playlists = playlists,
+                providerErrors = providerErrors,
+            )
+        }
+
+        internal fun parseMornyeResolveResponse(raw: String): MornyeResolveResponse {
+            val obj = JSONObject(raw)
+            val tracksArr = obj.optJSONArray("tracks") ?: JSONArray()
+            val tracks = buildList {
+                for (i in 0 until tracksArr.length()) {
+                    val t = tracksArr.optJSONObject(i) ?: continue
+                    val durationMs = t.optNullableLong("duration_ms")
+                    val durationSecs = t.optNullableLong("duration_s") ?: durationMs?.div(1000L)
+                    add(
+                        MornyeResolvedTrack(
+                            index = t.optInt("index", i),
+                            title = t.optNonNullString("title").orEmpty(),
+                            artist = t.optNonNullString("artist").orEmpty(),
+                            album = t.optNonNullString("album"),
+                            durationMs = durationMs,
+                            durationSecs = durationSecs,
+                            trackNumber = t.optNullableInt("track_number"),
+                            discNumber = t.optNullableInt("disc_number"),
+                            coverUrl = t.optNonNullString("cover_url"),
+                            externalUrl = t.optNonNullString("external_url"),
+                            isrc = t.optNonNullString("isrc"),
+                            inLibrary = t.optBoolean("in_library", false),
+                            matchedSongId = t.optNonNullString("matched_song_id"),
+                        ),
+                    )
+                }
+            }
+            return MornyeResolveResponse(
+                title = obj.optNonNullString("title").orEmpty(),
+                kind = obj.optNonNullString("kind") ?: "playlist",
+                source = obj.optNonNullString("source").orEmpty(),
+                coverUrl = obj.optNonNullString("cover_url"),
+                trackCount = obj.optInt("track_count", tracks.size),
+                tracks = tracks,
+            )
+        }
+
+        internal fun serializeMornyeAcquireBatchRequest(req: MornyeAcquireBatchRequest): JSONObject {
+            val tracksArr = JSONArray()
+            for (t in req.tracks) {
+                val trackObj = JSONObject()
+                    .put("title", t.title)
+                    .put("artist", t.artist)
+                    .put("in_library", t.inLibrary)
+                t.album?.takeIf { it.isNotBlank() }?.let { trackObj.put("album", it) }
+                t.durationSecs?.takeIf { it > 0L }?.let { trackObj.put("duration_s", it) }
+                t.externalUrl?.takeIf { it.isNotBlank() }?.let { trackObj.put("external_url", it) }
+                t.isrc?.takeIf { it.isNotBlank() }?.let { trackObj.put("isrc", it) }
+                tracksArr.put(trackObj)
+            }
+            val body = JSONObject()
+                .put("tracks", tracksArr)
+                .put("backend", req.backend.wireValue)
+                .put("quality", req.quality.wireValue)
+                .put("create_playlist", req.createPlaylist)
+                .put("skip_in_library", req.skipInLibrary)
+            req.playlistName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                body.put("playlist_name", it)
+            }
+            return body
+        }
+
+        internal fun parseMornyeAcquireBatchResponse(raw: String): MornyeAcquireBatchResponse {
+            val obj = JSONObject(raw)
+            return MornyeAcquireBatchResponse(
+                jobId = obj.optNonNullString("job_id").orEmpty(),
+                queuedCount = obj.optInt("queued_count", 0),
+            )
+        }
     }
 }
 
 internal fun JSONObject.optNonNullString(key: String): String? {
     if (!has(key) || isNull(key)) return null
     return optString(key).trim().takeIf { it.isNotEmpty() }
+}
+
+internal fun JSONObject.optNullableLong(key: String): Long? {
+    if (!has(key) || isNull(key)) return null
+    return optLong(key)
+}
+
+internal fun JSONObject.optNullableInt(key: String): Int? {
+    if (!has(key) || isNull(key)) return null
+    return optInt(key)
 }

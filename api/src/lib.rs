@@ -30,6 +30,8 @@ pub mod login_limiter;
 pub mod mcp;
 pub mod models;
 #[cfg(feature = "server")]
+pub mod mornye;
+#[cfg(feature = "server")]
 pub mod navidrome_proxy;
 #[cfg(feature = "server")]
 pub mod oauth;

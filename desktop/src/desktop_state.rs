@@ -318,6 +318,8 @@ pub struct DesktopConfig {
     pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub cover_art_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub mornye_providers: Option<Vec<String>>,
 }
 
 fn default_device_id() -> String {
@@ -359,6 +361,7 @@ impl Default for DesktopConfig {
             db_path: None,
             cache_dir: None,
             cover_art_dir: None,
+            mornye_providers: None,
         }
     }
 }
@@ -3298,6 +3301,53 @@ impl DesktopStudio {
         self.config.write().oled_mode = enabled;
         let _ = self.config.peek().save_to_disk();
         self.push_mini_snapshot(player);
+    }
+
+    pub fn saved_mornye_providers(&self) -> Option<Vec<String>> {
+        self.config.peek().mornye_providers.clone()
+    }
+
+    pub fn set_mornye_providers(&mut self, providers: Vec<String>) {
+        self.config.write().mornye_providers = Some(providers);
+        let _ = self.config.peek().save_to_disk();
+    }
+
+    pub fn mornye_endpoint_context(
+        &self,
+    ) -> Result<(String, Option<SoulbeetAuth>, reqwest::Client), String> {
+        let cfg = self.config.peek().clone();
+        if cfg.offline_only {
+            return Err("Disable Offline Only mode to use Mornye search.".to_string());
+        }
+        let base = cfg
+            .soulbeet_base_url
+            .clone()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| "Connect a Soulbeet server in Settings first.".to_string())?;
+        Ok((base, cfg.soulbeet_auth(), self.http_client()))
+    }
+
+    /// Ensures the live `/api/downloads/updates` supervisor is running and syncs `transfers_snapshot`.
+    pub async fn refresh_transfers_after_batch(&mut self, player: PlayerContext) {
+        let Some(core) = self.core.peek().clone() else {
+            return;
+        };
+        if core.is_offline_only() {
+            return;
+        }
+        if !self
+            .transfers_supervisor_running
+            .peek()
+            .load(Ordering::SeqCst)
+        {
+            self.start_supervised_transfers(core, player);
+        } else {
+            let snap = core.transfers_client().snapshot().await;
+            if *self.transfers_snapshot.peek() != snap {
+                self.transfers_snapshot.set(snap);
+            }
+        }
     }
 
     // --- Offline-First Outbox Curation Actions ---
