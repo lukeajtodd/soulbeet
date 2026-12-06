@@ -4,14 +4,27 @@
 //! direct Token / OpenSubsonic Navidrome setup, verifying credentials live before
 //! writing `config.json` (with `0o600` permissions on Unix).
 
+use std::sync::Arc;
+
 use client_core::models::NavidromeCredentials;
 use dioxus::prelude::*;
-use ui::{use_player, IconCheck, IconLoader, IconMusic, Logo, SelectOption, StudioSelect};
+use tokio::sync::Notify;
+use ui::{
+    use_player, IconCheck, IconLoader, IconMusic, IconShieldCheck, IconX, Logo, SelectOption,
+    StudioSelect,
+};
 
 use crate::desktop_state::{
     login_with_password, normalize_auth_token, use_desktop_studio, verify_desktop_config,
     DesktopAuthKind,
 };
+use crate::oidc::{fetch_auth_options, sign_in_with_oidc};
+
+const DEFAULT_SOULBEET_URL: &str = match option_env!("DEFAULT_SERVER_URL") {
+    Some(url) => url,
+    None => "",
+};
+const DEFAULT_SSO_PROVIDER: &str = "Pocket ID";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupMode {
@@ -24,7 +37,13 @@ pub fn SetupView() -> Element {
     let mut studio = use_desktop_studio();
     let player = use_player();
     let initial = studio.config.read().clone();
-    let init_sb_url = initial.soulbeet_base_url.clone().unwrap_or_default();
+    let init_sb_url = initial
+        .soulbeet_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_SOULBEET_URL.trim().to_string());
     let init_auth_tok = initial.auth_token.clone().unwrap_or_default();
     let init_auth_kind = initial.auth_kind;
     let init_nav_url = initial
@@ -59,7 +78,37 @@ pub fn SetupView() -> Element {
     let mut nav_token = use_signal(move || init_nav_token);
     let mut nav_salt = use_signal(move || init_nav_salt);
     let mut verifying = use_signal(|| false);
+    let mut oidc_waiting = use_signal(|| false);
+    let mut oidc_cancel = use_signal(|| None::<Arc<Notify>>);
     let mut form_error = use_signal(|| None::<String>);
+
+    use_drop(move || {
+        if let Some(notify) = oidc_cancel.peek().as_ref() {
+            notify.notify_waiters();
+        }
+    });
+
+    let auth_options_res = use_resource(move || {
+        let url = soulbeet_url().trim().trim_end_matches('/').to_string();
+        async move {
+            if url.is_empty() {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            fetch_auth_options(&url).await.ok()
+        }
+    });
+
+    let sso_provider_label: Option<String> = match &*auth_options_res.read() {
+        Some(Some(opts)) => opts
+            .sso_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        Some(None) | None => Some(DEFAULT_SSO_PROVIDER.to_string()),
+    };
+    let busy = verifying() || oidc_waiting();
 
     let core_err = studio.core_error.read().clone();
 
@@ -83,10 +132,11 @@ pub fn SetupView() -> Element {
                 div { class: "inline-flex items-center gap-1 p-1 rounded-[10px] bg-beet-surface-low border border-beet-border-subtle",
                     button {
                         r#type: "button",
+                        disabled: busy,
                         class: if mode() == SetupMode::PasswordLogin {
-                            "h-8 px-3.5 rounded-[7px] bg-beet-surface-high border border-beet-border-default text-beet-text-primary text-[13px] font-semibold cursor-pointer"
+                            "h-8 px-3.5 rounded-[7px] bg-beet-surface-high border border-beet-border-default text-beet-text-primary text-[13px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         } else {
-                            "h-8 px-3.5 rounded-[7px] border border-transparent text-beet-text-secondary hover:text-beet-text-primary text-[13px] font-medium cursor-pointer"
+                            "h-8 px-3.5 rounded-[7px] border border-transparent text-beet-text-secondary hover:text-beet-text-primary text-[13px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         },
                         onclick: move |_| {
                             form_error.set(None);
@@ -96,10 +146,11 @@ pub fn SetupView() -> Element {
                     }
                     button {
                         r#type: "button",
+                        disabled: busy,
                         class: if mode() == SetupMode::TokenOrNavidrome {
-                            "h-8 px-3.5 rounded-[7px] bg-beet-surface-high border border-beet-border-default text-beet-text-primary text-[13px] font-semibold cursor-pointer"
+                            "h-8 px-3.5 rounded-[7px] bg-beet-surface-high border border-beet-border-default text-beet-text-primary text-[13px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         } else {
-                            "h-8 px-3.5 rounded-[7px] border border-transparent text-beet-text-secondary hover:text-beet-text-primary text-[13px] font-medium cursor-pointer"
+                            "h-8 px-3.5 rounded-[7px] border border-transparent text-beet-text-secondary hover:text-beet-text-primary text-[13px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         },
                         onclick: move |_| {
                             form_error.set(None);
@@ -129,6 +180,89 @@ pub fn SetupView() -> Element {
                     }
 
                     if mode() == SetupMode::PasswordLogin {
+                        if let Some(provider_name) = sso_provider_label.clone() {
+                            div { class: "pt-1 space-y-2.5",
+                                button {
+                                    r#type: "button",
+                                    disabled: busy || soulbeet_url().trim().is_empty(),
+                                    class: "w-full inline-flex items-center justify-center gap-2.5 h-11 px-5 rounded-[10px] bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none cursor-pointer transition-[filter]",
+                                    onclick: move |_| {
+                                        if verifying() || oidc_waiting() {
+                                            return;
+                                        }
+                                        let sb_url = soulbeet_url().trim().trim_end_matches('/').to_string();
+                                        if sb_url.is_empty() {
+                                            form_error.set(Some("Enter your Soulbeet server URL first.".to_string()));
+                                            return;
+                                        }
+                                        let notify = Arc::new(Notify::new());
+                                        oidc_cancel.set(Some(notify.clone()));
+                                        form_error.set(None);
+                                        oidc_waiting.set(true);
+
+                                        spawn(async move {
+                                            let res = sign_in_with_oidc(&sb_url, Some(notify)).await;
+                                            match res {
+                                                Ok(exchange) => {
+                                                    match studio
+                                                        .sign_in_with_bearer_token(&sb_url, &exchange.token, player)
+                                                        .await
+                                                    {
+                                                        Ok(()) => {
+                                                            oidc_waiting.set(false);
+                                                            oidc_cancel.set(None);
+                                                        }
+                                                        Err(err) => {
+                                                            form_error.set(Some(err));
+                                                            oidc_waiting.set(false);
+                                                            oidc_cancel.set(None);
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    form_error.set(Some(err));
+                                                    oidc_waiting.set(false);
+                                                    oidc_cancel.set(None);
+                                                }
+                                            }
+                                        });
+                                    },
+                                    if oidc_waiting() {
+                                        IconLoader { size: 16 }
+                                        span { "Waiting for browser sign-in…" }
+                                    } else {
+                                        IconShieldCheck { size: 17 }
+                                        span { "Sign in with {provider_name}" }
+                                    }
+                                }
+
+                                if oidc_waiting() {
+                                    div { class: "flex items-center justify-between gap-3 px-3 py-2 rounded-[8px] bg-beet-surface-low border border-beet-border-default text-[12px] text-beet-text-secondary",
+                                        span { "Complete sign-in in your browser tab. Waiting for callback…" }
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[12px] font-medium text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high cursor-pointer",
+                                            onclick: move |_| {
+                                                if let Some(notify) = oidc_cancel.peek().as_ref() {
+                                                    notify.notify_waiters();
+                                                }
+                                            },
+                                            IconX { size: 13 }
+                                            span { "Cancel" }
+                                        }
+                                    }
+                                }
+
+                                div { class: "flex items-center gap-3 py-1",
+                                    div { class: "flex-1 h-px bg-beet-border-subtle" }
+                                    span { class: "text-[11px] uppercase tracking-wider text-beet-text-tertiary",
+                                        "or sign in with password"
+                                    }
+                                    div { class: "flex-1 h-px bg-beet-border-subtle" }
+                                }
+                            }
+                        }
+
                         div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2.5",
                             label { class: "block space-y-1",
                                 span { class: "text-[12px] text-beet-text-secondary", "Username" }
@@ -262,10 +396,10 @@ pub fn SetupView() -> Element {
                     }
                     button {
                         r#type: "button",
-                        disabled: verifying(),
+                        disabled: busy,
                         class: "inline-flex items-center gap-2 h-10 px-5 rounded-full bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none cursor-pointer transition-[filter]",
                         onclick: move |_| {
-                            if verifying() {
+                            if verifying() || oidc_waiting() {
                                 return;
                             }
                             let current_mode = mode();

@@ -136,6 +136,24 @@ impl Start {
             None => format!("{}{OIDC_LOGIN_PATH}?{MOVED_QUERY}", self.callback),
         }
     }
+
+    /// The same native sign-in started at the callback's address.
+    pub(super) fn native_login_url(
+        &self,
+        redirect_uri: &str,
+        code_challenge: &str,
+        client_state: &str,
+    ) -> String {
+        let mut url = url::Url::parse(&format!("{}{OIDC_LOGIN_PATH}", self.callback))
+            .expect("BaseUrl + OIDC_LOGIN_PATH is a valid URL");
+        url.query_pairs_mut()
+            .append_pair("moved", "true")
+            .append_pair("client_redirect_uri", redirect_uri)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("client_state", client_state);
+        url.to_string()
+    }
 }
 
 /// What a flow was started for.
@@ -146,17 +164,68 @@ pub(super) enum Purpose {
     /// Link the identity to this account, which started the flow from a
     /// session and must still be signed in when the flow ends
     Link { user_id: String },
+    /// Sign in for a native client via a single-use PKCE handoff code
+    NativeClient {
+        redirect_uri: String,
+        code_challenge: String,
+        client_state: String,
+    },
+}
+
+/// Validates a native client redirect URI to prevent open redirects.
+/// Accepts only `soulbeet://auth/callback` or loopback HTTP
+/// (`http://127.0.0.1:<port>/...` with explicit port `1..=65535`, no userinfo,
+/// and no fragment).
+pub(super) fn validate_native_redirect_uri(uri: &str) -> Result<String, &'static str> {
+    if uri == "soulbeet://auth/callback" {
+        return Ok(uri.to_string());
+    }
+    if uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("redirect_uri contains invalid whitespace or control characters");
+    }
+    if uri.contains('#') {
+        return Err("redirect_uri must not contain a fragment");
+    }
+    let Some(after_host) = uri.strip_prefix("http://127.0.0.1:") else {
+        return Err("redirect_uri must be soulbeet://auth/callback or http://127.0.0.1:<port>/...");
+    };
+    let Some(slash_idx) = after_host.find('/') else {
+        return Err("redirect_uri must include a path starting with '/'");
+    };
+    let port_str = &after_host[..slash_idx];
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("redirect_uri must include a valid numeric port");
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "redirect_uri port must be between 1 and 65535")?;
+    if port == 0 {
+        return Err("redirect_uri port must be between 1 and 65535");
+    }
+
+    let url = url::Url::parse(uri).map_err(|_| "redirect_uri is not a valid URL")?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url[url::Position::BeforeUsername..url::Position::BeforeHost].contains('@')
+        || url.host_str() != Some("127.0.0.1")
+        || url.port_or_known_default() != Some(port)
+        || url.fragment().is_some()
+    {
+        return Err("redirect_uri is not an allowed loopback callback URL");
+    }
+    Ok(uri.to_string())
 }
 
 /// 256 random bits, base64url: a state, nonce or PKCE verifier (RFC 7636
 /// wants 43 to 128 characters; this is 43).
-fn random_token() -> String {
+pub(super) fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::fill(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn pkce_challenge(verifier: &str) -> String {
+pub(super) fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
@@ -745,5 +814,55 @@ mod tests {
         let strict = Start::for_request_with_proxy(None, None, &h, &uri, false, false).unwrap();
         assert_eq!(strict.callback.to_string(), "http://192.168.1.5:9765");
         assert!(!strict.session.secure());
+    }
+
+    #[test]
+    fn validate_native_redirect_uri_accepts_only_custom_scheme_and_loopback() {
+        for valid in [
+            "soulbeet://auth/callback",
+            "http://127.0.0.1:8080/callback",
+            "http://127.0.0.1:43210/auth/done",
+            "http://127.0.0.1:1/",
+            "http://127.0.0.1:80/callback",
+            "http://127.0.0.1:65535/callback?extra=1",
+        ] {
+            assert_eq!(
+                validate_native_redirect_uri(valid).as_deref(),
+                Ok(valid),
+                "expected valid: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "soulbeet://auth/callback/",
+            "soulbeet://auth/callback?x=1",
+            "soulbeet://auth/callback#frag",
+            "soulbeet://other/callback",
+            "SOULBEET://auth/callback",
+            "https://127.0.0.1:8080/callback",
+            "http://localhost:8080/callback",
+            "http://[::1]:8080/callback",
+            "http://127.0.0.2:8080/callback",
+            "http://2130706433:8080/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:/callback",
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:65536/callback",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080?x=/callback",
+            "http://user@127.0.0.1:8080/callback",
+            "http://127.0.0.1:8080\\@evil.com/callback",
+            "http://127.0.0.1:8080/callback#frag",
+            "http://127.0.0.1:8080/callback#",
+            "https://evil.example.com/callback",
+            "javascript:alert(1)",
+            " http://127.0.0.1:8080/callback",
+        ] {
+            assert!(
+                validate_native_redirect_uri(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
+        }
     }
 }

@@ -116,6 +116,8 @@ fun SearchScreen(
     onStarTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
     onShareTrack: (FfiTrack) -> Unit,
+    onStartTrackRadio: (FfiTrack) -> Unit = {},
+    onAddToJam: (FfiTrack) -> Unit = {},
     onOpenAlbum: (FfiAlbum) -> Unit,
     onOpenArtist: (FfiArtist) -> Unit,
     onOpenPlaylist: (FfiPlaylist) -> Unit,
@@ -458,6 +460,8 @@ fun SearchScreen(
                                 onClick = { onPlayTrack(track) },
                                 onStarClick = { onStarTrack(track) },
                                 onAddToPlaylistClick = { onAddToPlaylist(track) },
+                                onStartRadioClick = { onStartTrackRadio(track) },
+                                onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                                 onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                             )
                         }

@@ -8,9 +8,10 @@
 //! Axum returns `400 Bad Request` (or `426 Upgrade Required` if `OnUpgrade` is
 //! unavailable) silently and nothing appears in `docker logs`.
 //!
-//! This middleware watches `/api/ws/connect` and `/api/downloads/updates` for
-//! upgrade rejections and logs a concise, rate-limited warning naming the
-//! missing or malformed headers so admins can pinpoint reverse proxy issues.
+//! This middleware watches `/api/ws/connect`, `/api/downloads/updates`, and
+//! `/api/ws/jam/{room_id}` for upgrade rejections and logs a concise,
+//! rate-limited warning naming the missing or malformed headers so admins can
+//! pinpoint reverse proxy issues.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -24,6 +25,8 @@ use tracing::warn;
 
 const WS_CONNECT_PATH: &str = "/api/ws/connect";
 const WS_DOWNLOADS_PATH: &str = "/api/downloads/updates";
+const WS_JAM_PREFIX: &str = "/api/ws/jam/";
+const WS_JAM_DIAG_PATH: &str = "/api/ws/jam/{room_id}";
 const WARN_COOLDOWN: Duration = Duration::from_secs(30);
 
 static LAST_WARNED: LazyLock<Mutex<HashMap<&'static str, (Instant, u64)>>> =
@@ -49,9 +52,13 @@ pub(crate) struct WsRequestDiag {
 }
 
 fn ws_endpoint(path: &str) -> Option<&'static str> {
-    match path.trim_end_matches('/') {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed {
         WS_CONNECT_PATH => Some(WS_CONNECT_PATH),
         WS_DOWNLOADS_PATH => Some(WS_DOWNLOADS_PATH),
+        _ if trimmed.starts_with(WS_JAM_PREFIX) && trimmed.len() > WS_JAM_PREFIX.len() => {
+            Some(WS_JAM_DIAG_PATH)
+        }
         _ => None,
     }
 }
@@ -412,6 +419,29 @@ mod tests {
         assert!(diagnose_ws_rejection(&diag, StatusCode::UNAUTHORIZED).is_none());
         assert!(diagnose_ws_rejection(&diag, StatusCode::FORBIDDEN).is_none());
         assert!(diagnose_ws_rejection(&diag, StatusCode::INTERNAL_SERVER_ERROR).is_none());
+    }
+
+    #[test]
+    fn inspects_jam_websocket_paths() {
+        let headers = HeaderMap::new();
+        let diag = inspect_request(
+            "/api/ws/jam/room-123",
+            &Method::GET,
+            Version::HTTP_11,
+            &headers,
+            true,
+        )
+        .expect("jam ws path should be inspected");
+        assert_eq!(diag.path, WS_JAM_DIAG_PATH);
+
+        assert!(inspect_request(
+            "/api/ws/jam/",
+            &Method::GET,
+            Version::HTTP_11,
+            &headers,
+            true
+        )
+        .is_none());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use shared::client::{ConnectDevice, DevicePlatform};
 
 use crate::{
     format_duration, use_player, IconCar, IconCheck, IconChevronDown, IconHeart, IconInfo,
-    IconLaptop, IconListMusic, IconLoader, IconMic2, IconMonitor, IconMusic, IconPause,
+    IconLaptop, IconListMusic, IconListPlus, IconLoader, IconMic2, IconMonitor, IconMusic, IconPause,
     IconPictureInPicture2, IconPlay, IconRadio, IconRepeat, IconRepeatOne, IconShare2, IconShuffle,
     IconSkipBack, IconSkipForward, IconSmartphone, IconSparkles, IconStar, IconThumbsDown,
     IconTrash2, IconVolume1, IconVolume2, IconVolumeX, PlayerTrack, RepeatMode,
@@ -500,6 +500,7 @@ pub fn StudioPlayerBar(
     on_rate: EventHandler<(PlayerTrack, u8)>,
     on_start_radio: EventHandler<PlayerTrack>,
     #[props(default)] on_share: Option<EventHandler<PlayerTrack>>,
+    #[props(default)] on_add_to_jam: Option<EventHandler<PlayerTrack>>,
     #[props(default)] on_claim_active_device: Option<EventHandler<()>>,
     #[props(default)] on_transfer_to_device: Option<EventHandler<String>>,
     #[props(default)] mini_player_open: bool,
@@ -946,6 +947,23 @@ pub fn StudioPlayerBar(
                                                 class: "hidden xl:inline-flex w-8 h-8 rounded-[8px] items-center justify-center text-beet-text-tertiary hover:text-beet-leaf-text hover:bg-beet-surface-high cursor-pointer transition-colors",
                                                 onclick: move |_| share_cb.call(track_share.clone()),
                                                 IconShare2 { size: 15 }
+                                            }
+                                        }
+                                    }
+                                    if !track.id.is_empty() {
+                                        if let Some(jam_cb) = on_add_to_jam {
+                                            {
+                                                let track_jam = track.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        title: "Add to Jam queue",
+                                                        aria_label: "Add to Jam queue",
+                                                        class: "hidden xl:inline-flex w-8 h-8 rounded-[8px] items-center justify-center text-beet-text-tertiary hover:text-beet-leaf-text hover:bg-beet-surface-high cursor-pointer transition-colors",
+                                                        onclick: move |_| jam_cb.call(track_jam.clone()),
+                                                        IconListPlus { size: 15 }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

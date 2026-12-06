@@ -205,6 +205,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
     };
 
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
     let deleted_songs = studio.deleted_song_ids.read().clone();
 
     let display_tracks: Vec<PlayerTrack> = tracks
@@ -479,6 +480,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                         let t_share = track.clone();
                                         let t_inspect = track.clone();
                                         let t_drop = track.clone();
+                                        let t_jam = track.clone();
                                         let on_drop_library = (!offline_only).then(|| {
                                             EventHandler::new(move |()| {
                                                 studio.drop_track(auth, player, t_drop.clone());
@@ -617,6 +619,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                                         vec![t_pl.id.clone()],
                                                     );
                                                 },
+                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                 on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                                 on_album_click: move |album| studio.navigate_to_album(nav, album),
                                                 on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
@@ -794,6 +797,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
     });
 
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
     let deleted_songs = studio.deleted_song_ids.read().clone();
     let display_tracks: Vec<PlayerTrack> = tracks
         .read()
@@ -1255,6 +1259,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                     let t_share = track.clone();
                                     let t_inspect = track.clone();
                                     let t_drop = track.clone();
+                                    let t_jam = track.clone();
                                     let on_drop_library = (!offline_only).then(|| {
                                         EventHandler::new(move |()| {
                                             studio.drop_track(auth, player, t_drop.clone());
@@ -1293,6 +1298,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                             on_add_to_playlist: move |_| {
                                                 studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                             },
+                                            on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                             on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                             on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
                                             on_rate: move |r| studio.rate_track(auth, player, t_rate.clone(), r),

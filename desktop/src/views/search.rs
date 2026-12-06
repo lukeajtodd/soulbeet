@@ -110,6 +110,7 @@ pub fn SearchView() -> Element {
     let mut studio = use_desktop_studio();
     let player = use_player();
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
 
     let mut query = use_signal(move || studio.search_seed_query.peek().clone());
     let mut active_filter = use_signal(|| SearchFilter::All);
@@ -918,6 +919,7 @@ pub fn SearchView() -> Element {
                                                             let t_drop = track.clone();
                                                             let t_share = track.clone();
                                                             let t_inspect = track.clone();
+                                                            let t_jam = track.clone();
                                                             let row_playing = current_id.as_deref()
                                                                 == Some(track.id.as_str())
                                                                 && is_playing;
@@ -954,6 +956,7 @@ pub fn SearchView() -> Element {
                                                                     on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                     on_share: move |_| studio.open_share_track(&t_share),
                                                                     on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                    on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                 }
                                                             }
                                                         }
@@ -1482,6 +1485,7 @@ fn LocalArtistDetailPanel(
 ) -> Element {
     let mut studio = use_desktop_studio();
     let player = use_player();
+    let in_jam = studio.jam_room.read().is_some();
     let art_url = desktop_cover_art_url(cover_art_id.as_deref());
     let album_label = if albums.len() == 1 {
         "1 ALBUM".to_string()
@@ -1616,6 +1620,7 @@ fn LocalArtistDetailPanel(
                                 let t_drop = track.clone();
                                 let t_share = track.clone();
                                 let t_inspect = track.clone();
+                                let t_jam = track.clone();
                                 let row_playing = current_id.as_deref()
                                     == Some(track.id.as_str())
                                     && is_playing;
@@ -1654,6 +1659,7 @@ fn LocalArtistDetailPanel(
                                         on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                         on_share: move |_| studio.open_share_track(&t_share),
                                         on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                        on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                     }
                                 }
                             }

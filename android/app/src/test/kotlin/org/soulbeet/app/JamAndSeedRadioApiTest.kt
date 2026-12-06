@@ -1,0 +1,235 @@
+package org.soulbeet.app
+
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.soulbeet.app.data.JamClientMessage
+import org.soulbeet.app.data.JamPlaybackAction
+import org.soulbeet.app.data.JamQueueItemInputUi
+import org.soulbeet.app.data.JamRole
+import org.soulbeet.app.data.JamServerEvent
+import org.soulbeet.app.data.PersistedAppConfig
+import org.soulbeet.app.data.SoulbeetApiClient
+import org.soulbeet.app.data.StoredAuthKind
+import java.util.concurrent.atomic.AtomicReference
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], manifest = Config.NONE)
+class JamAndSeedRadioApiTest {
+
+    private val testCfg = PersistedAppConfig(
+        serverUrl = "https://music.example.com",
+        authKind = StoredAuthKind.BEARER,
+        authToken = "test-jwt-token",
+        username = "todd",
+    )
+
+    private fun fakeClient(
+        responseJson: String,
+        capturedRequest: AtomicReference<Request>,
+        capturedBody: AtomicReference<String>,
+    ): SoulbeetApiClient {
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                capturedRequest.set(req)
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                capturedBody.set(buf.readUtf8())
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(responseJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            .build()
+        return SoulbeetApiClient(httpClient = okHttp)
+    }
+
+    @Test
+    fun startSeedRadioWrapsReqAndParsesOwnedAndPrefetchTracks() = runBlocking {
+        val capturedRequest = AtomicReference<Request>()
+        val capturedBody = AtomicReference<String>()
+        val responseJson = """
+            {
+              "radio_id": "rad-1",
+              "seed_label": "Kavinsky — Nightcall",
+              "owned_tracks": [
+                {
+                  "song_id": "s1",
+                  "title": "Nightcall",
+                  "artist": "Kavinsky",
+                  "album": "OutRun",
+                  "duration": 258,
+                  "rating": 5,
+                  "starred": true,
+                  "reason": {"kind": "radio_seed", "seed_artist": "Kavinsky"}
+                }
+              ],
+              "prefetch_candidates": [
+                {
+                  "artist": "College",
+                  "track": "A Real Hero",
+                  "album": "Drive",
+                  "mbid": "mbid-hero",
+                  "score": 0.9,
+                  "signals": ["similar_artist"],
+                  "source": "labs",
+                  "artist_mbid": "ar-mbid",
+                  "reason": {"kind": "similar_artist", "seed_artist": "Kavinsky", "artist": "College"}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = fakeClient(responseJson, capturedRequest, capturedBody)
+        val res = client.startSeedRadio(
+            config = testCfg,
+            seedSongId = "s1",
+            seedArtist = "Kavinsky",
+            seedTrack = "Nightcall",
+            limit = 25,
+        ).getOrThrow()
+
+        val req = capturedRequest.get()
+        assertNotNull(req)
+        assertEquals("POST", req.method)
+        assertEquals("/api/radio/start", req.url.encodedPath)
+        assertEquals("Bearer test-jwt-token", req.header("Authorization"))
+
+        val envelope = JSONObject(capturedBody.get())
+        val inner = envelope.getJSONObject("req")
+        assertEquals("s1", inner.getString("seed_song_id"))
+        assertEquals("Kavinsky", inner.getString("seed_artist"))
+        assertEquals("Nightcall", inner.getString("seed_track"))
+        assertEquals(25, inner.getInt("limit"))
+
+        assertEquals("rad-1", res.radioId)
+        assertEquals("Kavinsky — Nightcall", res.seedLabel)
+        assertEquals(1, res.ownedTracks.size)
+        assertEquals(258L, res.ownedTracks[0].durationSecs)
+        assertEquals(5, res.ownedTracks[0].rating)
+        assertTrue(res.ownedTracks[0].starred)
+        assertEquals("Radio seed", res.ownedTracks[0].reasonLabel)
+        assertEquals(1, res.prefetchCandidates.size)
+        assertEquals("College", res.prefetchCandidates[0].artist)
+        assertEquals("A Real Hero", res.prefetchCandidates[0].track)
+        assertEquals("Similar to Kavinsky", res.prefetchCandidates[0].reasonLabel)
+    }
+
+    @Test
+    fun jamHttpEndpointsSendExpectedPayloadsAndParseRoomSnapshots() = runBlocking {
+        val capturedRequest = AtomicReference<Request>()
+        val capturedBody = AtomicReference<String>()
+        val roomJson = """
+            {
+              "room_id": "room-1",
+              "code": "ABC234",
+              "host_user_id": "u1",
+              "is_public": true,
+              "guests_can_control": false,
+              "members": [
+                {"user_id": "u1", "username": "todd", "role": "host", "listening_locally": false}
+              ],
+              "queue": [
+                {
+                  "id": "q1",
+                  "song_id": "s1",
+                  "title": "Song",
+                  "artist": "Artist",
+                  "album": "Album",
+                  "duration_secs": 180,
+                  "cover_art_url": "/api/cover-art/c1",
+                  "added_by_user_id": "u1",
+                  "added_by_username": "todd"
+                }
+              ],
+              "playback": {
+                "current_index": 0,
+                "is_playing": true,
+                "position_ms": 5000,
+                "server_time_ms": 1732560000000
+              }
+            }
+        """.trimIndent()
+
+        val client = fakeClient(roomJson, capturedRequest, capturedBody)
+        val created = client.createJam(testCfg, isPublic = true, guestsCanControl = false).getOrThrow()
+        assertEquals("/api/jam", capturedRequest.get().url.encodedPath)
+        val createBody = JSONObject(capturedBody.get())
+        assertTrue(createBody.getBoolean("is_public"))
+        assertEquals(false, createBody.getBoolean("guests_can_control"))
+        assertEquals("ABC234", created.code)
+        assertTrue(created.isHost("todd"))
+        assertEquals(JamRole.HOST, created.members[0].role)
+        assertEquals(1, created.queue.size)
+        assertEquals("todd", created.queue[0].addedByUsername)
+
+        val joined = client.joinJam(testCfg, "ABC234").getOrThrow()
+        assertEquals("/api/jam/ABC234/join", capturedRequest.get().url.encodedPath)
+        assertEquals("room-1", joined.roomId)
+
+        client.leaveJam(testCfg, "room-1").getOrThrow()
+        assertEquals("/api/jam/room-1/leave", capturedRequest.get().url.encodedPath)
+
+        client.endJam(testCfg, "room-1").getOrThrow()
+        assertEquals("/api/jam/room-1/end", capturedRequest.get().url.encodedPath)
+    }
+
+    @Test
+    fun jamWsMessagesSerializeAndParseMatchingRustSerdeContract() {
+        val pingJson = JSONObject(JamClientMessage.Ping(1234L).toJson())
+        assertEquals("ping", pingJson.getString("type"))
+        assertEquals(1234L, pingJson.getLong("client_ts_ms"))
+
+        val addJson = JSONObject(
+            JamClientMessage.QueueAdd(
+                JamQueueItemInputUi(
+                    songId = "song-1",
+                    title = "Track",
+                    artist = "Artist",
+                    album = "Album",
+                    durationSecs = 215L,
+                    coverArtUrl = "/api/cover-art/al-1",
+                ),
+            ).toJson(),
+        )
+        assertEquals("queue_add", addJson.getString("type"))
+        assertEquals("song-1", addJson.getJSONObject("item").getString("song_id"))
+
+        val seekJson = JSONObject(
+            JamClientMessage.PlaybackControl(JamPlaybackAction.Seek(42_000L)).toJson(),
+        )
+        assertEquals("playback_control", seekJson.getString("type"))
+        assertEquals("seek", seekJson.getJSONObject("action").getString("type"))
+        assertEquals(42_000L, seekJson.getJSONObject("action").getLong("position_ms"))
+
+        val pongEvent = JamServerEvent.parse("""{"type":"pong","client_ts_ms":100,"server_ts_ms":200}""")
+        assertEquals(JamServerEvent.Pong(100L, 200L), pongEvent)
+
+        val closedEvent = JamServerEvent.parse("""{"type":"room_closed","reason":"Host ended"}""")
+        assertEquals(JamServerEvent.RoomClosed("Host ended"), closedEvent)
+
+        val playbackEvent = JamServerEvent.parse(
+            """{"type":"playback_updated","current_index":1,"is_playing":true,"position_ms":9000,"server_time_ms":50000}""",
+        ) as JamServerEvent.PlaybackUpdated
+        assertEquals(1, playbackEvent.playback.currentIndex)
+        assertTrue(playbackEvent.playback.isPlaying)
+        assertEquals(9000L, playbackEvent.playback.positionMs)
+    }
+}

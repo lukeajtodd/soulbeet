@@ -33,18 +33,24 @@ mod routes;
 mod testing;
 mod token;
 
-use axum::{routing::get, Router};
+use axum::{
+    routing::{get, post},
+    Router,
+};
 
 use crate::auth::{OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH};
-use routes::{callback, login, login_form};
+use routes::{callback, exchange, login, login_form};
 
 pub(crate) use routes::{begin_link, LinkStartError};
 
-/// The two routes of the flow, to merge into the app router.
+pub(crate) const OIDC_EXCHANGE_PATH: &str = "/api/auth/oidc/exchange";
+
+/// The routes of the flow, to merge into the app router.
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route(OIDC_LOGIN_PATH, get(login).post(login_form))
         .route(OIDC_CALLBACK_PATH, get(callback))
+        .route(OIDC_EXCHANGE_PATH, post(exchange))
 }
 
 /// A value from the callback URL or the provider, safe to log: anyone can

@@ -1361,6 +1361,7 @@ pub fn SearchPage() -> Element {
     };
 
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
     let active_filter = filter_tab();
     let current_query = search();
     let trimmed_query = current_query.trim().to_string();
@@ -2634,6 +2635,7 @@ pub fn SearchPage() -> Element {
                                             let t_star = track.clone();
                                             let t_rate = track.clone();
                                             let t_inspect = track.clone();
+                                            let t_jam = track.clone();
                                             let row_state = if offline_only && !track.is_offline_cached {
                                                 TrackRowState::OfflineUnavailable
                                             } else {
@@ -2665,6 +2667,7 @@ pub fn SearchPage() -> Element {
                                                     on_add_to_playlist: move |_| {
                                                         studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                                     },
+                                                    on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                     on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                                     on_album_click: move |album| studio.navigate_to_album(nav, album),
                                                     on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
@@ -2828,6 +2831,7 @@ pub fn SearchPage() -> Element {
                                                         let t_drop = dt.clone();
                                                         let t_rate = dt.clone();
                                                         let t_inspect = dt.clone();
+                                                        let t_jam = dt.clone();
                                                         rsx! {
                                                             TrackRow {
                                                                 key: "srch-disc-{dt.id}",
@@ -2853,6 +2857,7 @@ pub fn SearchPage() -> Element {
                                                                 on_add_to_playlist: move |_| {
                                                                     studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                                                 },
+                                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                 on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                                                 on_album_click: move |album| studio.navigate_to_album(nav, album),
                                                                 on_keep: move |_| studio.keep_track(auth, player, t_keep.clone()),
@@ -2872,6 +2877,7 @@ pub fn SearchPage() -> Element {
                                                         let t_star = song.clone();
                                                         let t_rate = song.clone();
                                                         let t_inspect = song.clone();
+                                                        let t_jam = song.clone();
                                                         let row_state = if offline_only && !song.is_offline_cached {
                                                             TrackRowState::OfflineUnavailable
                                                         } else {
@@ -2904,6 +2910,7 @@ pub fn SearchPage() -> Element {
                                                                 on_add_to_playlist: move |_| {
                                                                     studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                                                 },
+                                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                 on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                                                 on_album_click: move |album| studio.navigate_to_album(nav, album),
                                                                 on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),

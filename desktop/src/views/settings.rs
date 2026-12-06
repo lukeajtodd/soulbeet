@@ -1356,8 +1356,33 @@ pub fn SettingsView() -> Element {
                             "{cache_dir.display()}"
                         }
                     }
+                    div { class: "flex items-center justify-between gap-3",
+                        dt { class: "text-beet-text-tertiary", "App Build" }
+                        dd { class: "tabular-nums-mono text-beet-text-secondary truncate",
+                            {
+                                match crate::updater::current_build_number() {
+                                    0 => "dev".to_string(),
+                                    n => format!("build {n}"),
+                                }
+                            }
+                        }
+                    }
                 }
-                div { class: "pt-3 flex items-center justify-end",
+                div { class: "pt-3 flex flex-wrap items-center justify-end gap-2",
+                    button {
+                        r#type: "button",
+                        disabled: (studio.update_checking)() || offline_only,
+                        class: "inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none text-[12px] font-medium cursor-pointer",
+                        onclick: move |_| studio.check_for_updates_now(),
+                        IconRefreshCw { size: 14 }
+                        span {
+                            if (studio.update_checking)() {
+                                "Checking…"
+                            } else {
+                                "Check for Updates"
+                            }
+                        }
+                    }
                     button {
                         r#type: "button",
                         class: "inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/30 text-beet-crimson-text hover:bg-beet-crimson-solid hover:text-white text-[12px] font-semibold cursor-pointer transition-colors",

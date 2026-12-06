@@ -1,0 +1,381 @@
+name: HawkZ Custom Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_windows:
+        description: 'Build Windows desktop client'
+        required: false
+        default: true
+        type: boolean
+      build_android:
+        description: 'Build Android APK'
+        required: false
+        default: true
+        type: boolean
+      build_server:
+        description: 'Build and push full server Docker image to GHCR'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-desktop-windows:
+    if: inputs.build_windows == true
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up MSVC developer command prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91"
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-windows
+
+      # libmpv2-sys (without use-bindgen) emits only `cargo:rustc-link-lib=mpv`, which
+      # links `mpv.lib` via MSVC's LIB search path. Generate `mpv.lib` targeting
+      # `libmpv-2.dll` from the pinned shinchiro mpv-dev archive.
+      - name: Download libmpv-2.dll and generate MSVC import library (mpv.lib)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:LIB)) {
+            throw "MSVC LIB environment variable is empty; msvc-dev-cmd did not initialize."
+          }
+
+          $mpvRoot = Join-Path $env:RUNNER_TEMP "mpv-dev"
+          $mpvLibDir = Join-Path $mpvRoot "msvc-lib"
+          New-Item -ItemType Directory -Force -Path $mpvRoot, $mpvLibDir | Out-Null
+
+          $archive = Join-Path $env:RUNNER_TEMP "mpv-dev-x86_64.7z"
+          $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z"
+          $expectedSha256 = "273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "SHA256 mismatch for mpv-dev archive: expected $expectedSha256, got $actualSha256"
+          }
+
+          & 7z x $archive "-o$mpvRoot" -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed" }
+
+          $dllFile = Get-ChildItem -Path $mpvRoot -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dllFile) { throw "libmpv-2.dll not found in extracted mpv-dev archive" }
+
+          $mpvDef = Join-Path $mpvLibDir "mpv.def"
+          $existingDef = Get-ChildItem -Path $mpvRoot -Recurse -File |
+            Where-Object { $_.Name -in @("mpv.def", "libmpv-2.def") } |
+            Select-Object -First 1
+          if ($existingDef) {
+            $defLines = @(Get-Content $existingDef.FullName | Where-Object { $_ -notmatch '^\s*(LIBRARY|NAME)\b' })
+            @('LIBRARY "libmpv-2.dll"') + $defLines | Set-Content -Encoding ASCII $mpvDef
+          } else {
+            $dumpOut = & dumpbin /nologo /exports $dllFile.FullName
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports failed with exit code $LASTEXITCODE" }
+            $inTable = $false
+            $exports = @(
+              foreach ($line in $dumpOut) {
+                if ($line -match '^\s*ordinal\s+hint\s+RVA\s+name\s*$') {
+                  $inTable = $true
+                  continue
+                }
+                if ($inTable -and $line -match '^\s*Summary\s*$') {
+                  break
+                }
+                if (-not $inTable) { continue }
+                if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s|$)') {
+                  $Matches[1]
+                } elseif ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\s+\(forwarded\s+to\s+') {
+                  $Matches[1]
+                }
+              }
+            )
+            if ($exports.Count -lt 20) {
+              throw "Failed to extract exports from $($dllFile.FullName) (found $($exports.Count))"
+            }
+            @('LIBRARY "libmpv-2.dll"', "EXPORTS") + $exports | Set-Content -Encoding ASCII $mpvDef
+          }
+
+          $mpvLib = Join-Path $mpvLibDir "mpv.lib"
+          & lib /nologo "/def:$mpvDef" "/name:libmpv-2.dll" "/out:$mpvLib" /machine:x64
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe failed to generate mpv.lib" }
+
+          "LIB=$mpvLibDir;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MPV_DLL_PATH=$($dllFile.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MPV_LIB_PATH=$mpvLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Prepared $mpvLib for $($dllFile.FullName)"
+
+      - name: Build and bundle Windows desktop release
+        shell: pwsh
+        env:
+          DEFAULT_SERVER_URL: ${{ secrets.DEFAULT_SERVER_URL }}
+          OTA_MANIFEST_URL: ${{ secrets.OTA_MANIFEST_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path $env:MPV_LIB_PATH)) { throw "Missing $env:MPV_LIB_PATH" }
+          if (-not (Test-Path "web/assets/tailwind.css")) { throw "Missing web/assets/tailwind.css" }
+
+          $env:HAWKZ_BUILD_NUMBER = "${{ github.run_number }}"
+          cargo build --release --locked -p desktop
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+          $exePath = "target/release/desktop.exe"
+          if (-not (Test-Path $exePath)) { throw "Expected binary not found at $exePath" }
+
+          $deps = & dumpbin /nologo /dependents $exePath
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed with exit code $LASTEXITCODE" }
+          if (-not ($deps | Select-String -SimpleMatch "libmpv-2.dll" -Quiet)) {
+            $deps | Write-Host
+            throw "Compiled binary does not depend on libmpv-2.dll"
+          }
+
+          $stageDir = "dist/soulbeet-hawkz-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item $exePath (Join-Path $stageDir "soulbeet-desktop.exe") -Force
+          Copy-Item $env:MPV_DLL_PATH (Join-Path $stageDir "libmpv-2.dll") -Force
+
+          @"
+          Soulbeet Desktop (hawkz custom build) for Windows x86_64
+
+          Usage:
+          1. Extract all files from this archive into a folder.
+          2. Keep libmpv-2.dll in the same directory as soulbeet-desktop.exe.
+          3. Run soulbeet-desktop.exe.
+
+          Requirements:
+          - Windows 10/11 (x86_64) with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and modern Windows 10).
+          "@ | Set-Content -Encoding UTF8 (Join-Path $stageDir "README.txt")
+
+          $zipPath = "dist/soulbeet-hawkz-windows-x86_64.zip"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Upload Windows desktop zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soulbeet-hawkz-windows-x86_64
+          path: dist/soulbeet-hawkz-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Build Windows Inno Setup installer (.exe)
+        shell: pwsh
+        env:
+          DEFAULT_SERVER_URL: ${{ secrets.DEFAULT_SERVER_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $isccPath = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = $defaultPath
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          if (-not (Test-Path $isccPath)) { throw "ISCC.exe not found" }
+          $isccArgs = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:DEFAULT_SERVER_URL)) {
+            $isccArgs += "/DAppPublisherURL=$($env:DEFAULT_SERVER_URL)"
+          }
+          & $isccPath @isccArgs "packaging\windows\soulbeet-hawkz.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+          Get-Item "dist/Soulbeet-hawkz-Setup.exe" | Format-List Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soulbeet-hawkz-windows-setup
+          path: dist/Soulbeet-hawkz-Setup.exe
+          if-no-files-found: error
+
+  build-android:
+    if: inputs.build_android == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Configure Android SDK and NDK 27.2.12479018
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$SDK_ROOT" ]]; then
+            echo "ERROR: Android SDK not found at ${SDK_ROOT}" >&2
+            exit 1
+          fi
+          SDKMANAGER="$(command -v sdkmanager || find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "ERROR: sdkmanager not found under ${SDK_ROOT}/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018"
+          NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          test -d "${NDK_DIR}/toolchains/llvm/prebuilt"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91"
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-core
+
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk
+
+      - name: Build client-core JNI libraries and Kotlin bindings
+        run: ./scripts/build-android-core.sh --profile release --abis "arm64-v8a armeabi-v7a x86_64"
+
+      - name: Compute Android version metadata
+        run: |
+          VERSION_CODE="${GITHUB_RUN_NUMBER:-1}"
+          if [[ ! "$VERSION_CODE" =~ ^[0-9]+$ || "$VERSION_CODE" -lt 1 ]]; then
+            VERSION_CODE=1
+          fi
+          VERSION_NAME="hawkz-${VERSION_CODE}"
+          echo "SOULBEET_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "SOULBEET_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "Android versionName=${VERSION_NAME} versionCode=${VERSION_CODE}"
+
+      - name: Decode release keystore (if configured)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          present=0
+          missing=()
+          for secret_name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            trimmed="$(printf '%s' "${!secret_name}" | tr -d '[:space:]')"
+            if [[ -n "$trimmed" ]]; then
+              present=$((present + 1))
+            else
+              missing+=("$secret_name")
+            fi
+          done
+
+          if [[ "$present" -eq 4 ]]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/soulbeet-release.jks"
+            (umask 077; printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH")
+            test -s "$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing configured; building signed release APK."
+          elif [[ "$present" -eq 0 ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; building installable debug-signed APK."
+          else
+            echo "ERROR: partial Android release signing configuration; missing secret(s): ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Build Android APK
+        working-directory: android
+        env:
+          HAWKZ_VERSION_CODE: ${{ github.run_number }}
+          DEFAULT_SERVER_URL: ${{ secrets.DEFAULT_SERVER_URL }}
+          OTA_MANIFEST_URL: ${{ secrets.OTA_MANIFEST_URL }}
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p ../dist
+          if [[ "$IS_SIGNED" == "true" ]]; then
+            ./gradlew :app:assembleRelease --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk "../dist/soulbeet-hawkz-android.apk"
+          else
+            unset ANDROID_KEYSTORE_PATH ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+            ./gradlew :app:assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk "../dist/soulbeet-hawkz-android.apk"
+          fi
+          ls -lh ../dist/
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/soulbeet-release.jks"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soulbeet-hawkz-android
+          path: dist/soulbeet-hawkz-android.apk
+          if-no-files-found: error
+
+  build-server-image:
+    if: inputs.build_server == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read the commit and normalize image repository
+        id: meta
+        run: |
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          owner="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${owner}/soulbeet:hawkz-full" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push full server image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: |
+            TIER=full
+            BUILD_ID=${{ steps.meta.outputs.sha }}
+          cache-from: |
+            type=gha,scope=${{ github.workflow }}-linux/amd64-full
+            type=gha,scope=${{ github.workflow }}-linux/amd64-rust
+          cache-to: type=gha,mode=max,scope=${{ github.workflow }}-linux/amd64-full

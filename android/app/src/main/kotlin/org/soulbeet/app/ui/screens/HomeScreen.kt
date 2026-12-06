@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -70,6 +71,8 @@ fun HomeScreen(
     onStarTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
     onShareTrack: (FfiTrack) -> Unit,
+    onStartTrackRadio: (FfiTrack) -> Unit = {},
+    onAddToJam: (FfiTrack) -> Unit = {},
     onTriggerSync: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -334,6 +337,8 @@ fun HomeScreen(
                     onClick = { onPlayTrack(track) },
                     onStarClick = { onStarTrack(track) },
                     onAddToPlaylistClick = { onAddToPlaylist(track) },
+                    onStartRadioClick = { onStartTrackRadio(track) },
+                    onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                     onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                 )
             }
@@ -354,31 +359,49 @@ fun HomeScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            text = "Your studio is ready",
-                            style = type.titleMd,
-                            color = colors.textPrimary,
-                        )
-                        Text(
-                            text = "Sync your Navidrome library to populate Jump Back In, Discovery Triage, and offline playlists.",
-                            style = type.bodySm,
-                            color = colors.textSecondary,
-                        )
-                        TextButton(
-                            onClick = onTriggerSync,
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = null,
-                                tint = colors.leafText,
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (state.isSyncing) "Syncing…" else "Sync Library Now",
-                                style = type.body,
+                        if (state.isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
                                 color = colors.leafText,
+                                strokeWidth = 2.5.dp,
                             )
+                            Text(
+                                text = "Syncing your library…",
+                                style = type.titleMd,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = "Mirroring your artists, albums, and playlists from the server. Your music will appear automatically in a moment.",
+                                style = type.bodySm,
+                                color = colors.textSecondary,
+                            )
+                        } else {
+                            Text(
+                                text = "Your studio is ready",
+                                style = type.titleMd,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = "Sync your Navidrome library to populate Jump Back In, Discovery Triage, and offline playlists.",
+                                style = type.bodySm,
+                                color = colors.textSecondary,
+                            )
+                            TextButton(
+                                onClick = onTriggerSync,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    tint = colors.leafText,
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Sync Library Now",
+                                    style = type.body,
+                                    color = colors.leafText,
+                                )
+                            }
                         }
                     }
                 }

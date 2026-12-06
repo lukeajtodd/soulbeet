@@ -17,6 +17,7 @@ mod auth;
 #[cfg(feature = "server")]
 mod compression;
 mod fonts;
+mod jam;
 mod navidrome_web;
 mod shortcuts;
 mod views;
@@ -107,6 +108,7 @@ fn main() {
             // Start background cleanup task for user channels
             api::globals::start_channel_cleanup_task();
             api::oauth::start_prune_task();
+            api::core::jam::start_prune_task();
             // Check the beets config in the background; never awaited here.
             api::importer_health::start_startup_probe();
             // Drops the beets items whose file is gone, in the background.
@@ -145,6 +147,7 @@ fn main() {
                     .merge(api::healthz::router())
                     .merge(api::cover_art::router())
                     .merge(api::navidrome_proxy::router())
+                    .merge(api::jam_stream_router())
                     .layer(CookieManagerLayer::new()),
             );
 

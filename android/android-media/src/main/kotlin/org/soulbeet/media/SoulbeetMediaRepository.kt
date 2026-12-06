@@ -52,6 +52,15 @@ class SoulbeetMediaRepository {
     private val _playbackState = MutableStateFlow(MediaPlaybackUiState())
     val playbackState: StateFlow<MediaPlaybackUiState> = _playbackState.asStateFlow()
 
+    @Volatile
+    private var soulbeetAuthHeaders: Map<String, String> = emptyMap()
+
+    fun setSoulbeetAuthHeaders(headers: Map<String, String>) {
+        soulbeetAuthHeaders = headers.toMap()
+    }
+
+    fun getSoulbeetAuthHeaders(): Map<String, String> = soulbeetAuthHeaders
+
     fun updateActiveTrack(
         trackId: String?,
         title: String,

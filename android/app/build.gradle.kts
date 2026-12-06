@@ -12,11 +12,21 @@ val soulbeetVersionName = System.getenv("SOULBEET_VERSION_NAME")
     ?.takeIf { it.isNotBlank() }
     ?: "0.1.0"
 
-val soulbeetVersionCode = System.getenv("SOULBEET_VERSION_CODE")
+val soulbeetVersionCode = System.getenv("HAWKZ_VERSION_CODE")
     ?.trim()
     ?.toIntOrNull()
     ?.takeIf { it >= 1 }
+    ?: System.getenv("SOULBEET_VERSION_CODE")
+        ?.trim()
+        ?.toIntOrNull()
+        ?.takeIf { it >= 1 }
     ?: 1
+
+fun escapeBuildConfigString(value: String): String =
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+val defaultServerUrl = System.getenv("DEFAULT_SERVER_URL")?.trim().orEmpty()
+val otaManifestUrl = System.getenv("OTA_MANIFEST_URL")?.trim().orEmpty()
 
 val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotBlank() }
 val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
@@ -57,6 +67,9 @@ android {
         targetSdk = 36
         versionCode = soulbeetVersionCode
         versionName = soulbeetVersionName
+
+        buildConfigField("String", "DEFAULT_SERVER_URL", "\"${escapeBuildConfigString(defaultServerUrl)}\"")
+        buildConfigField("String", "OTA_MANIFEST_URL", "\"${escapeBuildConfigString(otaManifestUrl)}\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -102,6 +115,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

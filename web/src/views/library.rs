@@ -841,6 +841,7 @@ pub fn LibraryPage() -> Element {
     });
 
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
     let bootstrap_pending = studio.bootstrap.read().is_none();
     let nav_info = studio.navidrome_info();
     let has_navidrome = nav_info.is_some();
@@ -1785,6 +1786,7 @@ pub fn LibraryPage() -> Element {
                                                     let t_share = track.clone();
                                                     let t_inspect = track.clone();
                                                     let t_drop = track.clone();
+                                                    let t_jam = track.clone();
                                                     let on_drop_library = (!offline_only).then(|| {
                                                         EventHandler::new(move |()| {
                                                             studio.drop_track(auth, player, t_drop.clone());
@@ -1842,6 +1844,7 @@ pub fn LibraryPage() -> Element {
                                                             on_add_to_playlist: move |_| {
                                                                 studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                                             },
+                                                            on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                             on_artist_click: move |artist| {
                                                                 if let Some(ref aid) = artist_id {
                                                                     navigator.push(Route::ArtistDetailPage { id: aid.clone() });
@@ -1926,6 +1929,7 @@ pub fn LibraryPage() -> Element {
                                         let t_share = track.clone();
                                         let t_inspect = track.clone();
                                         let t_drop = track.clone();
+                                        let t_jam = track.clone();
                                         let on_drop_library = (!offline_only).then(|| {
                                             EventHandler::new(move |()| {
                                                 studio.drop_track(auth, player, t_drop.clone());
@@ -1963,6 +1967,7 @@ pub fn LibraryPage() -> Element {
                                                 on_add_to_playlist: move |_| {
                                                     studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                                 },
+                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                 on_artist_click: move |artist| studio.navigate_to_artist(navigator, artist),
                                                 on_album_click: move |album| studio.navigate_to_album(navigator, album),
                                                 on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
@@ -1996,6 +2001,7 @@ pub fn LibraryPage() -> Element {
                                         let t_drop = track.clone();
                                         let t_rate = track.clone();
                                         let t_inspect = track.clone();
+                                        let t_jam = track.clone();
                                         rsx! {
                                             TrackRow {
                                                 key: "lib-disc-{dt.id}",
@@ -2028,6 +2034,7 @@ pub fn LibraryPage() -> Element {
                                                 on_add_to_playlist: move |_| {
                                                     studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
                                                 },
+                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                 on_artist_click: move |artist| studio.navigate_to_artist(navigator, artist),
                                                 on_album_click: move |album| studio.navigate_to_album(navigator, album),
                                                 on_keep: move |_| studio.keep_track(auth, player, t_keep.clone()),

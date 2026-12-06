@@ -843,15 +843,23 @@ pub async fn start_seed_radio(
     let labs =
         soulbeet::listenbrainz::labs::LabsClient::new(&services.hosts.labs, services.metabrainz_pace)
             .map_err(server_error)?;
+    let deezer = soulbeet::deezer::DeezerClient::new(
+        &services.hosts.deezer,
+        services.deezer_pace,
+        services.cache.clone(),
+    )
+    .ok();
     let knowledge = soulbeet::knowledge::metabrainz::MetaBrainzKnowledge::new(
         lb,
         labs,
         services.musicbrainz,
         services.cache,
     );
-    crate::core::contextual::start_seed_radio_in(
+    crate::core::contextual::start_seed_radio_with_fallback_in(
+        Some(&crate::db::DB),
         &crate::core::index::ServerNavidrome,
         &knowledge,
+        deezer.as_ref(),
         &auth.0,
         &req,
     )

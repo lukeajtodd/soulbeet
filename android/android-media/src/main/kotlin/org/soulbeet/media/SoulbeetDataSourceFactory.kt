@@ -45,6 +45,9 @@ class SoulbeetDataSourceFactory(
     private val qualityProfileProvider: () -> FfiAudioQualityProfile = {
         FfiAudioQualityProfile.CellularOpus160
     },
+    private val jamAuthHeadersProvider: () -> Map<String, String> = {
+        SoulbeetMediaRepository.shared.getSoulbeetAuthHeaders()
+    },
     private val httpDataSourceFactory: HttpDataSource.Factory = DefaultHttpDataSource.Factory()
         .setUserAgent("SoulbeetAndroid/1.0")
         .setAllowCrossProtocolRedirects(true),
@@ -57,6 +60,7 @@ class SoulbeetDataSourceFactory(
         SoulbeetDataSource(
             coreProvider = coreProvider,
             qualityProfileProvider = qualityProfileProvider,
+            jamAuthHeadersProvider = jamAuthHeadersProvider,
             httpDataSourceFactory = httpDataSourceFactory,
             authenticatedHttpDataSourceFactory = authenticatedHttpDataSourceFactory,
         )
@@ -64,12 +68,20 @@ class SoulbeetDataSourceFactory(
     companion object {
         const val SCHEME_SOULBEET: String = "soulbeet"
         const val HOST_TRACK: String = "track"
+        const val HOST_JAM: String = "jam"
 
         fun trackUri(trackId: String): Uri =
             Uri.Builder()
                 .scheme(SCHEME_SOULBEET)
                 .authority(HOST_TRACK)
                 .appendPath(trackId)
+                .build()
+
+        fun jamStreamUri(streamUrl: String): Uri =
+            Uri.Builder()
+                .scheme(SCHEME_SOULBEET)
+                .authority(HOST_JAM)
+                .appendQueryParameter("url", streamUrl)
                 .build()
 
         fun extractTrackIdFromUri(uri: Uri): String? {
@@ -83,6 +95,7 @@ class SoulbeetDataSourceFactory(
 internal class SoulbeetDataSource(
     private val coreProvider: () -> CoreClient?,
     private val qualityProfileProvider: () -> FfiAudioQualityProfile,
+    private val jamAuthHeadersProvider: () -> Map<String, String> = { emptyMap() },
     private val httpDataSourceFactory: HttpDataSource.Factory,
     private val authenticatedHttpDataSourceFactory: HttpDataSource.Factory,
 ) : DataSource {
@@ -100,7 +113,10 @@ internal class SoulbeetDataSource(
 
         val uri = dataSpec.uri
         val (delegate, resolvedSpec) = when (uri.scheme) {
-            SoulbeetDataSourceFactory.SCHEME_SOULBEET -> resolveSoulbeetSource(dataSpec)
+            SoulbeetDataSourceFactory.SCHEME_SOULBEET -> when (uri.authority) {
+                SoulbeetDataSourceFactory.HOST_JAM -> resolveJamSource(dataSpec)
+                else -> resolveSoulbeetSource(dataSpec)
+            }
             "file" -> FileDataSource() to dataSpec
             "http", "https" -> httpDataSourceFactory.createDataSource() to dataSpec
             else -> throw IOException("Unsupported playback URI scheme: ${uri.scheme}")
@@ -184,5 +200,29 @@ internal class SoulbeetDataSource(
                 httpSource to spec
             }
         }
+    }
+
+    internal fun resolveJamSource(dataSpec: DataSpec): Pair<DataSource, DataSpec> {
+        val rawUrl = dataSpec.uri.getQueryParameter("url")?.trim()
+            ?: throw IOException("Missing Jam stream url in URI: ${dataSpec.uri}")
+        val parsed = Uri.parse(rawUrl)
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            throw IOException("Unsupported Jam stream URL scheme: $scheme")
+        }
+        val headers = jamAuthHeadersProvider()
+        val factory = if (headers.isNotEmpty()) {
+            authenticatedHttpDataSourceFactory
+        } else {
+            httpDataSourceFactory
+        }
+        val httpSource = factory.createDataSource()
+        for ((name, value) in headers) {
+            httpSource.setRequestProperty(name, value)
+        }
+        val spec = dataSpec.buildUpon()
+            .setUri(parsed)
+            .build()
+        return httpSource to spec
     }
 }

@@ -50,6 +50,17 @@ fn is_navidrome_proxy_media_path(path: &str) -> bool {
     )
 }
 
+fn is_jam_stream_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/jam/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(room), Some("stream"), Some(song), None) if !room.is_empty() && !song.is_empty()
+    )
+}
+
 /// `router` with its answers gzipped for clients that take gzip.
 ///
 /// Brotli at its default level is far too slow to run per request, so it is
@@ -85,7 +96,7 @@ static BUNDLED: LazyLock<String> = LazyLock::new(|| match dioxus::cli_config::ba
 async fn vary_on_encoding(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let bundled = path.starts_with(BUNDLED.as_str());
-    let skip_compression = is_navidrome_proxy_media_path(path);
+    let skip_compression = is_navidrome_proxy_media_path(path) || is_jam_stream_path(path);
     let mut response = next.run(request).await;
     if skip_compression {
         response.extensions_mut().insert(SkipCompression);

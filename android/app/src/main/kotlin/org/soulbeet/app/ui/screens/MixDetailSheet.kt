@@ -87,6 +87,8 @@ internal fun MixDetailSheet(
     onStarTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
     onShareTrack: (FfiTrack) -> Unit,
+    onStartTrackRadio: (FfiTrack) -> Unit = {},
+    onAddToJam: (FfiTrack) -> Unit = {},
     notice: UiNotice? = state.notice,
     onDismissNotice: () -> Unit = {},
 ) {
@@ -368,6 +370,8 @@ internal fun MixDetailSheet(
                                 onClick = { onPlayIndex(idx) },
                                 onStarClick = { onStarTrack(track) },
                                 onAddToPlaylistClick = { onAddToPlaylist(track) },
+                                onStartRadioClick = { onStartTrackRadio(track) },
+                                onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                                 onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                             )
                         }

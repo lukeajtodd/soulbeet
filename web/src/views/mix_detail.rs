@@ -266,6 +266,7 @@ pub fn MixDetailPage(slug: String) -> Element {
     };
 
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
     let culture = studio.culture_profile.read().clone();
     let local_code = culture
         .effective_country()
@@ -622,6 +623,7 @@ pub fn MixDetailPage(slug: String) -> Element {
                                         let t_rate = track.clone();
                                         let t_share = track.clone();
                                         let t_inspect = track.clone();
+                                        let t_jam = track.clone();
                                         let row_state = if offline_only && !track.is_offline_cached {
                                             TrackRowState::OfflineUnavailable
                                         } else if track.is_discovery {
@@ -664,6 +666,7 @@ pub fn MixDetailPage(slug: String) -> Element {
                                                         vec![t_pl.id.clone()],
                                                     );
                                                 },
+                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                 on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
                                                 on_album_click: move |album| studio.navigate_to_album(nav, album),
                                                 on_keep: move |_| studio.keep_track(auth, player, t_keep.clone()),

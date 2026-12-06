@@ -17,6 +17,7 @@ pub fn HomeView() -> Element {
     let mut studio = use_desktop_studio();
     let player = use_player();
     let offline_only = player.offline_only();
+    let in_jam = studio.jam_room.read().is_some();
 
     // All reactive reads happen INSIDE `use_resource` so Dioxus tracks `core`,
     // `library_revision`, and `offline_only` automatically!
@@ -70,23 +71,33 @@ pub fn HomeView() -> Element {
                 }
             }
 
-            // Empty Library Prompt
+            // Empty Library / Initial Sync Prompt
             if data.total_track_count == 0 {
                 div { class: "rounded-[14px] bg-beet-surface border border-beet-border-subtle p-8 text-center space-y-3",
-                    IconCompass { size: 32, class: "mx-auto text-beet-accent-text".to_string() }
-                    h3 { class: "text-[17px] font-semibold text-beet-text-primary",
-                        "Your local library is empty"
-                    }
-                    p { class: "text-[13px] text-beet-text-secondary max-w-md mx-auto",
-                        "Run a sync to mirror your Navidrome artists, albums, playlists, and Soulbeet Discovery triage queue for 0ms offline browsing."
-                    }
-                    button {
-                        r#type: "button",
-                        disabled: sync_st.syncing || offline_only,
-                        class: "inline-flex items-center gap-2 h-10 px-5 rounded-full bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none cursor-pointer",
-                        onclick: move |_| studio.sync_now(true),
-                        IconRefreshCw { size: 15 }
-                        span { "Run Full Sync" }
+                    if sync_st.syncing {
+                        IconRefreshCw { size: 32, class: "mx-auto text-beet-leaf animate-spin".to_string() }
+                        h3 { class: "text-[17px] font-semibold text-beet-text-primary",
+                            "Syncing your library…"
+                        }
+                        p { class: "text-[13px] text-beet-text-secondary max-w-md mx-auto",
+                            "Mirroring your artists, albums, and playlists from the server. Your music will appear automatically in a moment."
+                        }
+                    } else {
+                        IconCompass { size: 32, class: "mx-auto text-beet-accent-text".to_string() }
+                        h3 { class: "text-[17px] font-semibold text-beet-text-primary",
+                            "Your local library is empty"
+                        }
+                        p { class: "text-[13px] text-beet-text-secondary max-w-md mx-auto",
+                            "Run a sync to mirror your Navidrome artists, albums, playlists, and Soulbeet Discovery triage queue for 0ms offline browsing."
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: sync_st.syncing || offline_only,
+                            class: "inline-flex items-center gap-2 h-10 px-5 rounded-full bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none cursor-pointer",
+                            onclick: move |_| studio.sync_now(true),
+                            IconRefreshCw { size: 15 }
+                            span { "Run Full Sync" }
+                        }
                     }
                 }
             }
@@ -209,6 +220,7 @@ pub fn HomeView() -> Element {
                                 let t_share = track.clone();
                                 let t_inspect = track.clone();
                                 let t_pl = track.clone();
+                                let t_jam = track.clone();
                                 let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                 let row_state = if offline_only && !track.is_offline_cached {
                                     TrackRowState::OfflineUnavailable
@@ -246,6 +258,7 @@ pub fn HomeView() -> Element {
                                                 on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                 on_share: move |_| studio.open_share_track(&t_share),
                                                 on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                             }
                                         }
                                         button {
@@ -281,6 +294,7 @@ pub fn HomeView() -> Element {
                                 let t_share = track.clone();
                                 let t_inspect = track.clone();
                                 let t_pl = track.clone();
+                                let t_jam = track.clone();
                                 let can_add_playlist = !track.is_discovery;
                                 let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                 let row_state = if offline_only && !track.is_offline_cached {
@@ -319,6 +333,7 @@ pub fn HomeView() -> Element {
                                                 on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                 on_share: move |_| studio.open_share_track(&t_share),
                                                 on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                             }
                                         }
                                         if can_add_playlist {

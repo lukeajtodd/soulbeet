@@ -6,6 +6,7 @@ pub mod client;
 pub mod download;
 pub mod failure;
 pub mod gdstudio;
+pub mod jam;
 pub mod library_import;
 pub mod metadata;
 pub mod navidrome;

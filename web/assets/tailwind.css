@@ -3646,6 +3646,9 @@
     .hover\:underline:hover {
       text-decoration-line: underline;
     }
+    .hover\:opacity-90:hover {
+      opacity: 90%;
+    }
     .hover\:opacity-100:hover {
       opacity: 100%;
     }

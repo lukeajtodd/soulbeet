@@ -1,5 +1,7 @@
 package org.soulbeet.app.ui
 
+import android.app.Activity
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,10 +24,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
@@ -37,6 +41,8 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,6 +54,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -56,14 +63,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.soulbeet.app.AppTab
 import org.soulbeet.app.AppUiState
 import org.soulbeet.app.MainViewModel
+import org.soulbeet.app.data.AppUpdateInfo
 import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
 import org.soulbeet.app.theme.SoulbeetShapes
@@ -79,6 +91,7 @@ import org.soulbeet.app.ui.screens.AddToPlaylistSheet
 import org.soulbeet.app.ui.screens.ContainerDetailSheet
 import org.soulbeet.app.ui.screens.DiscoverScreen
 import org.soulbeet.app.ui.screens.HomeScreen
+import org.soulbeet.app.ui.screens.JamSheet
 import org.soulbeet.app.ui.screens.LibraryScreen
 import org.soulbeet.app.ui.screens.MixDetailSheet
 import org.soulbeet.app.ui.screens.NowPlayingSheet
@@ -95,6 +108,19 @@ import kotlin.math.abs
 @Composable
 fun SoulbeetApp(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.checkForAppUpdateIfStale()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     SoulbeetTheme(oledMode = state.config.oledMode) {
         val colors = LocalSoulbeetColors.current
@@ -122,10 +148,28 @@ fun SoulbeetApp(viewModel: MainViewModel) {
             }
 
             !state.config.isConfigured -> {
+                val context = LocalContext.current
                 OnboardingScreen(
                     initialServerUrl = state.config.serverUrl,
                     isConnecting = state.isConnecting,
                     errorMessage = state.connectError,
+                    ssoProvider = state.ssoProvider,
+                    onServerUrlChanged = viewModel::refreshSsoProvider,
+                    onConnectOidc = { serverUrl ->
+                        runCatching {
+                            val uri = viewModel.startOidcLogin(serverUrl)
+                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                if (context !is Activity) {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            }
+                            context.startActivity(intent)
+                        }.onFailure { err ->
+                            viewModel.reportConnectError(
+                                err.localizedMessage ?: "Unable to open browser for sign-in",
+                            )
+                        }
+                    },
                     onConnectPassword = viewModel::connectWithPassword,
                     onConnectToken = viewModel::connectWithToken,
                 )
@@ -153,15 +197,28 @@ private fun MainStudioShell(
     Scaffold(
         containerColor = colors.canvas,
         topBar = {
-            SoulbeetTopAppBar(
-                title = state.selectedTab.label,
-                offlineOnly = state.config.offlineOnly,
-                activeTransfers = state.activeTransfersCount,
-                needsAttentionTransfers = state.needsAttentionTransfersCount,
-                onOpenTransfers = { viewModel.setShowTransfersSheet(true) },
-                onToggleOffline = viewModel::toggleOfflineOnly,
-                onOpenSettings = { viewModel.setShowSettingsSheet(true) },
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SoulbeetTopAppBar(
+                    title = state.selectedTab.label,
+                    offlineOnly = state.config.offlineOnly,
+                    isInJam = state.jamRoom != null,
+                    activeTransfers = state.activeTransfersCount,
+                    needsAttentionTransfers = state.needsAttentionTransfersCount,
+                    onOpenJam = { viewModel.setShowJamSheet(true) },
+                    onOpenTransfers = { viewModel.setShowTransfersSheet(true) },
+                    onToggleOffline = viewModel::toggleOfflineOnly,
+                    onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+                )
+                state.availableUpdate?.let { update ->
+                    AppUpdateBanner(
+                        update = update,
+                        isDownloading = state.updateDownloading,
+                        errorMessage = state.updateError,
+                        onInstall = viewModel::installAvailableUpdate,
+                        onDismiss = viewModel::dismissAvailableUpdate,
+                    )
+                }
+            }
         },
         bottomBar = {
             Column(
@@ -279,6 +336,8 @@ private fun MainStudioShell(
                     onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
                     onAddToPlaylist = viewModel::openAddToPlaylist,
                     onShareTrack = viewModel::openShareTrack,
+                    onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+                    onAddToJam = viewModel::addTrackToJam,
                     onTriggerSync = { viewModel.triggerManualSync() },
                 )
 
@@ -329,6 +388,8 @@ private fun MainStudioShell(
                     onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
                     onAddToPlaylist = viewModel::openAddToPlaylist,
                     onShareTrack = viewModel::openShareTrack,
+                    onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+                    onAddToJam = viewModel::addTrackToJam,
                     onOpenAlbum = viewModel::openAlbumDetail,
                     onOpenArtist = viewModel::openArtistDetail,
                     onOpenPlaylist = viewModel::openPlaylistDetail,
@@ -356,6 +417,8 @@ private fun MainStudioShell(
                     },
                     onAddToPlaylist = viewModel::openAddToPlaylist,
                     onShareTrack = viewModel::openShareTrack,
+                    onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+                    onAddToJam = viewModel::addTrackToJam,
                     onCreatePlaylist = { name, comment -> viewModel.createPlaylist(name, comment) },
                     onKeepDiscovery = { disc ->
                         val songId = disc.songId ?: return@LibraryScreen
@@ -435,7 +498,7 @@ private fun MainStudioShell(
                     viewModel.showMessage("Track metadata is still loading")
                 }
             },
-            onStartRadio = viewModel::startTrackRadio,
+            onStartRadio = { viewModel.startTrackRadio() },
             onClickPlayingFrom = viewModel::navigateFromNowPlayingSource,
             onClickTitleOrAlbum = viewModel::navigateFromNowPlayingAlbum,
             onClickArtist = viewModel::navigateFromNowPlayingArtist,
@@ -453,6 +516,25 @@ private fun MainStudioShell(
             onClaimActiveDevice = viewModel::claimActiveConnectDevice,
             onTransferPlayback = viewModel::transferPlaybackToDevice,
             onUndoPendingDrop = viewModel::undoPendingDrop,
+            onDismissNotice = viewModel::dismissNotice,
+        )
+    }
+
+    if (state.showJamSheet) {
+        JamSheet(
+            state = state,
+            onDismiss = { viewModel.setShowJamSheet(false) },
+            onRefreshActiveJams = viewModel::refreshActiveJams,
+            onCreateJam = viewModel::createJam,
+            onJoinJam = viewModel::joinJam,
+            onLeaveJam = viewModel::leaveJam,
+            onEndJam = viewModel::endJam,
+            onToggleListenLocally = viewModel::toggleJamListeningLocally,
+            onToggleGuestsCanControl = viewModel::toggleJamGuestsCanControl,
+            onQueueCurrentTrack = viewModel::queueCurrentTrackToJam,
+            onRemoveQueueItem = viewModel::removeJamQueueItem,
+            onPlaybackAction = viewModel::sendJamPlaybackAction,
+            notice = state.notice,
             onDismissNotice = viewModel::dismissNotice,
         )
     }
@@ -478,6 +560,8 @@ private fun MainStudioShell(
             onToggleOled = viewModel::toggleOledMode,
             onSelectAutoSecondaryAction = viewModel::setLibrarySecondaryAction,
             onSelectQualityProfile = viewModel::setAudioQualityProfile,
+            onSelectAudioOutput = viewModel::selectAudioOutput,
+            onRefreshAudioOutputs = viewModel::refreshAudioOutputs,
             onToggleAcceptShares = viewModel::setAcceptShares,
             onRetryAcceptShares = viewModel::loadAcceptShares,
             onOpenShareHistory = viewModel::openShareHistory,
@@ -486,6 +570,7 @@ private fun MainStudioShell(
             onSubmitChangePassword = viewModel::submitChangePassword,
             onTriggerSync = { viewModel.triggerManualSync() },
             onDrainOutbox = viewModel::drainOutboxNow,
+            onCheckForUpdates = viewModel::checkForUpdatesNow,
             onSignOut = viewModel::disconnectSession,
             notice = state.notice,
             onDismissNotice = viewModel::dismissNotice,
@@ -514,6 +599,8 @@ private fun MainStudioShell(
             onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
             onAddToPlaylist = viewModel::openAddToPlaylist,
             onShareTrack = viewModel::openShareTrack,
+            onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+            onAddToJam = viewModel::addTrackToJam,
         )
     }
 
@@ -535,6 +622,8 @@ private fun MainStudioShell(
             onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
             onAddToPlaylist = viewModel::openAddToPlaylist,
             onShareTrack = viewModel::openShareTrack,
+            onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
+            onAddToJam = viewModel::addTrackToJam,
             onShareAlbum = viewModel::openShareAlbum,
             onRemoveFromPlaylist = { track ->
                 viewModel.removeTrackFromPlaylist(detail.id, track)
@@ -644,8 +733,10 @@ private fun MainStudioShell(
 private fun SoulbeetTopAppBar(
     title: String,
     offlineOnly: Boolean,
+    isInJam: Boolean,
     activeTransfers: Int,
     needsAttentionTransfers: Int,
+    onOpenJam: () -> Unit,
     onOpenTransfers: () -> Unit,
     onToggleOffline: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -686,6 +777,28 @@ private fun SoulbeetTopAppBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                IconButton(
+                    onClick = onOpenJam,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.Groups,
+                            contentDescription = "Soulbeet Jams",
+                            tint = if (isInJam) colors.leafText else colors.textSecondary,
+                        )
+                        if (isInJam) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accentGlow),
+                            )
+                        }
+                    }
+                }
+
                 val hasAttention = needsAttentionTransfers > 0
                 val hasActive = activeTransfers > 0
                 if (hasAttention || hasActive) {
@@ -979,6 +1092,115 @@ private fun FloatingMiniPlayer(
                         contentDescription = if (pb.isPlaying) "Pause" else "Play",
                         tint = colors.leafText,
                         modifier = Modifier.size(28.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateBanner(
+    update: AppUpdateInfo,
+    isDownloading: Boolean,
+    errorMessage: String?,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalSoulbeetColors.current
+    val type = LocalSoulbeetTypography.current
+    val versionLabel = if (update.version.startsWith("v", ignoreCase = true)) {
+        update.version
+    } else {
+        "v${update.version}"
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.canvas)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Surface(
+            color = colors.surfaceHigh,
+            shape = SoulbeetShapes.md,
+            border = BorderStroke(1.dp, colors.leafSolid.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Update available ($versionLabel)",
+                        style = type.body,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = errorMessage,
+                            style = type.bodySm,
+                            color = colors.crimsonText,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onInstall,
+                    enabled = !isDownloading,
+                    shape = SoulbeetShapes.full,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.leafSolid,
+                        contentColor = colors.leafInk,
+                        disabledContainerColor = colors.leafSurface,
+                        disabledContentColor = colors.leafText,
+                    ),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    if (isDownloading) {
+                        CircularProgressIndicator(
+                            color = colors.leafText,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Downloading…",
+                            style = type.monoXs,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    } else {
+                        Text(
+                            text = "Install",
+                            style = type.monoXs,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss update",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

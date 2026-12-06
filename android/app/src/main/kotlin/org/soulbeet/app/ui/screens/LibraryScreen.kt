@@ -126,6 +126,8 @@ fun LibraryScreen(
     onRemoveTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
     onShareTrack: (FfiTrack) -> Unit,
+    onStartTrackRadio: (FfiTrack) -> Unit = {},
+    onAddToJam: (FfiTrack) -> Unit = {},
     onCreatePlaylist: (name: String, comment: String?) -> Unit,
     onKeepDiscovery: (FfiDiscoveryTrack) -> Unit,
     onDropDiscovery: (FfiDiscoveryTrack) -> Unit,
@@ -652,6 +654,7 @@ fun LibraryScreen(
                             val trimmed = state.libraryTrackQuery.trim()
                             val msg = when {
                                 trimmed.isNotEmpty() -> "No tracks match \"$trimmed\"."
+                                state.isSyncing -> "Syncing your library from the server…"
                                 state.config.offlineOnly -> "No offline-cached tracks yet. Pin a playlist or album while online to listen offline."
                                 else -> "No tracks synced yet."
                             }
@@ -676,6 +679,8 @@ fun LibraryScreen(
                             onStarClick = { onStarTrack(track) },
                             onRemoveClick = { onRemoveTrack(track) },
                             onAddToPlaylistClick = { onAddToPlaylist(track) },
+                            onStartRadioClick = { onStartTrackRadio(track) },
+                            onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                             onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                         )
                     }
@@ -779,6 +784,8 @@ fun LibraryScreen(
                             onStarClick = { onStarTrack(track) },
                             onRemoveClick = { onRemoveTrack(track) },
                             onAddToPlaylistClick = { onAddToPlaylist(track) },
+                            onStartRadioClick = { onStartTrackRadio(track) },
+                            onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                             onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                         )
                     }
@@ -836,6 +843,8 @@ fun LibraryScreen(
                             onStarClick = { onStarTrack(track) },
                             onRemoveClick = { onRemoveTrack(track) },
                             onAddToPlaylistClick = { onAddToPlaylist(track) },
+                            onStartRadioClick = { onStartTrackRadio(track) },
+                            onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                             onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                         )
                     }
@@ -1083,6 +1092,8 @@ internal fun ContainerDetailSheet(
     onStarTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
     onShareTrack: (FfiTrack) -> Unit,
+    onStartTrackRadio: (FfiTrack) -> Unit = {},
+    onAddToJam: (FfiTrack) -> Unit = {},
     onShareAlbum: (ContainerDetailUi) -> Unit,
     onRemoveFromPlaylist: (FfiTrack) -> Unit,
     onRemoveFromLibrary: (FfiTrack) -> Unit,
@@ -1400,6 +1411,8 @@ internal fun ContainerDetailSheet(
                         removeLabel = removeLabel,
                         removeIcon = removeIcon,
                         onAddToPlaylistClick = { onAddToPlaylist(track) },
+                        onStartRadioClick = { onStartTrackRadio(track) },
+                        onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                         onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
                     )
                 }
