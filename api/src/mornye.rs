@@ -4,10 +4,10 @@
 //! - `POST /api/mornye/resolve`
 //! - `POST /api/mornye/acquire-batch`
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::Query;
 use axum::http::StatusCode;
@@ -40,7 +40,7 @@ use soulbeet::verify::{verify_downloaded_audio, VerifyPolicy};
 use soulbeet::{DriverChoice, ImportMode, ImportOutcome, ImportPlacement, NavidromeClient};
 use tracing::{info, warn};
 
-use crate::auth::UserCtx;
+use crate::auth::{UserCtx, UserId};
 use crate::config::CONFIG;
 use crate::core::acquire::{enqueue_and_watch_with_policy, numbered, prepare_target, Acquisition, NewBatch};
 use crate::core::delete_guard::Origin;
@@ -51,7 +51,7 @@ use crate::core::playlists::{self, NewPlaylist};
 use crate::core::scan::{start_scan_for, SCAN_ROLES};
 use crate::core::settings;
 use crate::db::DB;
-use crate::globals::send_user_event;
+use crate::globals::{send_user_event, send_user_event_now};
 use crate::import_queue::{Duplicates, ImportJob, JobOwner, IMPORT_QUEUE};
 use crate::ledger::{DuplicateRule, LEDGER};
 use crate::models::folder::Folder;
@@ -63,6 +63,190 @@ const LIBRARY_CHECK_CONCURRENCY: usize = 8;
 const BATCH_TRACK_CONCURRENCY: usize = 2;
 const MORNYE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MORNYE_POLL_TIMEOUT: Duration = Duration::from_secs(180);
+const MORNYE_ROW_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone)]
+struct StoredMornyeRow {
+    row: DownloadProgress,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct MornyeTransferStore {
+    by_user: HashMap<String, Vec<StoredMornyeRow>>,
+}
+
+static MORNYE_TRANSFER_ROWS: LazyLock<Mutex<MornyeTransferStore>> =
+    LazyLock::new(|| Mutex::new(MornyeTransferStore::default()));
+
+fn is_terminal_state(state: &DownloadState) -> bool {
+    matches!(
+        state,
+        DownloadState::Imported
+            | DownloadState::Completed
+            | DownloadState::ImportSkipped
+            | DownloadState::Failed(_)
+            | DownloadState::Cancelled
+    )
+}
+
+fn upsert_transfer_rows_at(
+    store: &mut MornyeTransferStore,
+    user_id: &str,
+    rows: &[DownloadProgress],
+    now: Instant,
+) {
+    let entries = store.by_user.entry(user_id.to_string()).or_default();
+    entries.retain(|e| {
+        !is_terminal_state(&e.row.state) || now.saturating_duration_since(e.updated_at) < MORNYE_ROW_TTL
+    });
+    for row in rows {
+        if let Some(existing) = entries.iter_mut().find(|e| e.row.id == row.id) {
+            if existing.row.state == DownloadState::Cancelled
+                && row.state != DownloadState::Cancelled
+            {
+                continue;
+            }
+            existing.row = row.clone();
+            existing.updated_at = now;
+        } else {
+            entries.push(StoredMornyeRow {
+                row: row.clone(),
+                updated_at: now,
+            });
+        }
+    }
+}
+
+fn upsert_transfer_rows(user_id: &str, rows: &[DownloadProgress]) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut store = MORNYE_TRANSFER_ROWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    upsert_transfer_rows_at(&mut store, user_id, rows, Instant::now());
+}
+
+fn active_transfer_rows_at(
+    store: &mut MornyeTransferStore,
+    user_id: &str,
+    now: Instant,
+) -> Vec<DownloadProgress> {
+    let Some(entries) = store.by_user.get_mut(user_id) else {
+        return Vec::new();
+    };
+    entries.retain(|e| {
+        !is_terminal_state(&e.row.state) || now.saturating_duration_since(e.updated_at) < MORNYE_ROW_TTL
+    });
+    let rows: Vec<DownloadProgress> = entries.iter().map(|e| e.row.clone()).collect();
+    if entries.is_empty() {
+        store.by_user.remove(user_id);
+    }
+    rows
+}
+
+/// Returns active and recently-finished Mornye batch transfer rows for `user_id` in stable order,
+/// pruning terminal rows older than 60 minutes.
+pub fn active_transfer_rows_for_user(user_id: &str) -> Vec<DownloadProgress> {
+    let mut store = MORNYE_TRANSFER_ROWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    active_transfer_rows_at(&mut store, user_id, Instant::now())
+}
+
+/// Removes all terminal Mornye transfer rows (`Imported`, `Completed`, `ImportSkipped`, `Failed`,
+/// `Cancelled`) for `user_id`, leaving active rows intact.
+pub fn clear_finished_for_user(user_id: &str) {
+    let mut store = MORNYE_TRANSFER_ROWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entries) = store.by_user.get_mut(user_id) else {
+        return;
+    };
+    entries.retain(|e| !is_terminal_state(&e.row.state));
+    if entries.is_empty() {
+        store.by_user.remove(user_id);
+    }
+}
+
+/// Removes terminal Mornye transfer rows matching any key in `items` (by `item` or `id`), or all
+/// terminal rows if `items` is empty.
+pub fn clear_finished_items_for_user(user_id: &str, items: &[String]) {
+    if items.is_empty() {
+        clear_finished_for_user(user_id);
+        return;
+    }
+    let mut store = MORNYE_TRANSFER_ROWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entries) = store.by_user.get_mut(user_id) else {
+        return;
+    };
+    entries.retain(|e| {
+        !is_terminal_state(&e.row.state)
+            || !items.iter().any(|k| k == &e.row.item || k == &e.row.id)
+    });
+    if entries.is_empty() {
+        store.by_user.remove(user_id);
+    }
+}
+
+/// Marks a queued or active Mornye transfer row as `Cancelled` for `user_id`. Returns `true` if a
+/// matching active row was found and cancelled.
+pub fn cancel_track_for_user(user_id: &str, id: &str) -> bool {
+    let cancelled_row = {
+        let mut store = MORNYE_TRANSFER_ROWS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entries) = store.by_user.get_mut(user_id) else {
+            return false;
+        };
+        let Some(entry) = entries.iter_mut().find(|e| e.row.id == id) else {
+            return false;
+        };
+        if is_terminal_state(&entry.row.state) {
+            return false;
+        }
+        entry.row.state = DownloadState::Cancelled;
+        entry.row.speed = 0.0;
+        entry.updated_at = Instant::now();
+        entry.row.clone()
+    };
+    send_user_event_now(&UserId::new(user_id), DownloadEvent::Progress(vec![cancelled_row]));
+    true
+}
+
+fn is_track_cancelled(user_id: &str, id: &str) -> bool {
+    let store = MORNYE_TRANSFER_ROWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store
+        .by_user
+        .get(user_id)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.row.id == id && e.row.state == DownloadState::Cancelled)
+        })
+}
+
+fn remove_transfer_row(user_id: &str, id: &str) {
+    let mut store = MORNYE_TRANSFER_ROWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entries) = store.by_user.get_mut(user_id) {
+        entries.retain(|e| e.row.id != id);
+        if entries.is_empty() {
+            store.by_user.remove(user_id);
+        }
+    }
+}
+
+async fn emit_mornye_progress(user: &UserId, rows: Vec<DownloadProgress>) {
+    upsert_transfer_rows(user.as_str(), &rows);
+    send_user_event(user, DownloadEvent::Progress(rows)).await;
+}
 
 /// Mounts `/api/mornye/*` routes on the Axum server router.
 pub fn router() -> Router {
@@ -675,7 +859,7 @@ async fn run_acquire_batch(
             row
         })
         .collect();
-    send_user_event(&ctx.id(), DownloadEvent::Progress(initial_rows)).await;
+    emit_mornye_progress(&ctx.id(), initial_rows).await;
 
     let navi = optional_navidrome(&ctx).await;
     let folder_target = PathBuf::from(&folder.path);
@@ -705,6 +889,11 @@ async fn run_acquire_batch(
             let skip_in_library = req.skip_in_library;
 
             async move {
+                let row_id = format!("{batch_id}:{idx}");
+                if is_track_cancelled(ctx.id().as_str(), &row_id) {
+                    return (idx, None);
+                }
+
                 // Check Navidrome first if we need to skip owned tracks or collect song IDs for a playlist.
                 let (in_lib, existing_song_id) = check_track_in_library(
                     navi.as_ref(),
@@ -714,6 +903,10 @@ async fn run_acquire_batch(
                     track.duration_s,
                 )
                 .await;
+
+                if is_track_cancelled(ctx.id().as_str(), &row_id) {
+                    return (idx, existing_song_id);
+                }
 
                 if skip_in_library && (track.in_library || in_lib) {
                     let mut row = make_batch_row(
@@ -725,7 +918,7 @@ async fn run_acquire_batch(
                         DownloadState::ImportSkipped,
                     );
                     row.skip = Some(SkipKind::AlreadyInLibrary);
-                    send_user_event(&ctx.id(), DownloadEvent::Progress(vec![row])).await;
+                    emit_mornye_progress(&ctx.id(), vec![row]).await;
                     return (idx, existing_song_id);
                 }
 
@@ -737,7 +930,7 @@ async fn run_acquire_batch(
                     &track,
                     DownloadState::InProgress,
                 );
-                send_user_event(&ctx.id(), DownloadEvent::Progress(vec![row.clone()])).await;
+                emit_mornye_progress(&ctx.id(), vec![row.clone()]).await;
 
                 let mornye_services: Vec<String> = match backend {
                     MornyeAcquireBackend::YoutubeMusic => vec!["youtube_music".to_string()],
@@ -787,11 +980,15 @@ async fn run_acquire_batch(
 
                 match mornye_attempt {
                     Ok(landed_path) => {
+                        if is_track_cancelled(ctx.id().as_str(), &row_id) {
+                            let _ = tokio::fs::remove_file(&landed_path).await;
+                            return (idx, existing_song_id);
+                        }
                         // Hand off through Soulbeet's existing BeetsImporter -> /music/<user> pipeline.
                         let mut import_row = row.clone();
                         import_row.state = DownloadState::Importing;
                         import_row.local_path = Some(landed_path.to_string_lossy().to_string());
-                        send_user_event(&ctx.id(), DownloadEvent::Progress(vec![import_row.clone()])).await;
+                        emit_mornye_progress(&ctx.id(), vec![import_row.clone()]).await;
 
                         let job = ImportJob {
                             sources: vec![landed_path.clone()],
@@ -820,31 +1017,34 @@ async fn run_acquire_batch(
                                 let mut done_row = import_row;
                                 done_row.state = DownloadState::Imported;
                                 done_row.percent = 100.0;
-                                send_user_event(&ctx.id(), DownloadEvent::Progress(vec![done_row])).await;
+                                emit_mornye_progress(&ctx.id(), vec![done_row]).await;
                             }
                             ImportOutcome::Failed { message, .. }
                             | ImportOutcome::LookupFailed { message, .. }
                             | ImportOutcome::Refused { issue: message } => {
                                 let mut failed_row = import_row;
                                 failed_row.state = DownloadState::Failed(message);
-                                send_user_event(&ctx.id(), DownloadEvent::Progress(vec![failed_row])).await;
+                                emit_mornye_progress(&ctx.id(), vec![failed_row]).await;
                             }
                             ImportOutcome::TimedOut { .. } => {
                                 let mut failed_row = import_row;
                                 failed_row.state = DownloadState::Failed("Beets import timed out".into());
-                                send_user_event(&ctx.id(), DownloadEvent::Progress(vec![failed_row])).await;
+                                emit_mornye_progress(&ctx.id(), vec![failed_row]).await;
                             }
                         }
                         return (idx, existing_song_id);
                     }
                     Err(mornye_err) => {
+                        if is_track_cancelled(ctx.id().as_str(), &row_id) {
+                            return (idx, existing_song_id);
+                        }
                         let allow_slskd_fallback = matches!(
                             backend,
                             MornyeAcquireBackend::Auto | MornyeAcquireBackend::Slskd
                         );
                         if !allow_slskd_fallback {
                             let failed_row = row.failed_with(mornye_err);
-                            send_user_event(&ctx.id(), DownloadEvent::Progress(vec![failed_row])).await;
+                            emit_mornye_progress(&ctx.id(), vec![failed_row]).await;
                             return (idx, existing_song_id);
                         }
 
@@ -861,10 +1061,13 @@ async fn run_acquire_batch(
                         )
                         .await
                         {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                // Handed off to ledger-tracked slskd acquisition; drop the Mornye placeholder row.
+                                remove_transfer_row(ctx.id().as_str(), &row_id);
+                            }
                             Err(slskd_err) => {
                                 let failed_row = row.failed_with(slskd_err);
-                                send_user_event(&ctx.id(), DownloadEvent::Progress(vec![failed_row])).await;
+                                emit_mornye_progress(&ctx.id(), vec![failed_row]).await;
                             }
                         }
                     }
@@ -973,6 +1176,16 @@ async fn acquire_via_mornye(
     let mut poll_errors = 0u32;
 
     loop {
+        if is_track_cancelled(ctx.id().as_str(), &row.id) {
+            let _ = client.cancel_download(&mornye_id).await;
+            let _ = tokio::fs::remove_dir_all(&local_staging).await;
+            return Err(Failure::new(
+                FailureCode::TransferAborted,
+                Stage::Transfer,
+                RetryAdvice::NotRetryable,
+                "Cancelled by user",
+            ));
+        }
         if tokio::time::Instant::now() >= deadline {
             let _ = client.cancel_download(&mornye_id).await;
             let _ = tokio::fs::remove_dir_all(&local_staging).await;
@@ -984,6 +1197,17 @@ async fn acquire_via_mornye(
             ));
         }
         tokio::time::sleep(MORNYE_POLL_INTERVAL).await;
+
+        if is_track_cancelled(ctx.id().as_str(), &row.id) {
+            let _ = client.cancel_download(&mornye_id).await;
+            let _ = tokio::fs::remove_dir_all(&local_staging).await;
+            return Err(Failure::new(
+                FailureCode::TransferAborted,
+                Stage::Transfer,
+                RetryAdvice::NotRetryable,
+                "Cancelled by user",
+            ));
+        }
 
         let job = match client.get_download(&mornye_id).await {
             Ok(j) => {
@@ -1023,7 +1247,7 @@ async fn acquire_via_mornye(
         if let Some(pct) = job.effective_progress_percent() {
             row.percent = pct.clamp(0.0, 99.0);
         }
-        send_user_event(&ctx.id(), DownloadEvent::Progress(vec![row.clone()])).await;
+        emit_mornye_progress(&ctx.id(), vec![row.clone()]).await;
 
         if job.is_done() {
             break;
@@ -1475,5 +1699,121 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_batch.status(), StatusCode::UNAUTHORIZED);
         let _ = to_bytes(unauth_batch.into_body(), 1024).await.unwrap();
+    }
+
+    fn sample_mornye_row(id: &str, item: &str, state: DownloadState) -> DownloadProgress {
+        let mut row = DownloadProgress::queued(id.to_string(), "mornye".to_string(), item.to_string(), 100);
+        row.state = state;
+        row.backend = Some("mornye".to_string());
+        row.batch_id = Some("batch-1".to_string());
+        row.batch_label = Some("Test Album".to_string());
+        row
+    }
+
+    #[test]
+    fn active_transfer_rows_isolates_users_and_preserves_updates() {
+        let alice = "mornye-test-alice-1";
+        let bob = "mornye-test-bob-1";
+        clear_finished_for_user(alice);
+        clear_finished_for_user(bob);
+
+        let queued = sample_mornye_row("b1:0", "Artist - Track 1", DownloadState::Queued);
+        let downloading = sample_mornye_row("b1:1", "Artist - Track 2", DownloadState::InProgress);
+        let imported = sample_mornye_row("b1:2", "Artist - Track 3", DownloadState::Imported);
+        upsert_transfer_rows(alice, &[queued, downloading, imported]);
+
+        let mut updated_dl = sample_mornye_row("b1:1", "Artist - Track 2", DownloadState::InProgress);
+        updated_dl.percent = 55.0;
+        upsert_transfer_rows(alice, &[updated_dl]);
+
+        let alice_rows = active_transfer_rows_for_user(alice);
+        assert_eq!(alice_rows.len(), 3);
+        assert_eq!(alice_rows[0].id, "b1:0");
+        assert_eq!(alice_rows[0].state, DownloadState::Queued);
+        assert_eq!(alice_rows[1].id, "b1:1");
+        assert_eq!(alice_rows[1].percent, 55.0);
+        assert_eq!(alice_rows[2].id, "b1:2");
+        assert_eq!(alice_rows[2].state, DownloadState::Imported);
+
+        assert!(active_transfer_rows_for_user(bob).is_empty());
+
+        // Clean up global store for this test user.
+        for id in ["b1:0", "b1:1", "b1:2"] {
+            remove_transfer_row(alice, id);
+        }
+    }
+
+    #[test]
+    fn clear_finished_for_user_removes_terminal_and_keeps_active_rows() {
+        let user = "mornye-test-clear-1";
+        let rows = vec![
+            sample_mornye_row("c1:0", "Track Queued", DownloadState::Queued),
+            sample_mornye_row("c1:1", "Track Downloading", DownloadState::InProgress),
+            sample_mornye_row("c1:2", "Track Importing", DownloadState::Importing),
+            sample_mornye_row("c1:3", "Track Imported", DownloadState::Imported),
+            sample_mornye_row("c1:4", "Track Completed", DownloadState::Completed),
+            sample_mornye_row("c1:5", "Track Failed", DownloadState::Failed("err".into())),
+            sample_mornye_row("c1:6", "Track Cancelled", DownloadState::Cancelled),
+        ];
+        upsert_transfer_rows(user, &rows);
+
+        clear_finished_for_user(user);
+
+        let remaining = active_transfer_rows_for_user(user);
+        let ids: Vec<&str> = remaining.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["c1:0", "c1:1", "c1:2"]);
+
+        for id in ["c1:0", "c1:1", "c1:2"] {
+            remove_transfer_row(user, id);
+        }
+    }
+
+    #[test]
+    fn cancel_track_marks_active_row_cancelled_and_rejects_terminal() {
+        let user = "mornye-test-cancel-1";
+        let rows = vec![
+            sample_mornye_row("x1:0", "Track Running", DownloadState::InProgress),
+            sample_mornye_row("x1:1", "Track Done", DownloadState::Imported),
+        ];
+        upsert_transfer_rows(user, &rows);
+
+        assert!(cancel_track_for_user(user, "x1:0"));
+        assert!(!cancel_track_for_user(user, "x1:1"));
+        assert!(!cancel_track_for_user(user, "missing"));
+
+        // A stale progress update must not un-cancel a cancelled track.
+        upsert_transfer_rows(
+            user,
+            &[sample_mornye_row("x1:0", "Track Running", DownloadState::InProgress)],
+        );
+
+        let after = active_transfer_rows_for_user(user);
+        assert_eq!(after[0].state, DownloadState::Cancelled);
+        assert_eq!(after[1].state, DownloadState::Imported);
+
+        for id in ["x1:0", "x1:1"] {
+            remove_transfer_row(user, id);
+        }
+    }
+
+    #[test]
+    fn active_transfer_rows_prunes_expired_terminal_rows() {
+        let mut store = MornyeTransferStore::default();
+        let user = "mornye-test-ttl";
+        let t0 = Instant::now();
+        upsert_transfer_rows_at(
+            &mut store,
+            user,
+            &[
+                sample_mornye_row("t1:0", "Active", DownloadState::InProgress),
+                sample_mornye_row("t1:1", "Old Done", DownloadState::Imported),
+            ],
+            t0,
+        );
+
+        let after_61m = t0 + Duration::from_secs(61 * 60);
+        let kept = active_transfer_rows_at(&mut store, user, after_61m);
+        let ids: Vec<&str> = kept.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1:0"]);
     }
 }

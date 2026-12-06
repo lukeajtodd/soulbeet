@@ -146,6 +146,16 @@ fn first_frames(
     build.into_iter().chain(rows).collect()
 }
 
+#[cfg(feature = "server")]
+async fn snapshot_rows_for_user(
+    db: &sqlx::SqlitePool,
+    user: &UserId,
+) -> Result<Vec<DownloadProgress>, sqlx::Error> {
+    let mut rows = crate::ledger::store::open_rows(db, user).await?;
+    rows.extend(crate::mornye::active_transfer_rows_for_user(user.as_str()));
+    Ok(rows)
+}
+
 /// What a socket sends for one receive from `user`'s channel, or why it closes. Events carry
 /// changed rows only, and the ones a lag skipped may hold a file's last row, so after a lag a
 /// client that asked for snapshots gets the snapshot again; the events kept after the skipped
@@ -165,7 +175,7 @@ async fn frame_for(
             if snapshot != Some(true) {
                 return Err("it lagged and its client takes no snapshot".to_string());
             }
-            crate::ledger::store::open_rows(db, user)
+            snapshot_rows_for_user(db, user)
                 .await
                 .map(DownloadEvent::Snapshot)
                 .map_err(|e| {
@@ -227,7 +237,7 @@ pub async fn download_updates_ws(
     // then shows the slot's stored row until its next one. Without the read the socket would
     // leave the panel's rows as an earlier socket left them, so the client is refused and tries
     // again.
-    let rows = crate::ledger::store::open_rows(&crate::db::DB, &user)
+    let rows = snapshot_rows_for_user(&crate::db::DB, &user)
         .await
         .map_err(|e| {
             warn!("Could not read the unfinished downloads of user {user}: {e}");
@@ -323,6 +333,9 @@ pub struct CancelDownloadRequest {
 
 #[post("/api/downloads/cancel", auth: AuthSession)]
 pub async fn cancel_download(req: CancelDownloadRequest) -> Result<(), ServerFnError> {
+    if crate::mornye::cancel_track_for_user(auth.0.id().as_str(), &req.id) {
+        return Ok(());
+    }
     crate::core::acquire::cancel(
         &auth.0,
         &crate::services::Registry,
@@ -386,7 +399,13 @@ pub async fn discard_import_retry(item: String) -> Result<Vec<String>, ServerFnE
 /// or needs-attention imports are never forgotten by "Clear completed".
 #[post("/api/downloads/forget-retries", auth: AuthSession)]
 pub async fn forget_import_retries(items: Vec<String>) -> Result<(), ServerFnError> {
-    crate::import_queue::forget_terminal_retries(&auth.0.id(), &items);
+    let user_id = auth.0.id();
+    crate::import_queue::forget_terminal_retries(&user_id, &items);
+    if items.is_empty() {
+        crate::mornye::clear_finished_for_user(user_id.as_str());
+    } else {
+        crate::mornye::clear_finished_items_for_user(user_id.as_str(), &items);
+    }
     Ok(())
 }
 
