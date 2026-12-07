@@ -29,6 +29,7 @@ use shared::mornye::{
     MornyeResolveResponse, MornyeResolvedTrack, MornyeSearchAlbum, MornyeSearchPlaylist,
     MornyeSearchResponse, MornyeSearchTrack, MornyeSourcesResponse, DEFAULT_AUTO_SERVICES,
 };
+use shared::search_norm::fold_search_text;
 use soulbeet::mornye::{
     discover_audio_files, fill_missing_tags, staging_dirs, MornyeApiTrack, MornyeClient,
     MornyeStartDownloadRequest,
@@ -282,6 +283,305 @@ async fn optional_navidrome(ctx: &UserCtx) -> Option<Arc<NavidromeClient>> {
     }
 }
 
+fn strip_artist_feat(artist: &str) -> String {
+    let trimmed = artist.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close_ch) = close {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != close_ch {
+                j += 1;
+            }
+            if j < chars.len() {
+                if byte_idx > 0 {
+                    let inner = &trimmed[byte_idx + ch.len_utf8()..chars[j].0];
+                    if is_feat_group(&fold_search_text(inner)) {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                out.push_str(&trimmed[byte_idx..chars[j].0 + close_ch.len_utf8()]);
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    let lower = out.to_ascii_lowercase();
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " with "] {
+        if let Some(pos) = lower.find(marker) {
+            let head = out[..pos].trim();
+            if !head.is_empty() {
+                return head.to_string();
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn split_artist_display_names(artist: &str) -> Vec<String> {
+    let mut normalized = artist
+        .replace(['(', ')', '[', ']'], " ")
+        .replace([',', ';', '×'], "\n");
+    for sep in [
+        " & ",
+        " + ",
+        " / ",
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " with ",
+        " vs. ",
+        " vs ",
+        " x ",
+    ] {
+        let mut rebuilt = String::with_capacity(normalized.len());
+        let lower = normalized.to_ascii_lowercase();
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(sep) {
+            let idx = start + rel;
+            rebuilt.push_str(&normalized[start..idx]);
+            rebuilt.push('\n');
+            start = idx + sep.len();
+        }
+        rebuilt.push_str(&normalized[start..]);
+        normalized = rebuilt;
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for part in normalized.lines() {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let folded = fold_search_text(p);
+        if !folded.is_empty() && seen.insert(folded) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+fn split_artist_tokens(artist: &str) -> Vec<String> {
+    split_artist_display_names(artist)
+        .into_iter()
+        .map(|p| fold_search_text(&p))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn artist_search_candidates(artist: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |cand: String| {
+        let trimmed = cand.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            candidates.push(trimmed);
+        }
+    };
+
+    push(strip_artist_feat(artist));
+    for part in split_artist_display_names(artist) {
+        push(part);
+    }
+    push(artist.to_string());
+    candidates
+}
+
+fn is_feat_group(folded_inner: &str) -> bool {
+    folded_inner == "feat"
+        || folded_inner == "ft"
+        || folded_inner == "featuring"
+        || folded_inner.starts_with("feat ")
+        || folded_inner.starts_with("ft ")
+        || folded_inner.starts_with("featuring ")
+}
+
+fn is_benign_edition_group(folded_inner: &str) -> bool {
+    let words: Vec<&str> = folded_inner.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    let has = |w: &str| words.contains(&w);
+    // Preserve remix/edit/live/version/mix qualifiers so distinct recordings never collide.
+    if has("remix")
+        || has("rmx")
+        || has("edit")
+        || has("mix")
+        || has("live")
+        || has("unplugged")
+        || has("acoustic")
+        || has("demo")
+        || has("instrumental")
+        || has("karaoke")
+        || has("cover")
+        || has("version")
+        || has("vip")
+        || has("dub")
+        || has("rework")
+        || has("bootleg")
+        || has("mashup")
+        || has("extended")
+        || has("short")
+        || has("radio")
+        || has("original")
+        || has("session")
+        || has("slowed")
+        || has("sped")
+    {
+        return false;
+    }
+    has("remaster")
+        || has("remastered")
+        || has("explicit")
+        || has("clean")
+        || has("deluxe")
+        || has("anniversary")
+        || has("reissue")
+        || has("bonus")
+        || has("mono")
+        || has("stereo")
+}
+
+fn strip_inline_title_feat(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    for marker in [" feat. ", " ft. ", " featuring ", " feat ", " ft "] {
+        if let Some(pos) = lower.find(marker) {
+            let head = s[..pos].trim();
+            if head.is_empty() {
+                continue;
+            }
+            let rest = &s[pos + marker.len()..];
+            // Keep any trailing parenthetical/bracketed qualifier such as "(Dubstep Remix)".
+            let tail_qualifier = rest
+                .find(['(', '['])
+                .map(|idx| rest[idx..].trim())
+                .unwrap_or("");
+            return if tail_qualifier.is_empty() {
+                head.to_string()
+            } else {
+                format!("{head} {tail_qualifier}")
+            };
+        }
+    }
+    s.trim().to_string()
+}
+
+fn strip_title_qualifiers(title: &str, strip_benign_editions: bool) -> String {
+    let trimmed = title.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close_ch) = close {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != close_ch {
+                j += 1;
+            }
+            if j < chars.len() {
+                if byte_idx > 0 {
+                    let inner = &trimmed[byte_idx + ch.len_utf8()..chars[j].0];
+                    let folded = fold_search_text(inner);
+                    if is_feat_group(&folded)
+                        || (strip_benign_editions && is_benign_edition_group(&folded))
+                    {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                out.push_str(&trimmed[byte_idx..chars[j].0 + close_ch.len_utf8()]);
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    let mut res = strip_inline_title_feat(&out);
+    for sep in [" - ", " \u{2010} ", " \u{2013} ", " \u{2014} "] {
+        if let Some((head, tail)) = res.rsplit_once(sep) {
+            let folded_tail = fold_search_text(tail);
+            if (is_feat_group(&folded_tail)
+                || (strip_benign_editions && is_benign_edition_group(&folded_tail)))
+                && !head.trim().is_empty()
+            {
+                res = head.trim().to_string();
+                break;
+            }
+        }
+    }
+
+    let collapsed = res.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        trimmed.to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn strip_title_feat_for_search(title: &str) -> String {
+    strip_title_qualifiers(title, false)
+}
+
+fn normalize_title_for_library_match(title: &str) -> String {
+    fold_search_text(&strip_title_qualifiers(title, true))
+}
+
+fn artists_match_for_library(a: &str, b: &str) -> bool {
+    let primary_a = fold_search_text(&strip_artist_feat(a));
+    let primary_b = fold_search_text(&strip_artist_feat(b));
+    if !primary_a.is_empty() && primary_a == primary_b {
+        return true;
+    }
+
+    let parts_a = split_artist_tokens(a);
+    let parts_b = split_artist_tokens(b);
+    if parts_a.is_empty() || parts_b.is_empty() {
+        return false;
+    }
+
+    parts_a.iter().all(|p| parts_b.contains(p)) || parts_b.iter().all(|p| parts_a.contains(p))
+}
+
+fn tracks_match_for_library(
+    ref_artist: &str,
+    ref_title: &str,
+    lib_artist: &str,
+    lib_title: &str,
+) -> bool {
+    let norm_ref_title = normalize_title_for_library_match(ref_title);
+    let norm_lib_title = normalize_title_for_library_match(lib_title);
+    if norm_ref_title.is_empty() || norm_ref_title != norm_lib_title {
+        return false;
+    }
+    artists_match_for_library(ref_artist, lib_artist)
+}
+
 async fn check_track_in_library(
     navi: Option<&Arc<NavidromeClient>>,
     artist: &str,
@@ -299,16 +599,40 @@ async fn check_track_in_library(
         recording_mbid: None,
         duration_s,
     };
-    match find(navi, &reference).await {
-        Ok(found) => match found.matches.into_iter().next() {
-            Some(m) => {
-                let exact = matches!(m.how.kind, MatchKind::Mbid | MatchKind::Exact);
-                (exact, Some(m.song.song_id))
+    if let Ok(found) = find(navi, &reference).await {
+        for m in &found.matches {
+            if matches!(m.how.kind, MatchKind::Mbid | MatchKind::Exact)
+                || tracks_match_for_library(
+                    artist,
+                    title,
+                    m.song.artist.as_deref().unwrap_or(""),
+                    &m.song.title,
+                )
+            {
+                return (true, Some(m.song.song_id.clone()));
             }
-            None => (false, None),
-        },
-        Err(_) => (false, None),
+        }
     }
+
+    // Fallback: Navidrome's `title` text filter requires every query word to match, so a
+    // multi-artist/feat track misses a library entry tagged under a single/primary artist.
+    let clean_title = strip_title_feat_for_search(title);
+    let title_changed = clean_title != title.trim();
+    for cand in artist_search_candidates(artist).into_iter().take(6) {
+        if !title_changed && cand.eq_ignore_ascii_case(artist.trim()) {
+            continue;
+        }
+        let query = format!("{cand} {clean_title}");
+        if let Ok(songs) = navi.find_songs(&query, 0, 50).await {
+            for song in songs {
+                if tracks_match_for_library(artist, title, &song.artist, &song.title) {
+                    return (true, Some(song.id));
+                }
+            }
+        }
+    }
+
+    (false, None)
 }
 
 /// `GET /api/mornye/sources`
@@ -1435,6 +1759,19 @@ async fn acquire_via_slskd(
     Ok(())
 }
 
+/// Filters `incoming_ids` to song IDs not already in `existing_ids`, deduplicating
+/// `incoming_ids` while preserving order.
+fn filter_new_playlist_song_ids(existing_ids: &[String], incoming_ids: &[String]) -> Vec<String> {
+    let mut seen: HashSet<&str> = existing_ids.iter().map(String::as_str).collect();
+    let mut to_add = Vec::new();
+    for sid in incoming_ids {
+        if seen.insert(sid.as_str()) {
+            to_add.push(sid.clone());
+        }
+    }
+    to_add
+}
+
 async fn finalize_batch_playlist(
     ctx: &UserCtx,
     navi: Option<&Arc<NavidromeClient>>,
@@ -1481,15 +1818,10 @@ async fn finalize_batch_playlist(
         }
     }
 
-    let mut song_ids = Vec::new();
-    let mut seen = HashSet::new();
-    for i in 0..tracks.len() {
-        if let Some(Some(sid)) = by_idx.get(&i) {
-            if seen.insert(sid.clone()) {
-                song_ids.push(sid.clone());
-            }
-        }
-    }
+    let raw_song_ids: Vec<String> = (0..tracks.len())
+        .filter_map(|i| by_idx.get(&i).and_then(|s| s.as_ref()).cloned())
+        .collect();
+    let song_ids = filter_new_playlist_song_ids(&[], &raw_song_ids);
     if song_ids.is_empty() {
         info!(
             "Playlist '{playlist_name}' has no indexed Navidrome tracks yet after batch completion"
@@ -1501,9 +1833,32 @@ async fn finalize_batch_playlist(
         Ok(existing) => {
             if let Some(found) = existing
                 .into_iter()
-                .find(|p| p.name.trim().eq_ignore_ascii_case(playlist_name))
+                .find(|p| p.owned && p.name.trim().eq_ignore_ascii_case(playlist_name))
             {
-                if let Err(err) = playlists::add_tracks(&navi, ctx, &found.playlist_id, &song_ids, None).await {
+                let existing_ids = match playlists::get(&navi, ctx, &found.playlist_id).await {
+                    Ok((_, entries)) => entries
+                        .into_iter()
+                        .map(|e| e.song.song_id)
+                        .collect::<Vec<_>>(),
+                    Err(err) => {
+                        warn!(
+                            "Could not read existing tracks of Navidrome playlist '{playlist_name}': {}",
+                            err.message
+                        );
+                        return;
+                    }
+                };
+                let to_add = filter_new_playlist_song_ids(&existing_ids, &song_ids);
+                if to_add.is_empty() {
+                    info!(
+                        "Navidrome playlist '{playlist_name}' already contains all {} batch track(s)",
+                        song_ids.len()
+                    );
+                    return;
+                }
+                if let Err(err) =
+                    playlists::add_tracks(&navi, ctx, &found.playlist_id, &to_add, None).await
+                {
                     warn!("Failed to append tracks to Navidrome playlist '{playlist_name}': {err:?}");
                 }
                 return;
@@ -1815,5 +2170,258 @@ mod tests {
         let kept = active_transfer_rows_at(&mut store, user, after_61m);
         let ids: Vec<&str> = kept.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["t1:0"]);
+    }
+
+    #[test]
+    fn playlist_append_deduplicates_existing_and_incoming_song_ids() {
+        let existing = vec!["s1".to_string(), "s2".to_string()];
+        let incoming = vec![
+            "s2".to_string(),
+            "s3".to_string(),
+            "s3".to_string(),
+            "s4".to_string(),
+            "s1".to_string(),
+            "s4".to_string(),
+        ];
+        assert_eq!(
+            filter_new_playlist_song_ids(&existing, &incoming),
+            vec!["s3".to_string(), "s4".to_string()]
+        );
+
+        let all_present = vec!["s2".to_string(), "s1".to_string(), "s2".to_string()];
+        assert!(filter_new_playlist_song_ids(&existing, &all_present).is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalize_batch_playlist_skips_existing_and_duplicate_tracks_via_navidrome_stub() {
+        use crate::core::test_ctx;
+        use crate::test_navidrome::{
+            native_playlist, native_songs, playlist_body, playlist_rows, playlists_body,
+            NavidromeStub, ADVENT, AWAY, HOLY, SILENT,
+        };
+
+        let navi = NavidromeStub::start();
+        let ctx = test_ctx("alice");
+
+        // Existing "Meet Mandy" playlist already contains HOLY and SILENT.
+        navi.answer(
+            "/rest/getPlaylists",
+            &[
+                &playlists_body(&[(ADVENT, "Meet Mandy", "alice", false)]),
+                &playlists_body(&[(ADVENT, "Meet Mandy", "alice", false)]),
+            ],
+        );
+        navi.answer(
+            "/rest/getPlaylist",
+            &[
+                // 1st run: read existing tracks before append + read inside add_tracks + readback
+                &playlist_body(ADVENT, "Meet Mandy", "alice", false, "", &[HOLY, SILENT]),
+                &playlist_body(ADVENT, "Meet Mandy", "alice", false, "", &[HOLY, SILENT]),
+                &playlist_body(
+                    ADVENT,
+                    "Meet Mandy",
+                    "alice",
+                    false,
+                    "",
+                    &[HOLY, SILENT, AWAY],
+                ),
+                // 2nd run: all 3 tracks already present -> no updatePlaylist call
+                &playlist_body(
+                    ADVENT,
+                    "Meet Mandy",
+                    "alice",
+                    false,
+                    "",
+                    &[HOLY, SILENT, AWAY],
+                ),
+            ],
+        );
+        navi.answer(
+            &format!("/api/playlist/{ADVENT}"),
+            &[&native_playlist(ADVENT, "Meet Mandy", 2, false, None)],
+        );
+        navi.answer(
+            &format!("/api/playlist/{ADVENT}/tracks"),
+            &[
+                &playlist_rows(&[(1, HOLY.0, HOLY.1, false), (2, SILENT.0, SILENT.1, false)]),
+                &playlist_rows(&[(1, HOLY.0, HOLY.1, false), (2, SILENT.0, SILENT.1, false)]),
+                &playlist_rows(&[
+                    (1, HOLY.0, HOLY.1, false),
+                    (2, SILENT.0, SILENT.1, false),
+                    (3, AWAY.0, AWAY.1, false),
+                ]),
+                &playlist_rows(&[
+                    (1, HOLY.0, HOLY.1, false),
+                    (2, SILENT.0, SILENT.1, false),
+                    (3, AWAY.0, AWAY.1, false),
+                ]),
+            ],
+        );
+        navi.answer("/api/song", &[&native_songs(&[(AWAY.0, false)])]);
+
+        let mk_track = |title: &str| MornyeAcquireTrack {
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_s: None,
+            external_url: None,
+            isrc: None,
+            in_library: false,
+        };
+        let batch_tracks = vec![
+            mk_track(HOLY.1),
+            mk_track(SILENT.1),
+            mk_track(AWAY.1),
+            mk_track(AWAY.1),
+        ];
+        let initial_matches = vec![
+            (0, Some(HOLY.0.to_string())),
+            (1, Some(SILENT.0.to_string())),
+            (2, Some(AWAY.0.to_string())),
+            (3, Some(AWAY.0.to_string())),
+        ];
+
+        // 1st finalize appends ONLY AWAY.0 (skipping HOLY.0, SILENT.0, and duplicate AWAY.0).
+        finalize_batch_playlist(
+            &ctx,
+            Some(&navi.client()),
+            "Meet Mandy",
+            &batch_tracks,
+            &initial_matches,
+        )
+        .await;
+
+        let updates_after_first = navi.posted("/rest/updatePlaylist");
+        assert_eq!(updates_after_first.len(), 1);
+        assert!(updates_after_first[0].contains(&format!("songIdToAdd={}", AWAY.0)));
+        assert!(!updates_after_first[0].contains(HOLY.0));
+        assert!(!updates_after_first[0].contains(SILENT.0));
+
+        // 2nd finalize sees all tracks already present and does NOT call updatePlaylist again.
+        finalize_batch_playlist(
+            &ctx,
+            Some(&navi.client()),
+            "Meet Mandy",
+            &batch_tracks,
+            &initial_matches,
+        )
+        .await;
+        let updates_after_second = navi.posted("/rest/updatePlaylist");
+        assert_eq!(updates_after_second.len(), 1);
+    }
+
+    #[test]
+    fn library_match_handles_multi_artist_and_feat_without_confusing_versions() {
+        // Multi-artist / feat. variants match when normalized title matches.
+        assert!(tracks_match_for_library(
+            "Mersiv, ALLEYCVT & Seeka",
+            "Dawn",
+            "ALLEYCVT",
+            "Dawn",
+        ));
+        assert!(tracks_match_for_library(
+            "ALLEYCVT",
+            "Dawn",
+            "Mersiv, ALLEYCVT & Seeka",
+            "Dawn",
+        ));
+        assert!(tracks_match_for_library(
+            "Artist A, Artist B",
+            "Signal",
+            "Artist A",
+            "Signal",
+        ));
+        assert!(tracks_match_for_library(
+            "Kelly Rowland feat. Lil Wayne",
+            "Motivation",
+            "Kelly Rowland",
+            "Motivation",
+        ));
+        assert!(tracks_match_for_library(
+            "Kelly Rowland",
+            "Motivation (feat. Lil Wayne)",
+            "Kelly Rowland ft. Lil Wayne",
+            "Motivation",
+        ));
+        assert!(tracks_match_for_library(
+            "Artist A",
+            "Crave You (Dubstep Remix) [Explicit]",
+            "Artist A feat. Guest",
+            "Crave You (Dubstep Remix)",
+        ));
+
+        // Remix / Edit / Live qualifiers must NOT be confused.
+        assert!(!tracks_match_for_library(
+            "Flight Facilities",
+            "Crave You (Dubstep Remix)",
+            "Flight Facilities",
+            "Crave You (Radio Edit)",
+        ));
+        assert!(!tracks_match_for_library(
+            "Flight Facilities",
+            "Crave You (Radio Edit)",
+            "Flight Facilities",
+            "Crave You",
+        ));
+        assert!(!tracks_match_for_library(
+            "Flight Facilities",
+            "Crave You (Live at Sydney)",
+            "Flight Facilities",
+            "Crave You",
+        ));
+        assert!(!tracks_match_for_library(
+            "Mersiv",
+            "Dawn",
+            "ALLEYCVT",
+            "Dawn",
+        ));
+    }
+
+    #[tokio::test]
+    async fn check_track_in_library_matches_multi_artist_collab_and_rejects_different_mixes() {
+        use crate::test_navidrome::{native_song, NavidromeStub};
+
+        let navi = NavidromeStub::start();
+        let alleycvt_dawn = native_song("song-dawn", "ALLEYCVT", "Dawn", 212.0, None);
+        let radio_edit = native_song(
+            "song-crave-edit",
+            "Flight Facilities",
+            "Crave You (Radio Edit)",
+            195.0,
+            None,
+        );
+
+        // Full multi-artist query misses in Navidrome, fallback per-artist query finds ALLEYCVT - Dawn.
+        navi.answer_when("/api/song", "title=ALLEYCVT+Dawn", 200, &format!("[{alleycvt_dawn}]"));
+        navi.answer_when(
+            "/api/song",
+            "Crave+You",
+            200,
+            &format!("[{radio_edit}]"),
+        );
+        navi.answer("/api/song", &["[]"]);
+
+        let client = navi.client();
+        let (in_lib, sid) = check_track_in_library(
+            Some(&client),
+            "Mersiv, ALLEYCVT & Seeka",
+            "Dawn",
+            None,
+            Some(212),
+        )
+        .await;
+        assert!(in_lib);
+        assert_eq!(sid.as_deref(), Some("song-dawn"));
+
+        let (mix_in_lib, mix_sid) = check_track_in_library(
+            Some(&client),
+            "Flight Facilities",
+            "Crave You (Dubstep Remix)",
+            None,
+            Some(240),
+        )
+        .await;
+        assert!(!mix_in_lib);
+        assert_eq!(mix_sid, None);
     }
 }
