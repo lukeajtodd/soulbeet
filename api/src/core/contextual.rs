@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Timelike, Utc};
+use rand::seq::SliceRandom;
 use shared::failure::{Failure, FailureCode, RetryAdvice, Stage};
 use shared::navidrome::{DiscoveryStatus, DiscoveryTrack};
 use shared::recommendation::{
@@ -3191,6 +3192,84 @@ pub(crate) async fn list_triage_queue_in(
 }
 
 const SEED_RADIO_SIMILAR_ARTISTS_LIMIT: usize = 12;
+const SEED_RADIO_TOP_TRACKS_LIMIT: usize = 8;
+
+/// Extracts the primary/lead artist from a collaboration or featuring credit
+/// (e.g. `"Mersiv, ALLEYCVT & Seeka"` -> `Some("Mersiv")`), returning `None`
+/// when no separator is present or the primary artist equals the full string.
+fn primary_artist_name(artist: &str) -> Option<String> {
+    const COLLAB_SEPS: &[&str] = &[
+        ",",
+        "&",
+        ";",
+        " feat. ",
+        " ft. ",
+        " featuring ",
+        " x ",
+        " with ",
+        " vs. ",
+    ];
+    let trimmed = artist.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let earliest = COLLAB_SEPS
+        .iter()
+        .filter_map(|sep| {
+            bytes
+                .windows(sep.len())
+                .position(|w| w.eq_ignore_ascii_case(sep.as_bytes()))
+        })
+        .min()?;
+    let primary = trimmed[..earliest].trim();
+    (!primary.is_empty() && primary != trimmed).then(|| primary.to_string())
+}
+
+fn normalize_genre_key(raw: &str) -> String {
+    discovery_name(&raw.replace(['-', '_'], " "))
+}
+
+fn song_genre_entries(song: &SubsonicSong) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in song.all_genres() {
+        for part in raw.split([',', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_genre_key(trimmed);
+            if !norm.is_empty() {
+                out.push((norm, trimmed.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn matching_song_genre(song: &SubsonicSong, seed_genres: &HashSet<String>) -> Option<String> {
+    song_genre_entries(song)
+        .into_iter()
+        .find(|(norm, _)| seed_genres.contains(norm))
+        .map(|(_, label)| label)
+}
+
+fn artist_matches_key(
+    artist_name: &str,
+    exact_key: &str,
+    primary_fallback_key: Option<&str>,
+) -> bool {
+    let artist_key = discovery_name(artist_name);
+    if artist_key.is_empty() {
+        return false;
+    }
+    if artist_key == exact_key || primary_fallback_key == Some(artist_key.as_str()) {
+        return true;
+    }
+    primary_artist_name(artist_name)
+        .map(|p| discovery_name(&p))
+        .is_some_and(|pk| pk == exact_key || primary_fallback_key == Some(pk.as_str()))
+}
 
 fn subsonic_to_seed_radio_track(
     song: &SubsonicSong,
@@ -3238,19 +3317,25 @@ fn make_seed_radio_candidate(
 }
 
 fn collect_owned_similar_artist_track(
-    all_songs: &[SubsonicSong],
+    shuffled_songs: &[&SubsonicSong],
     artist_key: &str,
     seed_artist: &str,
     limit: usize,
     owned_tracks: &mut Vec<SeedRadioTrack>,
     owned_keys: &mut HashSet<String>,
 ) {
-    for song in all_songs {
+    for &song in shuffled_songs {
         if owned_tracks.len() >= limit {
             break;
         }
+        if song.path.as_deref().is_some_and(is_staged_discovery_path) {
+            continue;
+        }
+        if matches!(normalized_rating(song.user_rating), Some(1..=2)) {
+            continue;
+        }
         let artist_name = song.artist.as_deref().unwrap_or("");
-        if discovery_name(artist_name) == artist_key {
+        if artist_matches_key(artist_name, artist_key, None) {
             let key = CandidateSet::key(artist_name, &song.title);
             if owned_keys.insert(key) {
                 owned_tracks.push(subsonic_to_seed_radio_track(
@@ -3320,7 +3405,9 @@ async fn deezer_seed_radio_fallback(
     deezer: &DeezerClient,
     seed_artist: &str,
     seed_artist_key: &str,
-    all_songs: &[SubsonicSong],
+    primary_seed_artist: Option<&str>,
+    primary_seed_artist_key: Option<&str>,
+    shuffled_songs: &[&SubsonicSong],
     limit: usize,
     prefetch_cap: usize,
     library_keys: &HashSet<String>,
@@ -3331,16 +3418,40 @@ async fn deezer_seed_radio_fallback(
     overflow_prefetch: &mut Vec<Candidate>,
     seen_prefetch: &mut HashSet<String>,
 ) {
-    let Some(dz_id) = resolve_deezer_artist_id(deezer, seed_artist, seed_artist_key).await else {
-        return;
+    let mut active_dz_id = resolve_deezer_artist_id(deezer, seed_artist, seed_artist_key).await;
+    let mut radio_tracks = match active_dz_id {
+        Some(id) => match deezer.artist_radio(id).await {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                warn!("Deezer artist_radio fallback failed for '{seed_artist}' ({id}): {e}");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
     };
 
-    let radio_tracks = match deezer.artist_radio(dz_id).await {
-        Ok(tracks) => tracks,
-        Err(e) => {
-            warn!("Deezer artist_radio fallback failed for '{seed_artist}' ({dz_id}): {e}");
-            Vec::new()
+    if radio_tracks.is_empty() {
+        if let (Some(primary), Some(primary_key)) = (primary_seed_artist, primary_seed_artist_key) {
+            if let Some(primary_id) = resolve_deezer_artist_id(deezer, primary, primary_key).await {
+                let primary_radio = match deezer.artist_radio(primary_id).await {
+                    Ok(tracks) => tracks,
+                    Err(e) => {
+                        warn!(
+                            "Deezer artist_radio primary fallback failed for '{primary}' ({primary_id}): {e}"
+                        );
+                        Vec::new()
+                    }
+                };
+                if !primary_radio.is_empty() || active_dz_id.is_none() {
+                    active_dz_id = Some(primary_id);
+                    radio_tracks = primary_radio;
+                }
+            }
         }
+    }
+
+    let Some(dz_id) = active_dz_id else {
+        return;
     };
 
     struct DeezerRelatedArtist {
@@ -3353,7 +3464,10 @@ async fn deezer_seed_radio_fallback(
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for tr in radio_tracks {
         let key = discovery_name(&tr.artist);
-        if key.is_empty() || key == seed_artist_key {
+        if key.is_empty()
+            || key == seed_artist_key
+            || primary_seed_artist_key == Some(key.as_str())
+        {
             continue;
         }
         if let Some(&idx) = by_key.get(&key) {
@@ -3374,7 +3488,8 @@ async fn deezer_seed_radio_fallback(
         // When Deezer has no artist radio for a niche artist, fall back to the seed artist's
         // unowned top tracks so the queue still gets discovery candidates.
         if prefetch_candidates.len() < prefetch_cap {
-            if let Ok(top) = deezer.artist_top_tracks(dz_id, 5).await {
+            if let Ok(mut top) = deezer.artist_top_tracks(dz_id, SEED_RADIO_TOP_TRACKS_LIMIT).await {
+                top.shuffle(&mut rand::rng());
                 for tr in top {
                     if prefetch_candidates.len() >= prefetch_cap {
                         break;
@@ -3405,10 +3520,10 @@ async fn deezer_seed_radio_fallback(
     }
 
     let total = related.len() as f64;
-    for (idx, rel) in related.into_iter().enumerate() {
+    for (idx, mut rel) in related.into_iter().enumerate() {
         similar_artist_keys.insert(rel.key.clone());
         collect_owned_similar_artist_track(
-            all_songs,
+            shuffled_songs,
             &rel.key,
             seed_artist,
             limit,
@@ -3424,7 +3539,8 @@ async fn deezer_seed_radio_fallback(
         let mut took_primary = false;
 
         if let Some(rel_id) = resolve_deezer_artist_id(deezer, &rel.name, &rel.key).await {
-            if let Ok(top) = deezer.artist_top_tracks(rel_id, 3).await {
+            if let Ok(mut top) = deezer.artist_top_tracks(rel_id, SEED_RADIO_TOP_TRACKS_LIMIT).await {
+                top.shuffle(&mut rand::rng());
                 for tr in top {
                     let album = (!tr.album.title.trim().is_empty()).then_some(tr.album.title);
                     let artist_name = tr.artist.name;
@@ -3455,6 +3571,7 @@ async fn deezer_seed_radio_fallback(
             }
         }
 
+        rel.radio_titles.shuffle(&mut rand::rng());
         for title in rel.radio_titles {
             let cand = make_seed_radio_candidate(
                 rel.name.clone(),
@@ -3489,7 +3606,9 @@ async fn blend_sparse_pending_discovery_tracks(
     user_id: &str,
     seed_artist: &str,
     seed_artist_key: &str,
+    primary_seed_artist_key: Option<&str>,
     similar_artist_keys: &HashSet<String>,
+    seed_genres: &HashSet<String>,
     all_songs: &[SubsonicSong],
     sparse_target: usize,
     owned_tracks: &mut Vec<SeedRadioTrack>,
@@ -3498,7 +3617,7 @@ async fn blend_sparse_pending_discovery_tracks(
     if owned_tracks.len() >= sparse_target {
         return;
     }
-    let pending = match DiscoveryTrackRow::pending_for_user_in(db, user_id).await {
+    let mut pending = match DiscoveryTrackRow::pending_for_user_in(db, user_id).await {
         Ok(rows) => rows,
         Err(e) => {
             warn!("Could not load pending discovery tracks for seed radio ({user_id}): {e}");
@@ -3508,6 +3627,7 @@ async fn blend_sparse_pending_discovery_tracks(
     if pending.is_empty() {
         return;
     }
+    pending.shuffle(&mut rand::rng());
 
     let song_by_id: HashMap<&str, &SubsonicSong> =
         all_songs.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -3555,10 +3675,11 @@ async fn blend_sparse_pending_discovery_tracks(
     };
 
     // Tier 1: artist-adjacent pending discovery tracks (seed or similar artists).
+    let mut genre_matched: Vec<(&DiscoveryTrack, String)> = Vec::new();
     let mut non_adjacent: Vec<&DiscoveryTrack> = Vec::new();
     for dt in &pending {
         let dt_artist_key = discovery_name(&dt.artist);
-        if dt_artist_key == seed_artist_key {
+        if artist_matches_key(&dt.artist, seed_artist_key, primary_seed_artist_key) {
             try_push_pending(
                 dt,
                 CandidateReason::MoreFromArtist {
@@ -3574,8 +3695,25 @@ async fn blend_sparse_pending_discovery_tracks(
                 },
             );
         } else if dt.pack_slug.is_none() && !dt.exclude_from_core_taste {
+            if !seed_genres.is_empty() {
+                if let Some(matched_genre) =
+                    resolve_song(dt).and_then(|s| matching_song_genre(s, seed_genres))
+                {
+                    genre_matched.push((dt, matched_genre));
+                    continue;
+                }
+            }
             non_adjacent.push(dt);
         }
+    }
+
+    // Tier 1.5: pending discovery tracks whose genre overlaps the seed song.
+    for (dt, matched_genre) in genre_matched {
+        let reason = dt.reason.as_deref().cloned().unwrap_or(CandidateReason::LibraryMatch {
+            mix_slug: "seed_radio".into(),
+            matched_genre: Some(matched_genre),
+        });
+        try_push_pending(dt, reason);
     }
 
     // Tier 2: general non-seasonal pending discovery tracks when owned tracks remain sparse.
@@ -3634,8 +3772,16 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
 
     let mut owned_tracks: Vec<SeedRadioTrack> = Vec::new();
     let mut owned_keys: HashSet<String> = HashSet::new();
+    let mut seed_genres: HashSet<String> = HashSet::new();
+    let mut has_pinned_seed = false;
 
-    if let Some(song_id) = req.seed_song_id.as_deref().filter(|s| !s.trim().is_empty()) {
+    let req_seed_song_id = req
+        .seed_song_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+
+    if let Some(song_id) = req_seed_song_id.as_deref() {
         if let Some(song) = navi
             .get_song(song_id)
             .await
@@ -3647,6 +3793,9 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
             if seed_track.is_none() {
                 seed_track = Some(song.title.clone());
             }
+            for (norm, _) in song_genre_entries(&song) {
+                seed_genres.insert(norm);
+            }
             let artist_name = song.artist.clone().unwrap_or_default();
             owned_keys.insert(CandidateSet::key(&artist_name, &song.title));
             owned_tracks.push(subsonic_to_seed_radio_track(
@@ -3656,6 +3805,7 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
                 },
                 None,
             ));
+            has_pinned_seed = true;
         }
     }
 
@@ -3668,13 +3818,66 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
         )
     })?;
 
+    let seed_artist_key = discovery_name(&seed_artist);
+    let primary_seed_artist = primary_artist_name(&seed_artist);
+    let primary_seed_artist_key = primary_seed_artist.as_deref().map(discovery_name);
+
+    let mut kb_seed_artist = seed_artist.clone();
     if seed_mbid.is_none() {
         seed_mbid = knowledge.resolve_artist(&seed_artist).await.ok().flatten();
+        if seed_mbid.is_none() {
+            if let Some(ref primary) = primary_seed_artist {
+                seed_mbid = knowledge.resolve_artist(primary).await.ok().flatten();
+                if seed_mbid.is_some() {
+                    kb_seed_artist = primary.clone();
+                }
+            }
+        }
     }
 
     let all_songs = fetch_library_snapshot_cached(&ctx.user_id, &navi)
         .await
         .map_err(|e| navidrome_failure(Stage::LibraryCheck, &e))?;
+
+    if seed_genres.is_empty() {
+        if let Some(song_id) = req_seed_song_id.as_deref() {
+            if let Some(song) = all_songs.iter().find(|s| s.id == song_id) {
+                for (norm, _) in song_genre_entries(song) {
+                    seed_genres.insert(norm);
+                }
+            }
+        }
+        if seed_genres.is_empty() {
+            if let Some(ref track) = seed_track {
+                let track_key = discovery_name(track);
+                if let Some(song) = all_songs.iter().find(|s| {
+                    discovery_name(&s.title) == track_key
+                        && artist_matches_key(
+                            s.artist.as_deref().unwrap_or(""),
+                            &seed_artist_key,
+                            primary_seed_artist_key.as_deref(),
+                        )
+                }) {
+                    for (norm, _) in song_genre_entries(song) {
+                        seed_genres.insert(norm);
+                    }
+                }
+            }
+        }
+        if seed_genres.is_empty() {
+            for song in all_songs.iter() {
+                if artist_matches_key(
+                    song.artist.as_deref().unwrap_or(""),
+                    &seed_artist_key,
+                    primary_seed_artist_key.as_deref(),
+                ) {
+                    for (norm, _) in song_genre_entries(song) {
+                        seed_genres.insert(norm);
+                    }
+                }
+            }
+        }
+    }
 
     // Track every song in the user's library so already-owned tracks are never returned as
     // unowned `prefetch_candidates`.
@@ -3683,22 +3886,45 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
         .map(|s| CandidateSet::key(s.artist.as_deref().unwrap_or(""), &s.title))
         .collect();
 
-    let seed_artist_key = discovery_name(&seed_artist);
-    for song in all_songs.iter() {
-        if owned_tracks.len() >= 4 {
-            break;
+    let mut shuffled_songs: Vec<&SubsonicSong> = all_songs.iter().collect();
+    shuffled_songs.shuffle(&mut rand::rng());
+
+    // Prefer exact seed-artist owned tracks first, then primary-artist collab matches.
+    for &match_primary in &[false, true] {
+        if owned_tracks.len() >= 4 || (match_primary && primary_seed_artist_key.is_none()) {
+            continue;
         }
-        let artist_name = song.artist.as_deref().unwrap_or("");
-        if discovery_name(artist_name) == seed_artist_key {
-            let key = CandidateSet::key(artist_name, &song.title);
-            if owned_keys.insert(key) {
-                owned_tracks.push(subsonic_to_seed_radio_track(
-                    song,
-                    CandidateReason::MoreFromArtist {
-                        artist: seed_artist.clone(),
-                    },
-                    None,
-                ));
+        for &song in &shuffled_songs {
+            if owned_tracks.len() >= 4 {
+                break;
+            }
+            if song.path.as_deref().is_some_and(is_staged_discovery_path) {
+                continue;
+            }
+            if matches!(normalized_rating(song.user_rating), Some(1..=2)) {
+                continue;
+            }
+            let artist_name = song.artist.as_deref().unwrap_or("");
+            let is_match = if match_primary {
+                artist_matches_key(
+                    artist_name,
+                    &seed_artist_key,
+                    primary_seed_artist_key.as_deref(),
+                )
+            } else {
+                discovery_name(artist_name) == seed_artist_key
+            };
+            if is_match {
+                let key = CandidateSet::key(artist_name, &song.title);
+                if owned_keys.insert(key) {
+                    owned_tracks.push(subsonic_to_seed_radio_track(
+                        song,
+                        CandidateReason::MoreFromArtist {
+                            artist: seed_artist.clone(),
+                        },
+                        None,
+                    ));
+                }
             }
         }
     }
@@ -3710,12 +3936,12 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
 
     let mb_neighbours = if let Some(ref mbid) = seed_mbid {
         match knowledge
-            .similar_artists(&seed_artist, mbid, SEED_RADIO_SIMILAR_ARTISTS_LIMIT)
+            .similar_artists(&kb_seed_artist, mbid, SEED_RADIO_SIMILAR_ARTISTS_LIMIT)
             .await
         {
             Ok(list) => list,
             Err(e) => {
-                warn!("similar_artists failed for '{seed_artist}' ({mbid}): {e}");
+                warn!("similar_artists failed for '{kb_seed_artist}' ({mbid}): {e}");
                 Vec::new()
             }
         }
@@ -3726,11 +3952,14 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
     if !mb_neighbours.is_empty() {
         for neighbour in &mb_neighbours {
             let n_key = discovery_name(&neighbour.artist.name);
-            if !n_key.is_empty() && n_key != seed_artist_key {
+            if !n_key.is_empty()
+                && n_key != seed_artist_key
+                && primary_seed_artist_key.as_deref() != Some(n_key.as_str())
+            {
                 similar_artist_keys.insert(n_key.clone());
             }
             collect_owned_similar_artist_track(
-                &all_songs,
+                &shuffled_songs,
                 &n_key,
                 &seed_artist,
                 limit,
@@ -3740,7 +3969,11 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
 
             if prefetch_candidates.len() < prefetch_cap {
                 if let Some(ref n_mbid) = neighbour.artist.mbid {
-                    if let Ok(top) = knowledge.artist_top_tracks(n_mbid, 3).await {
+                    if let Ok(mut top) = knowledge
+                        .artist_top_tracks(n_mbid, SEED_RADIO_TOP_TRACKS_LIMIT)
+                        .await
+                    {
+                        top.shuffle(&mut rand::rng());
                         let mut took_primary = false;
                         for tr in top {
                             let cand = make_seed_radio_candidate(
@@ -3776,7 +4009,9 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
             dz,
             &seed_artist,
             &seed_artist_key,
-            &all_songs,
+            primary_seed_artist.as_deref(),
+            primary_seed_artist_key.as_deref(),
+            &shuffled_songs,
             limit,
             prefetch_cap,
             &library_keys,
@@ -3800,20 +4035,78 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
         }
     }
 
+    // Same-genre library blending BEFORE generic pending Discovery, capping at 2 tracks per artist.
+    if owned_tracks.len() < owned_target && !seed_genres.is_empty() {
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        for t in &owned_tracks {
+            let a_key = primary_artist_name(&t.artist)
+                .map(|p| discovery_name(&p))
+                .unwrap_or_else(|| discovery_name(&t.artist));
+            *artist_counts.entry(a_key).or_insert(0) += 1;
+        }
+        for &song in &shuffled_songs {
+            if owned_tracks.len() >= owned_target {
+                break;
+            }
+            if song.path.as_deref().is_some_and(is_staged_discovery_path) {
+                continue;
+            }
+            if matches!(normalized_rating(song.user_rating), Some(1..=2)) {
+                continue;
+            }
+            let Some(matched_genre) = matching_song_genre(song, &seed_genres) else {
+                continue;
+            };
+            let artist_name = song.artist.as_deref().unwrap_or("");
+            let a_key = primary_artist_name(artist_name)
+                .map(|p| discovery_name(&p))
+                .unwrap_or_else(|| discovery_name(artist_name));
+            if artist_counts.get(&a_key).copied().unwrap_or(0) >= 2 {
+                continue;
+            }
+            let key = CandidateSet::key(artist_name, &song.title);
+            if !owned_keys.insert(key) {
+                continue;
+            }
+            *artist_counts.entry(a_key).or_insert(0) += 1;
+            owned_tracks.push(subsonic_to_seed_radio_track(
+                song,
+                CandidateReason::LibraryMatch {
+                    mix_slug: "seed_radio".into(),
+                    matched_genre: Some(matched_genre),
+                },
+                None,
+            ));
+        }
+    }
+
     if let Some(pool) = db {
         let sparse_target = (limit / 2).clamp(4, owned_target);
-        blend_sparse_pending_discovery_tracks(
-            pool,
-            &ctx.user_id,
-            &seed_artist,
-            &seed_artist_key,
-            &similar_artist_keys,
-            &all_songs,
-            sparse_target,
-            &mut owned_tracks,
-            &mut owned_keys,
-        )
-        .await;
+        if owned_tracks.len() < sparse_target {
+            blend_sparse_pending_discovery_tracks(
+                pool,
+                &ctx.user_id,
+                &seed_artist,
+                &seed_artist_key,
+                primary_seed_artist_key.as_deref(),
+                &similar_artist_keys,
+                &seed_genres,
+                &all_songs,
+                sparse_target,
+                &mut owned_tracks,
+                &mut owned_keys,
+            )
+            .await;
+        }
+    }
+
+    let mut rng = rand::rng();
+    let shuffle_from = usize::from(has_pinned_seed);
+    if owned_tracks.len() > shuffle_from + 1 {
+        owned_tracks[shuffle_from..].shuffle(&mut rng);
+    }
+    if prefetch_candidates.len() > 1 {
+        prefetch_candidates.shuffle(&mut rng);
     }
 
     let seed_label = match seed_track {
@@ -4720,8 +5013,12 @@ mod tests {
         );
         assert_eq!(resp.owned_tracks.len(), 3);
         assert_eq!(resp.owned_tracks[0].song_id, "s-seed");
-        assert_eq!(resp.owned_tracks[1].song_id, "s-seed-2");
-        assert_eq!(resp.owned_tracks[2].song_id, "s-n1");
+        let rest_ids: HashSet<&str> = resp.owned_tracks[1..]
+            .iter()
+            .map(|t| t.song_id.as_str())
+            .collect();
+        assert!(rest_ids.contains("s-seed-2"));
+        assert!(rest_ids.contains("s-n1") || rest_ids.contains("s-n2"));
         assert_eq!(resp.prefetch_candidates.len(), 1);
         assert_eq!(resp.prefetch_candidates[0].track, "Brand New Track");
     }
@@ -7342,16 +7639,19 @@ mod tests {
         .unwrap();
         assert_eq!(resp1.owned_tracks.len(), 2);
         assert_eq!(resp1.owned_tracks[0].song_id, "s-niche");
-        assert_eq!(resp1.owned_tracks[1].song_id, "s-rel-owned-1");
+        assert!(
+            ["s-rel-owned-1", "s-rel-owned-2"].contains(&resp1.owned_tracks[1].song_id.as_str())
+        );
         assert!(matches!(
             resp1.owned_tracks[1].reason,
             CandidateReason::SimilarArtist { .. }
         ));
-        let titles1: Vec<&str> = resp1
+        let mut titles1: Vec<&str> = resp1
             .prefetch_candidates
             .iter()
             .map(|c| c.track.as_str())
             .collect();
+        titles1.sort_unstable();
         assert_eq!(titles1, vec!["Fresh Top Track", "Radio Only Cut"]);
         assert!(!titles1.contains(&"Hidden Library Cut"));
 
@@ -7671,5 +7971,633 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["nd-seed", "nd-disc-ok"]);
         assert_eq!(resp.owned_tracks[1].rating, Some(4));
+    }
+
+    #[tokio::test]
+    async fn start_seed_radio_collab_seed_falls_back_to_primary_artist_and_finds_similar_artists() {
+        use crate::models::knowledge_cache::SqliteKnowledgeCache;
+        use shared::recommendation::{ArtistRef, Neighbour, RecordingFacts, TrackRef, WeightedTag};
+        use soulbeet::knowledge::KnowledgeError;
+        use soulbeet::polite::Pace;
+        use soulbeet::traits::TagOp;
+        use std::sync::Mutex;
+
+        assert_eq!(
+            primary_artist_name("Mersiv, ALLEYCVT & Seeka").as_deref(),
+            Some("Mersiv")
+        );
+        assert_eq!(
+            primary_artist_name("Subtronics feat. Boogie T").as_deref(),
+            Some("Subtronics")
+        );
+        assert_eq!(
+            primary_artist_name("Subtronics FT. Boogie T").as_deref(),
+            Some("Subtronics")
+        );
+        assert_eq!(
+            primary_artist_name("Liquid Stranger featuring Champagne Drip").as_deref(),
+            Some("Liquid Stranger")
+        );
+        assert_eq!(
+            primary_artist_name("Wooli x Excision").as_deref(),
+            Some("Wooli")
+        );
+        assert_eq!(
+            primary_artist_name("Zeds Dead with Ganja White Night").as_deref(),
+            Some("Zeds Dead")
+        );
+        assert_eq!(
+            primary_artist_name("Peekaboo vs. Lyny").as_deref(),
+            Some("Peekaboo")
+        );
+        assert_eq!(primary_artist_name("Mersiv"), None);
+        assert_eq!(primary_artist_name("Lil Nas X"), None);
+
+        struct CollabKnowledge {
+            resolved: Mutex<Vec<String>>,
+            similar_calls: Mutex<Vec<(String, String)>>,
+        }
+
+        #[async_trait]
+        impl MusicKnowledge for CollabKnowledge {
+            fn name(&self) -> &'static str {
+                "collab"
+            }
+            async fn resolve_artist(&self, name: &str) -> Result<Option<String>, KnowledgeError> {
+                self.resolved.lock().unwrap().push(name.to_string());
+                Ok((name == "Mersiv").then(|| "mb-mersiv".into()))
+            }
+            async fn similar_artists(
+                &self,
+                seed_name: &str,
+                seed_mbid: &str,
+                _limit: usize,
+            ) -> Result<Vec<Neighbour>, KnowledgeError> {
+                self.similar_calls
+                    .lock()
+                    .unwrap()
+                    .push((seed_name.into(), seed_mbid.into()));
+                Ok(vec![Neighbour {
+                    artist: ArtistRef {
+                        name: "Tape B".into(),
+                        mbid: Some("mb-tapeb".into()),
+                    },
+                    score: 0.92,
+                }])
+            }
+            async fn artist_top_tracks(
+                &self,
+                artist_mbid: &str,
+                _limit: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                assert_eq!(artist_mbid, "mb-tapeb");
+                Ok(vec![TrackRef {
+                    artist: ArtistRef {
+                        name: "Tape B".into(),
+                        mbid: Some("mb-tapeb".into()),
+                    },
+                    title: "Fresh Drop".into(),
+                    mbid: Some("rec-fresh-drop".into()),
+                }])
+            }
+            async fn artist_tags(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Vec<WeightedTag>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_areas(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Option<String>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_popularity(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, u64>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn popularity_reference(&self) -> Result<u64, KnowledgeError> {
+                Ok(1)
+            }
+            async fn related_tags(&self, _: &str) -> Result<Vec<String>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn tag_tracks(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn multi_tag_tracks(
+                &self,
+                _: &[&str],
+                _: TagOp,
+                _: Option<(u8, u8)>,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn recordings(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, RecordingFacts>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+        }
+
+        let stub = NavidromeStub::start();
+        let seed_song_json = r#""song":{"id":"s-collab","title":"Selecta","artist":"Mersiv, ALLEYCVT & Seeka","album":"Single","duration":200}"#;
+        let library_json = r#""searchResult3":{"song":[
+            {"id":"s-collab","title":"Selecta","artist":"Mersiv, ALLEYCVT & Seeka","album":"Single","duration":200},
+            {"id":"s-mersiv-1","title":"Mind Sound","artist":"Mersiv","album":"Pretty Dark Loud","duration":210},
+            {"id":"s-tapeb-1","title":"Overthinker","artist":"Tape B","album":"EP","duration":195},
+            {"id":"s-raven-1","title":"Mind Palace","artist":"Ravenscoon","album":"LP","duration":205}
+        ]}"#;
+        stub.answer(
+            "/rest/getSong",
+            &[&subsonic_ok(seed_song_json), &subsonic_ok(seed_song_json)],
+        );
+        stub.answer(
+            "/rest/search3",
+            &[&subsonic_ok(library_json), &subsonic_ok(library_json)],
+        );
+
+        let kb = CollabKnowledge {
+            resolved: Mutex::new(Vec::new()),
+            similar_calls: Mutex::new(Vec::new()),
+        };
+        let ctx = test_ctx("alice");
+        let resp = start_seed_radio_in(
+            &StubNavidrome(stub.client()),
+            &kb,
+            &ctx,
+            &SeedRadioRequest {
+                seed_song_id: Some("s-collab".into()),
+                seed_artist: None,
+                seed_track: None,
+                seed_artist_mbid: None,
+                limit: Some(15),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            kb.resolved.lock().unwrap().as_slice(),
+            &["Mersiv, ALLEYCVT & Seeka".to_string(), "Mersiv".to_string()]
+        );
+        assert_eq!(
+            kb.similar_calls.lock().unwrap().as_slice(),
+            &[("Mersiv".to_string(), "mb-mersiv".to_string())]
+        );
+        assert_eq!(resp.owned_tracks[0].song_id, "s-collab");
+        let owned_ids: HashSet<&str> = resp
+            .owned_tracks
+            .iter()
+            .map(|t| t.song_id.as_str())
+            .collect();
+        assert!(owned_ids.contains("s-mersiv-1"));
+        assert!(owned_ids.contains("s-tapeb-1"));
+        assert_eq!(resp.prefetch_candidates.len(), 1);
+        assert_eq!(resp.prefetch_candidates[0].track, "Fresh Drop");
+
+        // Also verify Deezer fallback retries with primary artist when full collab string has no hits.
+        struct NoKb;
+        #[async_trait]
+        impl MusicKnowledge for NoKb {
+            fn name(&self) -> &'static str {
+                "none"
+            }
+            async fn resolve_artist(&self, _: &str) -> Result<Option<String>, KnowledgeError> {
+                Ok(None)
+            }
+            async fn similar_artists(
+                &self,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<Neighbour>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn artist_top_tracks(
+                &self,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn artist_tags(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Vec<WeightedTag>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_areas(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Option<String>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_popularity(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, u64>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn popularity_reference(&self) -> Result<u64, KnowledgeError> {
+                Ok(1)
+            }
+            async fn related_tags(&self, _: &str) -> Result<Vec<String>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn tag_tracks(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn multi_tag_tracks(
+                &self,
+                _: &[&str],
+                _: TagOp,
+                _: Option<(u8, u8)>,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn recordings(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, RecordingFacts>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+        }
+
+        let db = test_db::migrated().await;
+        let dz_stub = NavidromeStub::start();
+        dz_stub.answer_when("/search/artist", "q=Mersiv%2C", 200, r#"{"data":[]}"#);
+        dz_stub.answer_when(
+            "/search/artist",
+            "q=Mersiv",
+            200,
+            r#"{"data":[{"id":300,"name":"Mersiv"}]}"#,
+        );
+        dz_stub.answer_when(
+            "/search/artist",
+            "q=Ravenscoon",
+            200,
+            r#"{"data":[{"id":301,"name":"Ravenscoon"}]}"#,
+        );
+        dz_stub.answer(
+            "/artist/300/radio",
+            &[r#"{"data":[
+                {"id":1,"title":"Another Mersiv Cut","artist":{"id":300,"name":"Mersiv"}},
+                {"id":2,"title":"Signal Fire","artist":{"id":301,"name":"Ravenscoon"}}
+            ]}"#],
+        );
+        dz_stub.answer("/artist/301/top", &[r#"{"data":[]}"#]);
+
+        let dz = DeezerClient::new(
+            &dz_stub.url,
+            Pace {
+                min_interval: Duration::ZERO,
+                backoff: Duration::ZERO,
+                retries: 0,
+                timeout: Duration::from_secs(5),
+            },
+            Arc::new(SqliteKnowledgeCache::new(db.clone())),
+        )
+        .unwrap();
+
+        let dz_resp = start_seed_radio_with_fallback_in(
+            Some(&db),
+            &StubNavidrome(stub.client()),
+            &NoKb,
+            Some(&dz),
+            &test_ctx("bob"),
+            &SeedRadioRequest {
+                seed_song_id: Some("s-collab".into()),
+                seed_artist: None,
+                seed_track: None,
+                seed_artist_mbid: None,
+                limit: Some(15),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dz_resp.owned_tracks[0].song_id, "s-collab");
+        let dz_owned_ids: HashSet<&str> = dz_resp
+            .owned_tracks
+            .iter()
+            .map(|t| t.song_id.as_str())
+            .collect();
+        assert!(dz_owned_ids.contains("s-mersiv-1"));
+        assert!(dz_owned_ids.contains("s-raven-1"));
+        assert_eq!(dz_resp.prefetch_candidates.len(), 1);
+        assert_eq!(dz_resp.prefetch_candidates[0].track, "Signal Fire");
+    }
+
+    #[tokio::test]
+    async fn start_seed_radio_prefers_same_genre_library_tracks_over_unrelated_pending_discovery() {
+        use shared::recommendation::{Neighbour, RecordingFacts, TrackRef, WeightedTag};
+        use soulbeet::knowledge::KnowledgeError;
+        use soulbeet::traits::TagOp;
+
+        struct EmptyKnowledge;
+        #[async_trait]
+        impl MusicKnowledge for EmptyKnowledge {
+            fn name(&self) -> &'static str {
+                "empty"
+            }
+            async fn resolve_artist(&self, _: &str) -> Result<Option<String>, KnowledgeError> {
+                Ok(None)
+            }
+            async fn similar_artists(
+                &self,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<Neighbour>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn artist_top_tracks(
+                &self,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn artist_tags(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Vec<WeightedTag>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_areas(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Option<String>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_popularity(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, u64>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn popularity_reference(&self) -> Result<u64, KnowledgeError> {
+                Ok(1)
+            }
+            async fn related_tags(&self, _: &str) -> Result<Vec<String>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn tag_tracks(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn multi_tag_tracks(
+                &self,
+                _: &[&str],
+                _: TagOp,
+                _: Option<(u8, u8)>,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn recordings(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, RecordingFacts>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+        }
+
+        let db = test_db::migrated().await;
+        let folder_id = folder_of(&db, "alice").await;
+        let ctx = test_ctx("alice");
+
+        sqlx::query(
+            "INSERT INTO discovery_tracks \
+                (id, song_id, title, artist, album, path, folder_id, profile, rating, status, exclude_from_core_taste, pack_slug) \
+             VALUES ('dt-unrel', 'nd-disc-unrel', 'Random Pop Track', 'Pop Stranger', 'LP', \
+                     '/music/alice/Discovery/Balanced/01.flac', ?, 'Balanced', NULL, 'Pending', 0, NULL)",
+        )
+        .bind(&folder_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let stub = NavidromeStub::start();
+        stub.answer(
+            "/rest/getSong",
+            &[&subsonic_ok(
+                r#""song":{"id":"nd-seed","title":"Wobble Seed","artist":"Seed Bass","album":"LP","genre":"Dubstep","duration":200}"#,
+            )],
+        );
+        stub.answer(
+            "/rest/search3",
+            &[&subsonic_ok(
+                r#""searchResult3":{"song":[
+                    {"id":"nd-seed","title":"Wobble Seed","artist":"Seed Bass","album":"LP","genre":"Dubstep","duration":200},
+                    {"id":"nd-g1","title":"Sub One","artist":"Bass Act One","album":"LP","genre":"Electronic, Dubstep","duration":200},
+                    {"id":"nd-g2","title":"Sub Two","artist":"Bass Act Two","album":"LP","genre":"Dubstep","duration":200},
+                    {"id":"nd-g3a","title":"Same Artist A","artist":"Repeat Bass","album":"LP","genre":"Dubstep","duration":200},
+                    {"id":"nd-g3b","title":"Same Artist B","artist":"Repeat Bass","album":"LP","genre":"Dubstep","duration":200},
+                    {"id":"nd-g3c","title":"Same Artist C","artist":"Repeat Bass","album":"LP","genre":"Dubstep","duration":200},
+                    {"id":"nd-jazz","title":"Blue Note","artist":"Jazz Quartet","album":"LP","genre":"Jazz","duration":200},
+                    {"id":"nd-disc-unrel","title":"Random Pop Track","artist":"Pop Stranger","album":"LP","genre":"Pop","duration":200,"path":"alice/Discovery/Balanced/01.flac"}
+                ]}"#,
+            )],
+        );
+
+        let resp = start_seed_radio_with_fallback_in(
+            Some(&db),
+            &StubNavidrome(stub.client()),
+            &EmptyKnowledge,
+            None,
+            &ctx,
+            &SeedRadioRequest {
+                seed_song_id: Some("nd-seed".into()),
+                seed_artist: None,
+                seed_track: None,
+                seed_artist_mbid: None,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.owned_tracks[0].song_id, "nd-seed");
+        // limit=10 -> prefetch_cap=4, owned_target=6, sparse_target=5.
+        // We have seed + Bass Act One + Bass Act Two + max 2 from Repeat Bass = 5 owned tracks.
+        assert_eq!(resp.owned_tracks.len(), 5);
+        let ids: HashSet<&str> = resp
+            .owned_tracks
+            .iter()
+            .map(|t| t.song_id.as_str())
+            .collect();
+        assert!(ids.contains("nd-g1"));
+        assert!(ids.contains("nd-g2"));
+        assert!(!ids.contains("nd-jazz"));
+        assert!(
+            !ids.contains("nd-disc-unrel"),
+            "unrelated pending discovery must not be pulled when same-genre library tracks satisfy sparse_target"
+        );
+        let repeat_count = resp
+            .owned_tracks
+            .iter()
+            .filter(|t| t.artist == "Repeat Bass")
+            .count();
+        assert_eq!(
+            repeat_count, 2,
+            "same-genre blending must cap each artist at 2 tracks"
+        );
+        assert!(resp.owned_tracks[1..].iter().all(|t| matches!(
+            t.reason,
+            CandidateReason::LibraryMatch {
+                matched_genre: Some(_),
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn start_seed_radio_pins_seed_at_zero_and_returns_unique_varied_tracks() {
+        use shared::recommendation::{ArtistRef, Neighbour, RecordingFacts, TrackRef, WeightedTag};
+        use soulbeet::knowledge::KnowledgeError;
+        use soulbeet::traits::TagOp;
+
+        struct PoolKnowledge;
+        #[async_trait]
+        impl MusicKnowledge for PoolKnowledge {
+            fn name(&self) -> &'static str {
+                "pool"
+            }
+            async fn resolve_artist(&self, _: &str) -> Result<Option<String>, KnowledgeError> {
+                Ok(Some("mb-seed".into()))
+            }
+            async fn similar_artists(
+                &self,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<Neighbour>, KnowledgeError> {
+                Ok((1..=4)
+                    .map(|i| Neighbour {
+                        artist: ArtistRef {
+                            name: format!("Sim {i}"),
+                            mbid: Some(format!("mb-sim-{i}")),
+                        },
+                        score: 0.9,
+                    })
+                    .collect())
+            }
+            async fn artist_top_tracks(
+                &self,
+                artist_mbid: &str,
+                limit: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                assert!(limit >= 8, "should request up to 8 top tracks for variety");
+                let idx = artist_mbid.strip_prefix("mb-sim-").unwrap_or("1");
+                Ok((1..=4)
+                    .map(|j| TrackRef {
+                        artist: ArtistRef {
+                            name: format!("Sim {idx}"),
+                            mbid: Some(artist_mbid.into()),
+                        },
+                        title: format!("Top {idx}-{j}"),
+                        mbid: Some(format!("rec-{idx}-{j}")),
+                    })
+                    .collect())
+            }
+            async fn artist_tags(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Vec<WeightedTag>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_areas(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Option<String>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_popularity(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, u64>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn popularity_reference(&self) -> Result<u64, KnowledgeError> {
+                Ok(1)
+            }
+            async fn related_tags(&self, _: &str) -> Result<Vec<String>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn tag_tracks(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn multi_tag_tracks(
+                &self,
+                _: &[&str],
+                _: TagOp,
+                _: Option<(u8, u8)>,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn recordings(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, RecordingFacts>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+        }
+
+        let stub = NavidromeStub::start();
+        let seed_body = subsonic_ok(
+            r#""song":{"id":"s-seed","title":"Seed Anchor","artist":"Main Act","album":"LP","genre":"Bass","duration":200}"#,
+        );
+        let library_body = subsonic_ok(
+            r#""searchResult3":{"song":[
+                {"id":"s-seed","title":"Seed Anchor","artist":"Main Act","album":"LP","genre":"Bass","duration":200},
+                {"id":"s-main-2","title":"Main Two","artist":"Main Act","album":"LP","genre":"Bass","duration":200},
+                {"id":"s-sim-1","title":"Sim Own 1","artist":"Sim 1","album":"LP","genre":"Bass","duration":200},
+                {"id":"s-sim-2","title":"Sim Own 2","artist":"Sim 2","album":"LP","genre":"Bass","duration":200},
+                {"id":"s-gen-1","title":"Genre Own 1","artist":"Genre Act A","album":"LP","genre":"Bass","duration":200},
+                {"id":"s-gen-2","title":"Genre Own 2","artist":"Genre Act B","album":"LP","genre":"Bass","duration":200}
+            ]}"#,
+        );
+        stub.answer("/rest/getSong", &[&seed_body, &seed_body]);
+        stub.answer("/rest/search3", &[&library_body, &library_body]);
+
+        for user in ["alice", "bob"] {
+            let resp = start_seed_radio_in(
+                &StubNavidrome(stub.client()),
+                &PoolKnowledge,
+                &test_ctx(user),
+                &SeedRadioRequest {
+                    seed_song_id: Some("s-seed".into()),
+                    seed_artist: None,
+                    seed_track: None,
+                    seed_artist_mbid: None,
+                    limit: Some(15),
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(resp.owned_tracks[0].song_id, "s-seed");
+            let uniq_ids: HashSet<&str> = resp
+                .owned_tracks
+                .iter()
+                .map(|t| t.song_id.as_str())
+                .collect();
+            assert_eq!(uniq_ids.len(), resp.owned_tracks.len());
+            let uniq_keys: HashSet<String> = resp
+                .owned_tracks
+                .iter()
+                .map(|t| CandidateSet::key(&t.artist, &t.title))
+                .collect();
+            assert_eq!(uniq_keys.len(), resp.owned_tracks.len());
+            assert_eq!(resp.owned_tracks.len(), 6);
+            assert_eq!(resp.prefetch_candidates.len(), 5);
+        }
     }
 }
