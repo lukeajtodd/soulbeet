@@ -12,8 +12,9 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use shared::failure::{Failure, FailureCode, RetryAdvice, Service, Stage};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::process::Command;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
@@ -65,10 +66,10 @@ const SPECTRAL_WINDOW_SECS: f64 = 2.0;
 const MAX_PLAUSIBLE_SAMPLE_RATE: u32 = 384_000;
 /// Hard upper bound on frames decoded into a single analysis window (3s at 384 kHz).
 const MAX_DECODE_WINDOW_FRAMES: usize = (MAX_PLAUSIBLE_SAMPLE_RATE as usize) * 3;
-/// Hard upper bound on packets inspected in a single decode pass.
+/// Hard upper bound on packets inspected in a single spot-decode pass.
 const MAX_PACKETS_INSPECTED: usize = 4096;
-/// Hard upper bound on decode errors tolerated in a single decode pass.
-const MAX_DECODE_ERRORS: usize = 16;
+/// Hard upper bound on packets decoded in a full-stream pass (~30h of MP3).
+const MAX_FULL_STREAM_PACKETS: usize = 5_000_000;
 /// Hard upper bound on decoder resets tolerated in a single decode pass.
 const MAX_DECODE_RESETS: usize = 4;
 /// Maximum audio channels retained per analysis window to bound memory usage.
@@ -178,6 +179,248 @@ fn verify_wma_asf_header(path: &Path) -> Result<VerifiedAudio, Failure> {
     })
 }
 
+fn is_flac(file_type: FileType, path: &Path) -> bool {
+    if matches!(file_type, FileType::Flac) {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+}
+
+struct FlacHeaderInfo {
+    total_samples: u64,
+    max_block_size: u64,
+}
+
+/// Validates FLAC container framing (`fLaC` marker, metadata block chain, and
+/// that the first audio frame sync code immediately follows the last metadata
+/// block). Symphonia's `FlacReader` silently resyncs past leading zero/garbage
+/// bytes, so this catches corrupt headers/gaps in O(1) I/O.
+fn verify_flac_stream_header(path: &Path) -> Result<FlacHeaderInfo, Failure> {
+    let mut file = File::open(path).map_err(|e| {
+        verify_failure(
+            FailureCode::AudioCorrupt,
+            format!("Downloaded FLAC audio unreadable: {e}"),
+        )
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                format!("Downloaded FLAC metadata unreadable: {e}"),
+            )
+        })?
+        .len();
+
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(|_| {
+        verify_failure(
+            FailureCode::AudioCorrupt,
+            "Downloaded FLAC file is truncated before stream marker",
+        )
+    })?;
+
+    // Skip optional ID3v2 prefix before `fLaC`.
+    if &magic[..3] == b"ID3" {
+        let mut rest = [0u8; 6];
+        file.read_exact(&mut rest).map_err(|_| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC file has truncated ID3v2 header",
+            )
+        })?;
+        // `magic[3]` was ID3 major version; `rest` holds [minor, flags, size[0..4]].
+        let flags = rest[1];
+        let size_bytes = &rest[2..6];
+        if size_bytes.iter().any(|&b| b >= 0x80) {
+            return Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC file has invalid ID3v2 synchsafe size",
+            ));
+        }
+        let id3_len = ((u64::from(size_bytes[0])) << 21)
+            | ((u64::from(size_bytes[1])) << 14)
+            | ((u64::from(size_bytes[2])) << 7)
+            | u64::from(size_bytes[3]);
+        let footer = if (flags & 0x10) != 0 { 10 } else { 0 };
+        let flac_offset = 10 + id3_len + footer;
+        if flac_offset + 4 > file_len {
+            return Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC file is truncated inside ID3v2 header",
+            ));
+        }
+        file.seek(SeekFrom::Start(flac_offset)).map_err(|e| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                format!("Downloaded FLAC seek failed: {e}"),
+            )
+        })?;
+        file.read_exact(&mut magic).map_err(|_| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC file is truncated before stream marker",
+            )
+        })?;
+    }
+
+    if &magic != b"fLaC" {
+        return Err(verify_failure(
+            FailureCode::AudioCorrupt,
+            "Downloaded FLAC file is missing fLaC stream marker",
+        ));
+    }
+
+    let mut total_samples = 0u64;
+    let mut max_block_size = 4096u64;
+    let mut saw_stream_info = false;
+
+    loop {
+        let mut hdr = [0u8; 4];
+        file.read_exact(&mut hdr).map_err(|_| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC file is truncated inside metadata blocks",
+            )
+        })?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7f;
+        if block_type == 127 {
+            return Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC file contains invalid metadata block type",
+            ));
+        }
+        let block_len = u64::from(u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]));
+        let cur_pos = file.stream_position().map_err(|e| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                format!("Downloaded FLAC stream position failed: {e}"),
+            )
+        })?;
+        let next_pos = cur_pos.checked_add(block_len).ok_or_else(|| {
+            verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC metadata block length overflows",
+            )
+        })?;
+        if next_pos > file_len {
+            return Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                "Downloaded FLAC metadata block extends past end of file",
+            ));
+        }
+
+        if block_type == 0 {
+            if block_len != 34 {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    "Downloaded FLAC has invalid STREAMINFO block length",
+                ));
+            }
+            let mut si = [0u8; 34];
+            file.read_exact(&mut si).map_err(|_| {
+                verify_failure(
+                    FailureCode::AudioCorrupt,
+                    "Downloaded FLAC file is truncated inside STREAMINFO",
+                )
+            })?;
+            max_block_size = u64::from(u16::from_be_bytes([si[2], si[3]])).max(1);
+            total_samples = ((u64::from(si[13] & 0x0f)) << 32)
+                | u64::from(u32::from_be_bytes([si[14], si[15], si[16], si[17]]));
+            saw_stream_info = true;
+        } else {
+            file.seek(SeekFrom::Start(next_pos)).map_err(|e| {
+                verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!("Downloaded FLAC metadata seek failed: {e}"),
+                )
+            })?;
+        }
+
+        if is_last {
+            break;
+        }
+    }
+
+    if !saw_stream_info {
+        return Err(verify_failure(
+            FailureCode::AudioCorrupt,
+            "Downloaded FLAC file is missing STREAMINFO metadata block",
+        ));
+    }
+
+    let mut sync = [0u8; 2];
+    file.read_exact(&mut sync).map_err(|_| {
+        verify_failure(
+            FailureCode::AudioCorrupt,
+            "Downloaded FLAC file contains no audio frames after metadata",
+        )
+    })?;
+    let sync_word = u16::from_be_bytes(sync);
+    if (sync_word & 0xfffc) != 0xfff8 {
+        return Err(verify_failure(
+            FailureCode::AudioCorrupt,
+            "FLAC audio stream does not begin with a valid frame sync code",
+        ));
+    }
+
+    Ok(FlacHeaderInfo {
+        total_samples,
+        max_block_size,
+    })
+}
+
+/// Runs full-stream frame decoding with `ffmpeg` when available on `PATH`.
+/// Returns `None` if `ffmpeg` is not installed so pure-Rust verification can take over.
+fn verify_with_ffmpeg(path: &Path) -> Option<Result<(), Failure>> {
+    let output = match Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-f", "null", "-"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                format!("Audio decode verification could not spawn ffmpeg: {e}"),
+            )));
+        }
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if !output.status.success() || !detail.is_empty() {
+        let first_line = detail
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("ffmpeg exited with error")
+            .trim();
+        let summary: String = first_line.chars().take(240).collect();
+        return Some(Err(verify_failure(
+            FailureCode::AudioCorrupt,
+            format!("Audio stream failed frame decode verification: {summary}"),
+        )));
+    }
+
+    Some(Ok(()))
+}
+
 fn is_lofty_only_codec(file_type: FileType, path: &Path) -> bool {
     if matches!(file_type, FileType::Opus | FileType::Aac) {
         return true;
@@ -224,6 +467,15 @@ pub fn verify_downloaded_audio(
     policy: VerifyPolicy,
     expected_duration_s: Option<u32>,
 ) -> Result<VerifiedAudio, Failure> {
+    verify_downloaded_audio_with_backend(path, policy, expected_duration_s, true)
+}
+
+fn verify_downloaded_audio_with_backend(
+    path: &Path,
+    policy: VerifyPolicy,
+    expected_duration_s: Option<u32>,
+    allow_ffmpeg: bool,
+) -> Result<VerifiedAudio, Failure> {
     let meta = std::fs::metadata(path).map_err(|e| {
         verify_failure(
             FailureCode::AudioCorrupt,
@@ -265,8 +517,24 @@ pub fn verify_downloaded_audio(
         check_truncation(duration_secs, expected_duration_s)?;
     }
 
+    let flac_info = if is_flac(file_type, path) {
+        Some(verify_flac_stream_header(path)?)
+    } else {
+        None
+    };
+
+    let ffmpeg_verified = if allow_ffmpeg {
+        match verify_with_ffmpeg(path) {
+            Some(Ok(())) => true,
+            Some(Err(failure)) => return Err(failure),
+            None => false,
+        }
+    } else {
+        false
+    };
+
     // Opus and raw ADTS AAC are validated via lofty container + non-zero duration
-    // (+ truncation check above).
+    // (+ truncation check above) and full ffmpeg decode when available.
     if is_lofty_only_codec(file_type, path) {
         return Ok(VerifiedAudio {
             duration_secs,
@@ -278,23 +546,51 @@ pub fn verify_downloaded_audio(
     let mut stream = open_symphonia(path, lofty_sample_rate)?;
     validate_sample_rate(stream.sample_rate)?;
 
-    // Fast spot-decode: verify start, middle, and end packets decode cleanly.
-    spot_decode(&mut *stream.format, &mut *stream.decoder, stream.track_id, duration_secs)?;
-
     let mut peak_dbfs = None;
-    if policy != VerifyPolicy::Fast && duration_secs >= MIN_DURATION_FOR_INTERIOR_CHECKS_S {
-        let peak_abs = check_interior_silence(
+    if ffmpeg_verified {
+        // ffmpeg already decoded every frame; spot-check start/mid/end with symphonia
+        // and run interior silence check if requested.
+        spot_decode(&mut *stream.format, &mut *stream.decoder, stream.track_id, duration_secs)?;
+        if policy != VerifyPolicy::Fast && duration_secs >= MIN_DURATION_FOR_INTERIOR_CHECKS_S {
+            let peak_abs = check_interior_silence(
+                &mut *stream.format,
+                &mut *stream.decoder,
+                stream.track_id,
+                duration_secs,
+                stream.sample_rate,
+            )?;
+            peak_dbfs = Some(if peak_abs > 0.0 {
+                20.0 * peak_abs.log10()
+            } else {
+                -160.0
+            });
+        }
+    } else if policy == VerifyPolicy::Fast {
+        spot_decode(&mut *stream.format, &mut *stream.decoder, stream.track_id, duration_secs)?;
+    } else {
+        let (_overall_peak, interior_peak) = decode_full_stream(
             &mut *stream.format,
             &mut *stream.decoder,
             stream.track_id,
             duration_secs,
             stream.sample_rate,
+            flac_info.as_ref(),
         )?;
-        peak_dbfs = Some(if peak_abs > 0.0 {
-            20.0 * peak_abs.log10()
-        } else {
-            -160.0
-        });
+        if duration_secs >= MIN_DURATION_FOR_INTERIOR_CHECKS_S {
+            if let Some(peak_abs) = interior_peak {
+                if peak_abs <= SILENCE_PEAK_THRESHOLD {
+                    return Err(verify_failure(
+                        FailureCode::AudioSilent,
+                        "Downloaded audio is digitally silent across all interior slices",
+                    ));
+                }
+                peak_dbfs = Some(if peak_abs > 0.0 {
+                    20.0 * peak_abs.log10()
+                } else {
+                    -160.0
+                });
+            }
+        }
     }
 
     if policy == VerifyPolicy::ArchivalLossless
@@ -373,7 +669,7 @@ fn open_symphonia(path: &Path, fallback_sr: Option<u32>) -> Result<OpenedStream,
     let track_id = track.id;
     let sample_rate = track.codec_params.sample_rate.or(fallback_sr);
     let decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make(&track.codec_params, &DecoderOptions { verify: true })
         .map_err(|e| {
             verify_failure(
                 FailureCode::AudioCorrupt,
@@ -399,7 +695,6 @@ fn decode_n_packets(
 ) -> Result<(usize, f32), Failure> {
     let mut decoded_packets = 0usize;
     let mut packets_inspected = 0usize;
-    let mut decode_errors = 0usize;
     let mut resets = 0usize;
     let mut peak = 0.0_f32;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -455,15 +750,11 @@ fn decode_n_packets(
                 }
                 decoded_packets += 1;
             }
-            Err(SymphoniaError::DecodeError(_)) => {
-                decode_errors += 1;
-                if (decode_errors >= 4 && decoded_packets == 0) || decode_errors > MAX_DECODE_ERRORS
-                {
-                    return Err(verify_failure(
-                        FailureCode::AudioCorrupt,
-                        "Audio frames failed decoding repeatedly",
-                    ));
-                }
+            Err(SymphoniaError::DecodeError(e)) => {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!("Audio frame failed decoding: {e}"),
+                ));
             }
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
@@ -488,6 +779,160 @@ fn decode_n_packets(
     }
 
     Ok((decoded_packets, peak))
+}
+
+/// Pure-Rust full-stream sequential decode used when `ffmpeg` is unavailable.
+/// Verifies every packet decodes without error, FLAC timestamps stay contiguous
+/// (no silent resync skips), FLAC MD5 matches if declared, and returns
+/// `(overall_peak, interior_peak)` so interior digital silence can be checked
+/// without a second pass.
+fn decode_full_stream(
+    format: &mut dyn FormatReader,
+    decoder: &mut dyn Decoder,
+    track_id: u32,
+    duration_secs: f64,
+    sample_rate: Option<u32>,
+    flac_info: Option<&FlacHeaderInfo>,
+) -> Result<(f32, Option<f32>), Failure> {
+    let mut decoded_packets = 0usize;
+    let mut packets_inspected = 0usize;
+    let mut resets = 0usize;
+    let mut decoded_samples = 0u64;
+    let mut expected_flac_ts: Option<u64> = flac_info.map(|_| 0);
+    let mut overall_peak = 0.0_f32;
+    let mut interior_peak: Option<f32> = None;
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let sr_f64 = sample_rate.unwrap_or(44_100).max(1) as f64;
+    let interior_start_s = duration_secs * 0.15;
+    let interior_end_s = duration_secs * 0.85;
+
+    loop {
+        packets_inspected += 1;
+        if packets_inspected > MAX_FULL_STREAM_PACKETS {
+            return Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                "Audio stream exceeded full-stream packet limit",
+            ));
+        }
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => {
+                resets += 1;
+                if resets > MAX_DECODE_RESETS {
+                    return Err(verify_failure(
+                        FailureCode::AudioCorrupt,
+                        "Audio stream triggered repeated decoder resets",
+                    ));
+                }
+                decoder.reset();
+                continue;
+            }
+            Err(e) => {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!("Corrupt audio stream packet: {e}"),
+                ));
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        if let Some(expected_ts) = expected_flac_ts {
+            if packet.ts() != expected_ts {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!(
+                        "FLAC stream lost frame synchronization (expected sample {expected_ts}, got {})",
+                        packet.ts()
+                    ),
+                ));
+            }
+            expected_flac_ts = Some(packet.ts().saturating_add(packet.dur()));
+        }
+
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let spec = *audio_buf.spec();
+                let frames = audio_buf.frames() as u64;
+                let capacity = audio_buf.capacity() as u64;
+                let buf = match &mut sample_buf {
+                    Some(b) if b.capacity() >= audio_buf.capacity() * spec.channels.count() => b,
+                    slot => slot.insert(SampleBuffer::<f32>::new(capacity, spec)),
+                };
+                buf.copy_interleaved_ref(audio_buf);
+                let mut pkt_peak = 0.0_f32;
+                for &s in buf.samples() {
+                    let a = s.abs();
+                    if a > pkt_peak {
+                        pkt_peak = a;
+                    }
+                }
+                if pkt_peak > overall_peak {
+                    overall_peak = pkt_peak;
+                }
+                let pos_s = decoded_samples as f64 / sr_f64;
+                if pos_s >= interior_start_s && pos_s <= interior_end_s {
+                    interior_peak = Some(interior_peak.map_or(pkt_peak, |p| p.max(pkt_peak)));
+                }
+                decoded_samples = decoded_samples.saturating_add(frames);
+                decoded_packets += 1;
+            }
+            Err(SymphoniaError::DecodeError(e)) => {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!("Audio frame failed decoding: {e}"),
+                ));
+            }
+            Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => {
+                resets += 1;
+                if resets > MAX_DECODE_RESETS {
+                    return Err(verify_failure(
+                        FailureCode::AudioCorrupt,
+                        "Audio stream triggered repeated decoder resets",
+                    ));
+                }
+                decoder.reset();
+            }
+            Err(e) => {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!("Fatal audio decode error: {e}"),
+                ));
+            }
+        }
+    }
+
+    if decoded_packets == 0 {
+        return Err(verify_failure(
+            FailureCode::AudioCorrupt,
+            "Audio stream contains no decodable frames",
+        ));
+    }
+
+    if decoder.finalize().verify_ok == Some(false) {
+        return Err(verify_failure(
+            FailureCode::AudioCorrupt,
+            "Audio stream MD5 verification failed",
+        ));
+    }
+
+    if let Some(info) = flac_info {
+        if info.total_samples > 0
+            && decoded_samples.saturating_add(info.max_block_size) < info.total_samples
+        {
+            return Err(verify_failure(
+                FailureCode::AudioCorrupt,
+                format!(
+                    "FLAC audio stream is truncated ({decoded_samples} of {} declared samples)",
+                    info.total_samples
+                ),
+            ));
+        }
+    }
+
+    Ok((overall_peak, interior_peak))
 }
 
 enum SeekOutcome {
@@ -602,7 +1047,6 @@ fn decode_channel_window(
     let mut channel_samples: Vec<Vec<f32>> = Vec::new();
     let mut frames_decoded = 0usize;
     let mut packets_inspected = 0usize;
-    let mut decode_errors = 0usize;
     let mut resets = 0usize;
     let mut peak = 0.0_f32;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -676,14 +1120,11 @@ fn decode_channel_window(
                     }
                 }
             }
-            Err(SymphoniaError::DecodeError(_)) => {
-                decode_errors += 1;
-                if decode_errors > MAX_DECODE_ERRORS {
-                    return Err(verify_failure(
-                        FailureCode::AudioCorrupt,
-                        "Audio frames failed decoding repeatedly during analysis",
-                    ));
-                }
+            Err(SymphoniaError::DecodeError(e)) => {
+                return Err(verify_failure(
+                    FailureCode::AudioCorrupt,
+                    format!("Audio frame failed decoding during analysis: {e}"),
+                ));
             }
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
@@ -1274,5 +1715,195 @@ mod tests {
         std::fs::write(&path, wav).unwrap();
 
         assert!(verify_downloaded_audio(&path, VerifyPolicy::ArchivalLossless, None).is_ok());
+    }
+
+    fn crc8_flac(data: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &b in data {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = if (crc & 0x80) != 0 {
+                    (crc << 1) ^ 0x07
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn crc16_flac(data: &[u8]) -> u16 {
+        let mut crc = 0u16;
+        for &b in data {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000) != 0 {
+                    (crc << 1) ^ 0x8005
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn encode_flac_utf8(v: u32, out: &mut Vec<u8>) {
+        if v < 0x80 {
+            out.push(v as u8);
+        } else if v < 0x800 {
+            out.push(0xc0 | ((v >> 6) as u8));
+            out.push(0x80 | ((v & 0x3f) as u8));
+        } else {
+            out.push(0xe0 | ((v >> 12) as u8));
+            out.push(0x80 | (((v >> 6) & 0x3f) as u8));
+            out.push(0x80 | ((v & 0x3f) as u8));
+        }
+    }
+
+    /// Builds a valid FLAC header (`fLaC` + `STREAMINFO`) declaring `total_samples`
+    /// at 44.1 kHz, 16-bit mono, plus encoded constant-subframe FLAC frames.
+    fn encode_test_flac_header(total_samples: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(42);
+        out.extend_from_slice(b"fLaC");
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // last=true, STREAMINFO (len=34)
+        out.extend_from_slice(&4096u16.to_be_bytes());
+        out.extend_from_slice(&4096u16.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]); // min/max frame size unknown
+        let packed: u64 =
+            (44_100u64 << 44) | (15u64 << 36) | (total_samples & 0x000f_ffff_ffff);
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0u8; 16]); // unset MD5
+        out
+    }
+
+    fn encode_test_flac_frames(frame_count: u32, sample: i16) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
+        let mut bytes = Vec::new();
+        let mut ranges = Vec::with_capacity(frame_count as usize);
+        for idx in 0..frame_count {
+            let start = bytes.len();
+            bytes.extend_from_slice(&[0xff, 0xf8, 0xc9, 0x08]);
+            encode_flac_utf8(idx, &mut bytes);
+            let crc8 = crc8_flac(&bytes[start..]);
+            bytes.push(crc8);
+            bytes.push(0x00); // constant subframe, 16-bit, 0 wasted bits
+            bytes.extend_from_slice(&sample.to_be_bytes());
+            let crc16 = crc16_flac(&bytes[start..]);
+            bytes.extend_from_slice(&crc16.to_be_bytes());
+            ranges.push(start..bytes.len());
+        }
+        (bytes, ranges)
+    }
+
+    #[test]
+    fn corrupt_flac_with_valid_header_and_garbage_frames_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt_garbage.flac");
+
+        // Valid fLaC + STREAMINFO declaring 20 seconds at 44.1 kHz, followed by garbage bytes.
+        let mut flac = encode_test_flac_header(44_100 * 20);
+        flac.extend_from_slice(&[0x00; 8192]);
+        flac.extend_from_slice(b"not valid flac audio frame bytes at all");
+        std::fs::write(&path, flac).unwrap();
+
+        for allow_ffmpeg in [true, false] {
+            let err = verify_downloaded_audio_with_backend(
+                &path,
+                VerifyPolicy::Standard,
+                Some(20),
+                allow_ffmpeg,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, FailureCode::AudioCorrupt);
+            assert_eq!(err.stage, Stage::Verify);
+            assert_eq!(err.retry, RetryAdvice::OtherSource);
+        }
+    }
+
+    #[test]
+    fn flac_with_leading_zero_gap_before_valid_frames_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("soothsayer_pattern.flac");
+
+        // Valid fLaC + STREAMINFO + 8192 zero bytes + valid FLAC frames (mirrors real corrupt downloads
+        // where symphonia's FlacReader silently resynced past the leading zero block).
+        let frame_count = 200u32; // ~18.6s at 44.1 kHz
+        let mut flac = encode_test_flac_header(u64::from(frame_count) * 4096);
+        flac.extend_from_slice(&[0x00; 8192]);
+        let (frames, _) = encode_test_flac_frames(frame_count, 4000);
+        flac.extend_from_slice(&frames);
+        std::fs::write(&path, flac).unwrap();
+
+        for policy in [VerifyPolicy::Fast, VerifyPolicy::Standard] {
+            for allow_ffmpeg in [true, false] {
+                let err =
+                    verify_downloaded_audio_with_backend(&path, policy, Some(19), allow_ffmpeg)
+                        .unwrap_err();
+                assert_eq!(err.code, FailureCode::AudioCorrupt);
+                assert_eq!(err.retry, RetryAdvice::OtherSource);
+            }
+        }
+    }
+
+    #[test]
+    fn valid_flac_passes_and_midstream_or_truncated_flac_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame_count = 200u32; // ~18.6s
+        let total_samples = u64::from(frame_count) * 4096;
+        let header = encode_test_flac_header(total_samples);
+        let (frames, ranges) = encode_test_flac_frames(frame_count, 4000);
+
+        let valid_path = dir.path().join("valid.flac");
+        let mut valid_bytes = header.clone();
+        valid_bytes.extend_from_slice(&frames);
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+
+        for allow_ffmpeg in [true, false] {
+            assert!(verify_downloaded_audio_with_backend(
+                &valid_path,
+                VerifyPolicy::Standard,
+                Some(19),
+                allow_ffmpeg,
+            )
+            .is_ok());
+        }
+
+        // Corrupt an interior frame (~25%, outside start/50%/85% spot-decode windows).
+        let mid_corrupt_path = dir.path().join("mid_corrupt.flac");
+        let mut mid_bytes = valid_bytes.clone();
+        let r = &ranges[50];
+        let abs_start = header.len() + r.start;
+        let abs_end = header.len() + r.end;
+        for b in &mut mid_bytes[abs_start..abs_end] {
+            *b = 0x5a;
+        }
+        std::fs::write(&mid_corrupt_path, &mid_bytes).unwrap();
+
+        for allow_ffmpeg in [true, false] {
+            let err = verify_downloaded_audio_with_backend(
+                &mid_corrupt_path,
+                VerifyPolicy::Standard,
+                Some(19),
+                allow_ffmpeg,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, FailureCode::AudioCorrupt);
+            assert_eq!(err.retry, RetryAdvice::OtherSource);
+        }
+
+        // Truncated FLAC (header claims 200 frames, file ends after 100 frames).
+        let trunc_path = dir.path().join("truncated.flac");
+        let trunc_end = header.len() + ranges[100].start;
+        std::fs::write(&trunc_path, &valid_bytes[..trunc_end]).unwrap();
+
+        for allow_ffmpeg in [true, false] {
+            let err = verify_downloaded_audio_with_backend(
+                &trunc_path,
+                VerifyPolicy::Standard,
+                Some(19),
+                allow_ffmpeg,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, FailureCode::AudioCorrupt);
+        }
     }
 }
