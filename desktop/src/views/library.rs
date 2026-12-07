@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use client_core::models::{LocalPlaylist, PinTarget, TrackListQuery, TrackSort};
+use client_core::models::{LocalAlbum, LocalArtist, LocalPlaylist, PinTarget, TrackListQuery, TrackSort};
 use dioxus::prelude::*;
 use ui::{
     classify_local_playlist_category, format_duration, resolve_playlist_mix_sleeve_slug,
@@ -197,6 +197,9 @@ pub fn LibraryView() -> Element {
         }
     });
 
+    let mut albums_query = use_signal(String::new);
+    let mut artists_query = use_signal(String::new);
+    let mut playlists_query = use_signal(String::new);
     let mut tracks_query = use_signal(String::new);
     let mut tracks_sort = use_signal(|| TrackSort::Title);
     let mut tracks_asc = use_signal(|| true);
@@ -444,6 +447,13 @@ pub fn LibraryView() -> Element {
                     div { class: "grid grid-cols-1 lg:grid-cols-3 gap-5",
                         // Left: Grouped Playlists List with 1-tap Offline Pinning
                         div { class: "space-y-4",
+                            DesktopLibrarySearchBar {
+                                value: playlists_query(),
+                                placeholder: "Search playlists…",
+                                aria_label: "Search playlists",
+                                on_input: move |val| playlists_query.set(val),
+                                on_clear: move |()| playlists_query.set(String::new()),
+                            }
                             if playlists.is_empty() {
                                 p { class: "text-[13px] text-beet-text-tertiary py-4",
                                     if sync_st.syncing {
@@ -454,8 +464,11 @@ pub fn LibraryView() -> Element {
                                 }
                             } else {
                                 {
-                                    let classified: Vec<(&DesktopPlaylist, PlaylistCategory)> = playlists
-                                        .iter()
+                                    let pl_query = playlists_query();
+                                    let pl_query_trimmed = pl_query.trim();
+                                    let filtered_playlists = filter_desktop_playlists(&playlists, &pl_query);
+                                    let classified: Vec<(&DesktopPlaylist, PlaylistCategory)> = filtered_playlists
+                                        .into_iter()
                                         .map(|item| {
                                             let cat = classify_local_playlist_category(
                                                 &item.playlist.kind,
@@ -482,6 +495,11 @@ pub fn LibraryView() -> Element {
                                     mix_items.sort_by_key(|(_, cat)| cat.sort_rank());
 
                                     rsx! {
+                                        if !pl_query_trimmed.is_empty() && user_items.is_empty() && mix_items.is_empty() {
+                                            div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-6 text-center text-[13px] text-beet-text-tertiary",
+                                                "No playlists matching \"{pl_query_trimmed}\""
+                                            }
+                                        }
                                         if !user_items.is_empty() {
                                             div { class: "space-y-2",
                                                 p { class: "px-1 tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
@@ -1026,73 +1044,95 @@ pub fn LibraryView() -> Element {
                     } else {
                         {
                             let albums = albums_res.read().clone().unwrap_or_default();
+                            let alb_query = albums_query();
+                            let alb_query_trimmed = alb_query.trim();
+                            let filtered_albums = filter_desktop_albums(&albums, &alb_query);
                             rsx! {
-                                div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3",
-                                    for (album, is_pinned) in albums.iter() {
-                                        {
-                                            let aid_open = album.id.clone();
-                                            let aid_play = album.id.clone();
-                                            let aid_pin = album.id.clone();
-                                            let aname = album.name.clone();
-                                            let aname_play = album.name.clone();
-                                            let pinned = *is_pinned;
-                                            let art = desktop_cover_art_url(album.cover_art_id.as_deref());
-                                            rsx! {
-                                                div {
-                                                    key: "la-{album.id}",
-                                                    class: "group rounded-[12px] bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default p-2.5 flex flex-col gap-2 cursor-pointer transition-colors",
-                                                    onclick: move |_| studio.selected_album_id.set(Some(aid_open.clone())),
-                                                    div { class: "relative aspect-square w-full rounded-[8px] overflow-hidden bg-beet-surface-high flex items-center justify-center",
-                                                        CoverImage {
-                                                            src: art,
-                                                            alt: album.name.clone(),
-                                                            kind: ArtFallbackKind::Album,
-                                                            icon_size: 26,
-                                                        }
-                                                        button {
-                                                            r#type: "button",
-                                                            title: format!("Play {}", album.name),
-                                                            aria_label: format!("Play {}", album.name),
-                                                            class: "absolute bottom-2 right-2 w-8 h-8 rounded-full bg-beet-leaf-solid text-beet-leaf-ink flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity shadow-lg cursor-pointer hover:brightness-105",
-                                                            onclick: move |evt| {
-                                                                evt.stop_propagation();
-                                                                let id = aid_play.clone();
-                                                                let label = aname_play.clone();
-                                                                if let Some(core) = studio.core.peek().clone() {
-                                                                    spawn(async move {
-                                                                        let tracks = load_tracks_for_album(&core, &id).await;
-                                                                        studio.play_collection(player, tracks, 0, &label);
-                                                                    });
+                                div { class: "space-y-4",
+                                    DesktopLibrarySearchBar {
+                                        value: alb_query.clone(),
+                                        placeholder: "Search albums…",
+                                        aria_label: "Search albums",
+                                        on_input: move |val| albums_query.set(val),
+                                        on_clear: move |()| albums_query.set(String::new()),
+                                    }
+                                    if albums.is_empty() {
+                                        div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
+                                            "No albums mirrored yet. Click Sync Now to load your library."
+                                        }
+                                    } else if filtered_albums.is_empty() {
+                                        div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
+                                            "No albums matching \"{alb_query_trimmed}\""
+                                        }
+                                    } else {
+                                        div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3",
+                                            for (album, is_pinned) in filtered_albums.into_iter() {
+                                                {
+                                                    let aid_open = album.id.clone();
+                                                    let aid_play = album.id.clone();
+                                                    let aid_pin = album.id.clone();
+                                                    let aname = album.name.clone();
+                                                    let aname_play = album.name.clone();
+                                                    let pinned = *is_pinned;
+                                                    let art = desktop_cover_art_url(album.cover_art_id.as_deref());
+                                                    rsx! {
+                                                        div {
+                                                            key: "la-{album.id}",
+                                                            class: "group rounded-[12px] bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default p-2.5 flex flex-col gap-2 cursor-pointer transition-colors",
+                                                            onclick: move |_| studio.selected_album_id.set(Some(aid_open.clone())),
+                                                            div { class: "relative aspect-square w-full rounded-[8px] overflow-hidden bg-beet-surface-high flex items-center justify-center",
+                                                                CoverImage {
+                                                                    src: art,
+                                                                    alt: album.name.clone(),
+                                                                    kind: ArtFallbackKind::Album,
+                                                                    icon_size: 26,
                                                                 }
-                                                            },
-                                                            IconPlay { size: 13, filled: true, class: "ml-0.5".to_string() }
-                                                        }
-                                                    }
-                                                    div { class: "flex items-start justify-between gap-1",
-                                                        div { class: "min-w-0",
-                                                            p { class: "text-[13px] font-semibold text-beet-text-primary truncate", "{album.name}" }
-                                                            p { class: "text-[12px] text-beet-text-secondary truncate", "{album.artist_name}" }
-                                                        }
-                                                        button {
-                                                            r#type: "button",
-                                                            title: if pinned { "Unpin album" } else { "Pin album offline" },
-                                                            class: if pinned {
-                                                                "w-7 h-7 rounded-md inline-flex items-center justify-center bg-beet-leaf-surface text-beet-leaf-text cursor-pointer shrink-0"
-                                                            } else {
-                                                                "w-7 h-7 rounded-md inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-leaf-text hover:bg-beet-surface-high cursor-pointer shrink-0"
-                                                            },
-                                                            onclick: move |evt| {
-                                                                evt.stop_propagation();
-                                                                if pinned {
-                                                                    studio.unpin_target_offline(PinTarget::Album(aid_pin.clone()), aname.clone());
-                                                                } else {
-                                                                    studio.pin_target_offline(PinTarget::Album(aid_pin.clone()), aname.clone());
+                                                                button {
+                                                                    r#type: "button",
+                                                                    title: format!("Play {}", album.name),
+                                                                    aria_label: format!("Play {}", album.name),
+                                                                    class: "absolute bottom-2 right-2 w-8 h-8 rounded-full bg-beet-leaf-solid text-beet-leaf-ink flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity shadow-lg cursor-pointer hover:brightness-105",
+                                                                    onclick: move |evt| {
+                                                                        evt.stop_propagation();
+                                                                        let id = aid_play.clone();
+                                                                        let label = aname_play.clone();
+                                                                        if let Some(core) = studio.core.peek().clone() {
+                                                                            spawn(async move {
+                                                                                let tracks = load_tracks_for_album(&core, &id).await;
+                                                                                studio.play_collection(player, tracks, 0, &label);
+                                                                            });
+                                                                        }
+                                                                    },
+                                                                    IconPlay { size: 13, filled: true, class: "ml-0.5".to_string() }
                                                                 }
-                                                            },
-                                                            if pinned {
-                                                                IconCloudCheck { size: 13 }
-                                                            } else {
-                                                                IconDownload { size: 13 }
+                                                            }
+                                                            div { class: "flex items-start justify-between gap-1",
+                                                                div { class: "min-w-0",
+                                                                    p { class: "text-[13px] font-semibold text-beet-text-primary truncate", "{album.name}" }
+                                                                    p { class: "text-[12px] text-beet-text-secondary truncate", "{album.artist_name}" }
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    title: if pinned { "Unpin album" } else { "Pin album offline" },
+                                                                    class: if pinned {
+                                                                        "w-7 h-7 rounded-md inline-flex items-center justify-center bg-beet-leaf-surface text-beet-leaf-text cursor-pointer shrink-0"
+                                                                    } else {
+                                                                        "w-7 h-7 rounded-md inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-leaf-text hover:bg-beet-surface-high cursor-pointer shrink-0"
+                                                                    },
+                                                                    onclick: move |evt| {
+                                                                        evt.stop_propagation();
+                                                                        if pinned {
+                                                                            studio.unpin_target_offline(PinTarget::Album(aid_pin.clone()), aname.clone());
+                                                                        } else {
+                                                                            studio.pin_target_offline(PinTarget::Album(aid_pin.clone()), aname.clone());
+                                                                        }
+                                                                    },
+                                                                    if pinned {
+                                                                        IconCloudCheck { size: 13 }
+                                                                    } else {
+                                                                        IconDownload { size: 13 }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1318,39 +1358,53 @@ pub fn LibraryView() -> Element {
                     } else {
                         {
                             let artists = artists_res.read().clone().unwrap_or_default();
-                            if artists.is_empty() {
-                                rsx! {
-                                    div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
-                                        "No artists mirrored yet. Click Sync Now to load your library."
+                            let art_query = artists_query();
+                            let art_query_trimmed = art_query.trim();
+                            let filtered_artists = filter_desktop_artists(&artists, &art_query);
+                            rsx! {
+                                div { class: "space-y-4",
+                                    DesktopLibrarySearchBar {
+                                        value: art_query.clone(),
+                                        placeholder: "Search artists…",
+                                        aria_label: "Search artists",
+                                        on_input: move |val| artists_query.set(val),
+                                        on_clear: move |()| artists_query.set(String::new()),
                                     }
-                                }
-                            } else {
-                                rsx! {
-                                    div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3",
-                                        for artist in artists.iter() {
-                                            {
-                                                let arid = artist.id.clone();
-                                                let art = desktop_cover_art_url(artist.cover_art_id.as_deref());
-                                                let album_word = if artist.album_count == 1 { "ALBUM" } else { "ALBUMS" };
-                                                rsx! {
-                                                    button {
-                                                        key: "lar-{artist.id}",
-                                                        r#type: "button",
-                                                        class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default p-3 flex flex-col items-center text-center gap-2.5 cursor-pointer transition-colors",
-                                                        onclick: move |_| studio.selected_artist_id.set(Some(arid.clone())),
-                                                        div { class: "w-20 h-20 rounded-full overflow-hidden bg-beet-surface-high border border-beet-border-subtle flex items-center justify-center",
-                                                            CoverImage {
-                                                                src: art,
-                                                                alt: artist.name.clone(),
-                                                                kind: ArtFallbackKind::Artist,
-                                                                icon_size: 24,
-                                                                rounded_full: true,
+                                    if artists.is_empty() {
+                                        div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
+                                            "No artists mirrored yet. Click Sync Now to load your library."
+                                        }
+                                    } else if filtered_artists.is_empty() {
+                                        div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
+                                            "No artists matching \"{art_query_trimmed}\""
+                                        }
+                                    } else {
+                                        div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3",
+                                            for artist in filtered_artists.into_iter() {
+                                                {
+                                                    let arid = artist.id.clone();
+                                                    let art = desktop_cover_art_url(artist.cover_art_id.as_deref());
+                                                    let album_word = if artist.album_count == 1 { "ALBUM" } else { "ALBUMS" };
+                                                    rsx! {
+                                                        button {
+                                                            key: "lar-{artist.id}",
+                                                            r#type: "button",
+                                                            class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default p-3 flex flex-col items-center text-center gap-2.5 cursor-pointer transition-colors",
+                                                            onclick: move |_| studio.selected_artist_id.set(Some(arid.clone())),
+                                                            div { class: "w-20 h-20 rounded-full overflow-hidden bg-beet-surface-high border border-beet-border-subtle flex items-center justify-center",
+                                                                CoverImage {
+                                                                    src: art,
+                                                                    alt: artist.name.clone(),
+                                                                    kind: ArtFallbackKind::Artist,
+                                                                    icon_size: 24,
+                                                                    rounded_full: true,
+                                                                }
                                                             }
-                                                        }
-                                                        div { class: "w-full min-w-0",
-                                                            p { class: "text-[13px] font-semibold text-beet-text-primary truncate", "{artist.name}" }
-                                                            p { class: "tabular-nums-mono text-[10px] text-beet-text-tertiary mt-0.5",
-                                                                "{artist.album_count} {album_word}"
+                                                            div { class: "w-full min-w-0",
+                                                                p { class: "text-[13px] font-semibold text-beet-text-primary truncate", "{artist.name}" }
+                                                                p { class: "tabular-nums-mono text-[10px] text-beet-text-tertiary mt-0.5",
+                                                                    "{artist.album_count} {album_word}"
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1406,29 +1460,12 @@ pub fn LibraryView() -> Element {
                                 div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 space-y-3",
                                     div { class: "flex flex-wrap items-center gap-2.5",
                                         // Search / Filter Input
-                                        div { class: "flex items-center gap-2 flex-1 min-w-0 h-10 px-3 rounded-[10px] bg-beet-surface-low border border-beet-border-default focus-within:border-beet-leaf-solid transition-colors",
-                                            IconSearch {
-                                                size: 15,
-                                                class: "text-beet-text-tertiary shrink-0".to_string(),
-                                            }
-                                            input {
-                                                r#type: "text",
-                                                value: "{query_val}",
-                                                placeholder: "Filter tracks by title, artist, or album...",
-                                                aria_label: "Filter tracks by title, artist, or album",
-                                                class: "flex-1 min-w-0 bg-transparent text-[13px] text-beet-text-primary placeholder:text-beet-text-disabled outline-none",
-                                                oninput: move |evt| tracks_query.set(evt.value()),
-                                            }
-                                            if !query_val.is_empty() {
-                                                button {
-                                                    r#type: "button",
-                                                    title: "Clear filter",
-                                                    aria_label: "Clear filter",
-                                                    class: "w-6 h-6 rounded-md inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high shrink-0 cursor-pointer",
-                                                    onclick: move |_| tracks_query.set(String::new()),
-                                                    IconX { size: 13 }
-                                                }
-                                            }
+                                        DesktopLibrarySearchBar {
+                                            value: query_val.clone(),
+                                            placeholder: "Search tracks…",
+                                            aria_label: "Filter tracks by title, artist, or album",
+                                            on_input: move |val| tracks_query.set(val),
+                                            on_clear: move |()| tracks_query.set(String::new()),
                                         }
 
                                         // Sort Selector + ASC/DESC Toggle
@@ -2045,5 +2082,183 @@ fn DesktopPlaylistRow(
                 }
             }
         }
+    }
+}
+
+fn matches_query_ci(haystack: &str, normalized_query: &str) -> bool {
+    normalized_query.is_empty() || haystack.to_lowercase().contains(normalized_query)
+}
+
+fn filter_desktop_playlists<'a>(
+    items: &'a [DesktopPlaylist],
+    query: &str,
+) -> Vec<&'a DesktopPlaylist> {
+    let q = query.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|item| matches_query_ci(&item.playlist.name, &q))
+        .collect()
+}
+
+fn filter_desktop_albums<'a>(
+    items: &'a [(LocalAlbum, bool)],
+    query: &str,
+) -> Vec<&'a (LocalAlbum, bool)> {
+    let q = query.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|(album, _)| {
+            matches_query_ci(&album.name, &q) || matches_query_ci(&album.artist_name, &q)
+        })
+        .collect()
+}
+
+fn filter_desktop_artists<'a>(items: &'a [LocalArtist], query: &str) -> Vec<&'a LocalArtist> {
+    let q = query.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|artist| matches_query_ci(&artist.name, &q))
+        .collect()
+}
+
+#[component]
+fn DesktopLibrarySearchBar(
+    value: String,
+    placeholder: &'static str,
+    aria_label: &'static str,
+    on_input: EventHandler<String>,
+    on_clear: EventHandler<()>,
+) -> Element {
+    let clear_value = value.clone();
+    rsx! {
+        div { class: "flex items-center gap-2 flex-1 min-w-0 h-10 px-3 rounded-[10px] bg-beet-surface-low border border-beet-border-default focus-within:border-beet-leaf-solid transition-colors",
+            IconSearch {
+                size: 15,
+                class: "text-beet-text-tertiary shrink-0".to_string(),
+            }
+            input {
+                r#type: "text",
+                value: "{value}",
+                placeholder: "{placeholder}",
+                aria_label: "{aria_label}",
+                class: "flex-1 min-w-0 bg-transparent text-[13px] text-beet-text-primary placeholder:text-beet-text-disabled outline-none",
+                oninput: move |evt| on_input.call(evt.value()),
+                onkeydown: move |evt: KeyboardEvent| {
+                    if matches!(evt.key(), Key::Escape) && !clear_value.is_empty() {
+                        on_clear.call(());
+                    }
+                },
+            }
+            if !value.is_empty() {
+                button {
+                    r#type: "button",
+                    title: "Clear filter",
+                    aria_label: "Clear filter",
+                    class: "w-6 h-6 rounded-md inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high shrink-0 cursor-pointer",
+                    onclick: move |_| on_clear.call(()),
+                    IconX { size: 13 }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_playlist(id: &str, name: &str) -> DesktopPlaylist {
+        DesktopPlaylist {
+            playlist: LocalPlaylist {
+                id: id.to_string(),
+                name: name.to_string(),
+                comment: None,
+                owner: Some("alice".to_string()),
+                song_count: 10,
+                duration_secs: 2000,
+                cover_art_id: None,
+                is_smart: false,
+                kind: "user".to_string(),
+                slug: None,
+                changed_at: None,
+                updated_at: 0,
+            },
+            is_pinned: false,
+        }
+    }
+
+    fn sample_album(id: &str, name: &str, artist_name: &str) -> (LocalAlbum, bool) {
+        (
+            LocalAlbum {
+                id: id.to_string(),
+                name: name.to_string(),
+                artist_id: Some("ar-1".to_string()),
+                artist_name: artist_name.to_string(),
+                year: Some(2024),
+                genre: None,
+                song_count: 10,
+                duration_secs: 2400,
+                cover_art_id: None,
+                starred: false,
+                created_at: None,
+                updated_at: 0,
+            },
+            false,
+        )
+    }
+
+    fn sample_artist(id: &str, name: &str) -> LocalArtist {
+        LocalArtist {
+            id: id.to_string(),
+            name: name.to_string(),
+            album_count: 3,
+            cover_art_id: None,
+            starred: false,
+            musicbrainz_id: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn filter_desktop_playlists_matches_name_case_insensitive() {
+        let items = vec![
+            sample_playlist("p1", "Late Night Synth"),
+            sample_playlist("p2", "Morning Coffee"),
+        ];
+        assert_eq!(filter_desktop_playlists(&items, "").len(), 2);
+        assert_eq!(filter_desktop_playlists(&items, "   ").len(), 2);
+        let hits = filter_desktop_playlists(&items, "  SYNTH ");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].playlist.id, "p1");
+        assert!(filter_desktop_playlists(&items, "metal").is_empty());
+    }
+
+    #[test]
+    fn filter_desktop_albums_matches_album_or_artist() {
+        let items = vec![
+            sample_album("a1", "Discovery", "Daft Punk"),
+            sample_album("a2", "In Rainbows", "Radiohead"),
+            sample_album("a3", "Homework", "Daft Punk"),
+        ];
+        assert_eq!(filter_desktop_albums(&items, "").len(), 3);
+        let by_artist = filter_desktop_albums(&items, "daft");
+        assert_eq!(by_artist.len(), 2);
+        let by_title = filter_desktop_albums(&items, "RAINBOWS");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].0.id, "a2");
+        assert!(filter_desktop_albums(&items, "unknown").is_empty());
+    }
+
+    #[test]
+    fn filter_desktop_artists_matches_name_case_insensitive() {
+        let items = vec![
+            sample_artist("ar1", "Boards of Canada"),
+            sample_artist("ar2", "Aphex Twin"),
+        ];
+        assert_eq!(filter_desktop_artists(&items, "").len(), 2);
+        let hits = filter_desktop_artists(&items, "canada");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "ar1");
+        assert!(filter_desktop_artists(&items, "burial").is_empty());
     }
 }

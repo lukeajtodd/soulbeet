@@ -435,6 +435,9 @@ data class AppUiState(
     val libraryTrackSort: FfiTrackSort = FfiTrackSort.TITLE,
     val libraryTrackSortAsc: Boolean = true,
     val libraryTrackQuery: String = "",
+    val libraryPlaylistQuery: String = "",
+    val libraryAlbumQuery: String = "",
+    val libraryArtistQuery: String = "",
     val starredTracks: List<FfiTrack> = emptyList(),
     val discoveryTracks: List<FfiDiscoveryTrack> = emptyList(),
     val offlineTrackIds: Set<String> = emptySet(),
@@ -542,6 +545,13 @@ data class AppUiState(
         return ownedId != null && ownedId in offlineTrackIds
     }
     val pendingDiscoveryCount: Int get() = triageDeck.size
+    fun libraryQueryFor(category: LibraryCategory): String = when (category) {
+        LibraryCategory.PLAYLISTS -> libraryPlaylistQuery
+        LibraryCategory.TRACKS -> libraryTrackQuery
+        LibraryCategory.ARTISTS -> libraryArtistQuery
+        LibraryCategory.ALBUMS -> libraryAlbumQuery
+        else -> ""
+    }
     val mornyeAvailable: Boolean
         get() = !config.offlineOnly && (mornyeSources?.available == true)
     val activeMornyeProviders: List<MornyeProviderInfo>
@@ -5537,6 +5547,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLibraryTrackQuery(query: String) {
         _uiState.update { it.copy(libraryTrackQuery = query) }
         loadLibraryTracks(reset = true, debounceMs = if (query.isBlank()) 0L else 200L)
+    }
+
+    fun setLibraryQuery(query: String) {
+        when (_uiState.value.libraryCategory) {
+            LibraryCategory.PLAYLISTS -> _uiState.update { it.copy(libraryPlaylistQuery = query) }
+            LibraryCategory.ALBUMS -> _uiState.update { it.copy(libraryAlbumQuery = query) }
+            LibraryCategory.ARTISTS -> _uiState.update { it.copy(libraryArtistQuery = query) }
+            LibraryCategory.TRACKS -> setLibraryTrackQuery(query)
+            else -> Unit
+        }
     }
 
     private suspend fun fetchAllMatchingLibraryTracks(

@@ -89,6 +89,11 @@ import org.soulbeet.app.PinDownloadProgress
 import org.soulbeet.app.TriageCardItem
 import org.soulbeet.app.UiNotice
 import org.soulbeet.app.data.FormattingUtils
+import org.soulbeet.app.data.emptyLibrarySearchMessage
+import org.soulbeet.app.data.filterLibraryAlbums
+import org.soulbeet.app.data.filterLibraryArtists
+import org.soulbeet.app.data.filterLibraryPlaylists
+import org.soulbeet.app.data.librarySearchPlaceholder
 import org.soulbeet.app.theme.LocalSoulbeetColors
 import org.soulbeet.app.theme.LocalSoulbeetTypography
 import org.soulbeet.app.theme.SoulbeetShapes
@@ -131,7 +136,7 @@ fun LibraryScreen(
     onCreatePlaylist: (name: String, comment: String?) -> Unit,
     onKeepDiscovery: (FfiDiscoveryTrack) -> Unit,
     onDropDiscovery: (FfiDiscoveryTrack) -> Unit,
-    onLibraryTrackQueryChange: (String) -> Unit,
+    onLibraryQueryChange: (String) -> Unit,
     onSelectLibraryTrackSort: (FfiTrackSort) -> Unit,
     onToggleLibraryTrackSortOrder: () -> Unit,
     onLoadMoreLibraryTracks: () -> Unit,
@@ -151,6 +156,25 @@ fun LibraryScreen(
     val listState = rememberLazyListState()
     val currentState by rememberUpdatedState(state)
     val currentLoadMore by rememberUpdatedState(onLoadMoreLibraryTracks)
+
+    val playlistQuery = state.libraryPlaylistQuery.trim()
+    val userPlaylists = remember(state.userPlaylists, playlistQuery) {
+        filterLibraryPlaylists(state.userPlaylists, playlistQuery)
+    }
+    val discoveryAndMixPlaylists = remember(state.playlists, playlistQuery) {
+        val mixes = state.playlists.filter { pl ->
+            pl.kind != "user" && !(pl.kind == "seasonal" && pl.songCount == 0L)
+        }
+        filterLibraryPlaylists(mixes, playlistQuery)
+    }
+    val artistQuery = state.libraryArtistQuery.trim()
+    val filteredArtists = remember(state.artists, artistQuery) {
+        filterLibraryArtists(state.artists, artistQuery)
+    }
+    val albumQuery = state.libraryAlbumQuery.trim()
+    val filteredAlbums = remember(state.albums, albumQuery) {
+        filterLibraryAlbums(state.albums, albumQuery)
+    }
 
     LaunchedEffect(listState) {
         snapshotFlow {
@@ -313,157 +337,169 @@ fun LibraryScreen(
             }
         }
 
+        val showSearchBar = state.libraryCategory == LibraryCategory.PLAYLISTS ||
+            state.libraryCategory == LibraryCategory.TRACKS ||
+            state.libraryCategory == LibraryCategory.ARTISTS ||
+            state.libraryCategory == LibraryCategory.ALBUMS
+        if (showSearchBar) {
+            val activeQuery = state.libraryQueryFor(state.libraryCategory)
+            item(key = "library_search_bar") {
+                OutlinedTextField(
+                    value = activeQuery,
+                    onValueChange = onLibraryQueryChange,
+                    placeholder = {
+                        Text(
+                            text = librarySearchPlaceholder(state.libraryCategory),
+                            style = type.body,
+                            color = colors.textMuted,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                        )
+                    },
+                    trailingIcon = {
+                        if (activeQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onLibraryQueryChange("") },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Clear filter",
+                                    tint = colors.textSecondary,
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = SoulbeetShapes.full,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.leafSolid,
+                        unfocusedBorderColor = colors.borderDefault,
+                        focusedContainerColor = colors.surfaceHighest,
+                        unfocusedContainerColor = colors.surface,
+                        focusedTextColor = colors.textPrimary,
+                        unfocusedTextColor = colors.textPrimary,
+                        cursorColor = colors.leafSolid,
+                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { focusManager.clearFocus() },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
         // 3. Category Contents
         when (state.libraryCategory) {
             LibraryCategory.PLAYLISTS -> {
-                val userPlaylists = state.userPlaylists
-                val discoveryAndMixPlaylists = state.playlists.filter { pl ->
-                    pl.kind != "user" && !(pl.kind == "seasonal" && pl.songCount == 0L)
-                }
-                item(key = "section_user_playlists") {
-                    PlaylistSectionHeader(
-                        icon = Icons.AutoMirrored.Filled.QueueMusic,
-                        iconTint = colors.leafText,
-                        title = "Your Playlists",
-                        count = userPlaylists.size,
-                        actionLabel = "New Playlist",
-                        actionEnabled = !state.config.offlineOnly && !state.playlistMutationInFlight,
-                        onActionClick = { showCreatePlaylistDialog = true },
-                    )
-                }
-                if (userPlaylists.isEmpty()) {
-                    item(key = "empty_user_playlists") {
-                        EmptyLibraryNotice("No custom playlists yet. Tap + New Playlist to create one.")
+                if (playlistQuery.isNotEmpty() && userPlaylists.isEmpty() && discoveryAndMixPlaylists.isEmpty()) {
+                    item(key = "empty_search_playlists") {
+                        EmptyLibraryNotice(emptyLibrarySearchMessage(LibraryCategory.PLAYLISTS, playlistQuery))
                     }
                 } else {
-                    items(userPlaylists, key = { "user_${it.id}" }) { pl ->
-                        val target = FfiPinTarget.Playlist(pl.id)
-                        val isPinned = state.pinnedTargets.any { it.target == target }
-                        PinnableContainerRow(
-                            title = pl.name,
-                            subtitle = "${pl.songCount} tracks",
-                            coverArtId = pl.coverArtId,
-                            artAuthority = artAuthority,
-                            isPinned = isPinned,
-                            downloadProgress = state.pinningTargets[target],
-                            fallbackKind = ArtworkFallbackKind.PLAYLIST,
-                            playlistSlug = pl.slug,
-                            playlistKind = pl.kind,
-                            onClick = { onOpenPlaylist(pl) },
-                            onTogglePin = { onTogglePin(target, pl.name) },
-                        )
-                    }
-                }
-                if (discoveryAndMixPlaylists.isNotEmpty()) {
-                    item(key = "section_discovery_mixes") {
-                        PlaylistSectionHeader(
-                            icon = Icons.Filled.AutoAwesome,
-                            iconTint = colors.accentText,
-                            title = "Discovery & Mixes",
-                            count = discoveryAndMixPlaylists.size,
-                        )
-                    }
-                    items(discoveryAndMixPlaylists, key = { "mix_${it.id}" }) { pl ->
-                        val target = FfiPinTarget.Playlist(pl.id)
-                        val isPinned = state.pinnedTargets.any { it.target == target }
-                        val (tagLabel, tagIcon, tagTint, tagBg) = when (pl.kind) {
-                            "seasonal" -> Quad(
-                                "SEASONAL",
-                                Icons.Filled.CalendarMonth,
-                                colors.gold,
-                                colors.goldSurface,
-                            )
-                            "moment" -> Quad(
-                                "MOMENT",
-                                Icons.Filled.Schedule,
-                                colors.leafText,
-                                colors.leafSurface,
-                            )
-                            "discovery" -> Quad(
-                                "ROLLING",
-                                Icons.Filled.AutoAwesome,
-                                colors.accentText,
-                                colors.accentSurface,
-                            )
-                            else -> Quad(
-                                "SMART",
-                                Icons.Filled.AutoAwesome,
-                                colors.accentText,
-                                colors.accentSurface,
+                    if (playlistQuery.isEmpty() || userPlaylists.isNotEmpty()) {
+                        item(key = "section_user_playlists") {
+                            PlaylistSectionHeader(
+                                icon = Icons.AutoMirrored.Filled.QueueMusic,
+                                iconTint = colors.leafText,
+                                title = "Your Playlists",
+                                count = userPlaylists.size,
+                                actionLabel = "New Playlist",
+                                actionEnabled = !state.config.offlineOnly && !state.playlistMutationInFlight,
+                                onActionClick = { showCreatePlaylistDialog = true },
                             )
                         }
-                        PinnableContainerRow(
-                            title = pl.name,
-                            subtitle = "${pl.songCount} tracks",
-                            coverArtId = pl.coverArtId,
-                            artAuthority = artAuthority,
-                            isPinned = isPinned,
-                            downloadProgress = state.pinningTargets[target],
-                            fallbackKind = ArtworkFallbackKind.PLAYLIST,
-                            playlistSlug = pl.slug,
-                            playlistKind = pl.kind,
-                            badgeLabel = tagLabel,
-                            badgeIcon = tagIcon,
-                            badgeColor = tagTint,
-                            badgeBackground = tagBg,
-                            onClick = { onOpenPlaylist(pl) },
-                            onTogglePin = { onTogglePin(target, pl.name) },
-                        )
+                        if (userPlaylists.isEmpty()) {
+                            item(key = "empty_user_playlists") {
+                                EmptyLibraryNotice("No custom playlists yet. Tap + New Playlist to create one.")
+                            }
+                        } else {
+                            items(userPlaylists, key = { "user_${it.id}" }) { pl ->
+                                val target = FfiPinTarget.Playlist(pl.id)
+                                val isPinned = state.pinnedTargets.any { it.target == target }
+                                PinnableContainerRow(
+                                    title = pl.name,
+                                    subtitle = "${pl.songCount} tracks",
+                                    coverArtId = pl.coverArtId,
+                                    artAuthority = artAuthority,
+                                    isPinned = isPinned,
+                                    downloadProgress = state.pinningTargets[target],
+                                    fallbackKind = ArtworkFallbackKind.PLAYLIST,
+                                    playlistSlug = pl.slug,
+                                    playlistKind = pl.kind,
+                                    onClick = { onOpenPlaylist(pl) },
+                                    onTogglePin = { onTogglePin(target, pl.name) },
+                                )
+                            }
+                        }
+                    }
+                    if (discoveryAndMixPlaylists.isNotEmpty()) {
+                        item(key = "section_discovery_mixes") {
+                            PlaylistSectionHeader(
+                                icon = Icons.Filled.AutoAwesome,
+                                iconTint = colors.accentText,
+                                title = "Discovery & Mixes",
+                                count = discoveryAndMixPlaylists.size,
+                            )
+                        }
+                        items(discoveryAndMixPlaylists, key = { "mix_${it.id}" }) { pl ->
+                            val target = FfiPinTarget.Playlist(pl.id)
+                            val isPinned = state.pinnedTargets.any { it.target == target }
+                            val (tagLabel, tagIcon, tagTint, tagBg) = when (pl.kind) {
+                                "seasonal" -> Quad(
+                                    "SEASONAL",
+                                    Icons.Filled.CalendarMonth,
+                                    colors.gold,
+                                    colors.goldSurface,
+                                )
+                                "moment" -> Quad(
+                                    "MOMENT",
+                                    Icons.Filled.Schedule,
+                                    colors.leafText,
+                                    colors.leafSurface,
+                                )
+                                "discovery" -> Quad(
+                                    "ROLLING",
+                                    Icons.Filled.AutoAwesome,
+                                    colors.accentText,
+                                    colors.accentSurface,
+                                )
+                                else -> Quad(
+                                    "SMART",
+                                    Icons.Filled.AutoAwesome,
+                                    colors.accentText,
+                                    colors.accentSurface,
+                                )
+                            }
+                            PinnableContainerRow(
+                                title = pl.name,
+                                subtitle = "${pl.songCount} tracks",
+                                coverArtId = pl.coverArtId,
+                                artAuthority = artAuthority,
+                                isPinned = isPinned,
+                                downloadProgress = state.pinningTargets[target],
+                                fallbackKind = ArtworkFallbackKind.PLAYLIST,
+                                playlistSlug = pl.slug,
+                                playlistKind = pl.kind,
+                                badgeLabel = tagLabel,
+                                badgeIcon = tagIcon,
+                                badgeColor = tagTint,
+                                badgeBackground = tagBg,
+                                onClick = { onOpenPlaylist(pl) },
+                                onTogglePin = { onTogglePin(target, pl.name) },
+                            )
+                        }
                     }
                 }
             }
 
             LibraryCategory.TRACKS -> {
-                item(key = "tracks_search_bar") {
-                    OutlinedTextField(
-                        value = state.libraryTrackQuery,
-                        onValueChange = onLibraryTrackQueryChange,
-                        placeholder = {
-                            Text(
-                                text = "Filter tracks by title, artist, or album...",
-                                style = type.body,
-                                color = colors.textMuted,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Search,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                            )
-                        },
-                        trailingIcon = {
-                            if (state.libraryTrackQuery.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { onLibraryTrackQueryChange("") },
-                                    modifier = Modifier.size(48.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = "Clear filter",
-                                        tint = colors.textSecondary,
-                                    )
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = SoulbeetShapes.full,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = colors.leafSolid,
-                            unfocusedBorderColor = colors.borderDefault,
-                            focusedContainerColor = colors.surfaceHighest,
-                            unfocusedContainerColor = colors.surface,
-                            focusedTextColor = colors.textPrimary,
-                            unfocusedTextColor = colors.textPrimary,
-                            cursorColor = colors.leafSolid,
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = { focusManager.clearFocus() },
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
 
                 item(key = "tracks_sort_bar") {
                     Row(
@@ -653,7 +689,7 @@ fun LibraryScreen(
                         item(key = "empty_tracks") {
                             val trimmed = state.libraryTrackQuery.trim()
                             val msg = when {
-                                trimmed.isNotEmpty() -> "No tracks match \"$trimmed\"."
+                                trimmed.isNotEmpty() -> emptyLibrarySearchMessage(LibraryCategory.TRACKS, trimmed)
                                 state.isSyncing -> "Syncing your library from the server…"
                                 state.config.offlineOnly -> "No offline-cached tracks yet. Pin a playlist or album while online to listen offline."
                                 else -> "No tracks synced yet."
@@ -718,8 +754,12 @@ fun LibraryScreen(
             LibraryCategory.ARTISTS -> {
                 if (state.artists.isEmpty()) {
                     item(key = "empty_artists") { EmptyLibraryNotice("No artists synced yet.") }
+                } else if (filteredArtists.isEmpty()) {
+                    item(key = "empty_search_artists") {
+                        EmptyLibraryNotice(emptyLibrarySearchMessage(LibraryCategory.ARTISTS, artistQuery))
+                    }
                 } else {
-                    items(state.artists, key = { it.id }) { artist ->
+                    items(filteredArtists, key = { it.id }) { artist ->
                         val target = FfiPinTarget.Artist(artist.id)
                         val isPinned = state.pinnedTargets.any { it.target == target }
                         PinnableContainerRow(
@@ -741,8 +781,12 @@ fun LibraryScreen(
             LibraryCategory.ALBUMS -> {
                 if (state.albums.isEmpty()) {
                     item(key = "empty_albums") { EmptyLibraryNotice("No albums synced yet.") }
+                } else if (filteredAlbums.isEmpty()) {
+                    item(key = "empty_search_albums") {
+                        EmptyLibraryNotice(emptyLibrarySearchMessage(LibraryCategory.ALBUMS, albumQuery))
+                    }
                 } else {
-                    items(state.albums, key = { it.id }) { album ->
+                    items(filteredAlbums, key = { it.id }) { album ->
                         val target = FfiPinTarget.Album(album.id)
                         val isPinned = state.pinnedTargets.any { it.target == target }
                         PinnableContainerRow(

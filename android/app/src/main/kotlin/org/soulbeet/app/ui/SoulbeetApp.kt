@@ -437,7 +437,7 @@ private fun MainStudioShell(
                         val songId = disc.songId ?: return@LibraryScreen
                         viewModel.dropDiscoveryTrackWithUndo(songId, disc.title, disc.artist, disc.id)
                     },
-                    onLibraryTrackQueryChange = viewModel::setLibraryTrackQuery,
+                    onLibraryQueryChange = viewModel::setLibraryQuery,
                     onSelectLibraryTrackSort = viewModel::setLibraryTrackSort,
                     onToggleLibraryTrackSortOrder = viewModel::toggleLibraryTrackSortOrder,
                     onLoadMoreLibraryTracks = viewModel::loadMoreLibraryTracks,
