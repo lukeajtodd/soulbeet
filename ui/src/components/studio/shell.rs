@@ -159,6 +159,8 @@ pub fn StudioSidebar(
     offline_only: bool,
     on_toggle_offline: EventHandler<bool>,
     #[props(default)] show_offline_toggle: bool,
+    #[props(default)] cached_tracks: Option<u32>,
+    #[props(default)] cache_size_label: Option<String>,
     #[props(default)] active_transfers_count: usize,
     #[props(default)] needs_attention_count: usize,
     #[props(default)] pinned_seasonal: Option<ContextualMixSummary>,
@@ -291,7 +293,9 @@ pub fn StudioSidebar(
                     OfflineTogglePill {
                         offline_only,
                         on_toggle: move |next| on_toggle_offline.call(next),
-                        compact: true,
+                        cached_tracks,
+                        cache_size_label: cache_size_label.clone(),
+                        compact: cached_tracks.is_none() && cache_size_label.is_none(),
                         class: "w-full justify-center".to_string(),
                     }
                 }
@@ -495,6 +499,8 @@ pub fn StudioTopBar(
     offline_only: bool,
     on_toggle_offline: EventHandler<bool>,
     #[props(default)] show_offline_toggle: bool,
+    #[props(default)] cached_tracks: Option<u32>,
+    #[props(default)] cache_size_label: Option<String>,
     on_open_palette: EventHandler<()>,
     on_open_downloads: EventHandler<()>,
     #[props(default)] on_downloads_toggle_mounted: Option<EventHandler<std::rc::Rc<MountedData>>>,
@@ -567,6 +573,8 @@ pub fn StudioTopBar(
                         OfflineTogglePill {
                             offline_only,
                             on_toggle: move |next| on_toggle_offline.call(next),
+                            cached_tracks,
+                            cache_size_label: cache_size_label.clone(),
                             compact: true,
                             height_class: Some("min-h-[44px] h-[44px]".to_string()),
                         }

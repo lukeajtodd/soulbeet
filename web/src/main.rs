@@ -20,6 +20,7 @@ mod fonts;
 mod jam;
 mod mornye_web;
 mod navidrome_web;
+mod offline_cache;
 mod shortcuts;
 mod views;
 mod web_player;

@@ -947,11 +947,12 @@ pub fn HomePage() -> Element {
                                 let t_rate = track.clone();
                                 let t_inspect = track.clone();
                                 let t_jam = track.clone();
-                                let row_state = if offline_only && !track.is_offline_cached {
+                                let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                let row_state = if offline_only && !is_cached {
                                     TrackRowState::OfflineUnavailable
                                 } else {
                                     TrackRowState::Owned {
-                                        is_offline_cached: track.is_offline_cached,
+                                        is_offline_cached: is_cached,
                                         starred: track.starred,
                                         rating: track.rating,
                                     }

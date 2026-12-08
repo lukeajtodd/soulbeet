@@ -2953,11 +2953,12 @@ pub fn SearchPage() -> Element {
                                             let t_rate = track.clone();
                                             let t_inspect = track.clone();
                                             let t_jam = track.clone();
-                                            let row_state = if offline_only && !track.is_offline_cached {
+                                            let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                            let row_state = if offline_only && !is_cached {
                                                 TrackRowState::OfflineUnavailable
                                             } else {
                                                 TrackRowState::Owned {
-                                                    is_offline_cached: track.is_offline_cached,
+                                                    is_offline_cached: is_cached,
                                                     starred: track.starred,
                                                     rating: track.rating,
                                                 }
@@ -3195,11 +3196,12 @@ pub fn SearchPage() -> Element {
                                                         let t_rate = song.clone();
                                                         let t_inspect = song.clone();
                                                         let t_jam = song.clone();
-                                                        let row_state = if offline_only && !song.is_offline_cached {
+                                                        let is_cached = song.is_offline_cached || studio.is_track_cached(&song.id);
+                                                        let row_state = if offline_only && !is_cached {
                                                             TrackRowState::OfflineUnavailable
                                                         } else {
                                                             TrackRowState::Owned {
-                                                                is_offline_cached: song.is_offline_cached,
+                                                                is_offline_cached: is_cached,
                                                                 starred: song.starred,
                                                                 rating: song.rating,
                                                             }

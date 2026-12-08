@@ -9,8 +9,8 @@ use shared::metadata::{AlbumEdition, CatalogAlbumDetail};
 use shared::recommendation::SeedRadioRequest;
 use ui::{
     format_duration, friendly_error, resolve_playlist_mix_sleeve_slug, use_player,
-    web_cover_art_url, ArtFallbackKind, ConfirmModal, CoverImage, IconChevronLeft, IconCopy,
-    IconDisc3, IconDownload, IconListMusic, IconListPlus, IconLoader, IconMoreHorizontal,
+    web_cover_art_url, ArtFallbackKind, ConfirmModal, CoverImage, IconChevronLeft, IconCloudCheck,
+    IconCopy, IconDisc3, IconDownload, IconListMusic, IconListPlus, IconLoader, IconMoreHorizontal,
     IconPencil, IconPlay, IconRadio, IconSearch, IconShare2, IconShuffle, IconTrash2, IconUser,
     IconX, PlayerTrack, PlaylistArtwork, ShareModalTarget, TrackRow, TrackRowState,
 };
@@ -23,6 +23,73 @@ use crate::navidrome_web::{
 use crate::views::search::AlbumEditionsPickerModal;
 use crate::web_player::use_studio;
 use crate::Route;
+
+#[component]
+fn OfflineSaveButton(
+    tracks: Vec<PlayerTrack>,
+    #[props(default)] album_id: Option<String>,
+    offline_only: bool,
+) -> Element {
+    let studio = use_studio();
+    let playable: Vec<PlayerTrack> = tracks
+        .into_iter()
+        .filter(|t| !t.id.trim().is_empty())
+        .collect();
+    let all_cached = !playable.is_empty() && playable.iter().all(|t| studio.is_track_cached(&t.id));
+    let is_caching_any = playable.iter().any(|t| studio.is_caching_track(&t.id));
+    let progress = studio.offline_cache_progress();
+
+    let label = if is_caching_any {
+        if let Some((done, total)) = progress {
+            format!("Saving {done}/{total}...")
+        } else {
+            "Saving...".to_string()
+        }
+    } else if all_cached {
+        "Saved Offline".to_string()
+    } else {
+        "Save Offline".to_string()
+    };
+
+    let disabled = playable.is_empty() || is_caching_any || (offline_only && !all_cached);
+    let btn_class = if all_cached {
+        "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/35 text-beet-leaf-text hover:brightness-110 text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer"
+    } else {
+        "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer"
+    };
+    let tooltip = if all_cached {
+        "Saved for offline playback — click to remove from offline cache"
+    } else {
+        "Save tracks locally in your browser for offline playback"
+    };
+
+    rsx! {
+        button {
+            r#type: "button",
+            disabled,
+            title: "{tooltip}",
+            class: "{btn_class}",
+            onclick: move |_| {
+                if all_cached {
+                    let ids: Vec<String> = playable.iter().map(|t| t.id.clone()).collect();
+                    studio.remove_tracks_offline(ids);
+                } else if let Some(aid) = album_id.clone() {
+                    studio.cache_tracks_offline_with_album(playable.clone(), Some(aid));
+                } else {
+                    studio.cache_tracks_offline(playable.clone());
+                }
+            },
+            if is_caching_any {
+                IconLoader { size: 14, class: "animate-spin".to_string() }
+            } else if all_cached {
+                IconCloudCheck { size: 14 }
+            } else {
+                IconDownload { size: 14 }
+            }
+            span { "{label}" }
+        }
+    }
+}
 
 /// History-aware Back pill for detail views: navigates back through browser history when
 /// the user arrived from another in-app view, and falls back to `fallback_route`
@@ -353,6 +420,11 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                         span { "Shuffle" }
                                     }
 
+                                    OfflineSaveButton {
+                                        tracks: display_tracks.clone(),
+                                        offline_only,
+                                    }
+
                                     // Overflow Menu (`Rename / Edit`, `Duplicate`, `Delete Playlist`)
                                     div {
                                         class: "relative",
@@ -492,11 +564,12 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                         let rm_song_id = track.id.clone();
                                         let rm_title = track.title.clone();
 
-                                        let row_state = if offline_only && !track.is_offline_cached {
+                                        let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                        let row_state = if offline_only && !is_cached {
                                             TrackRowState::OfflineUnavailable
                                         } else {
                                             TrackRowState::Owned {
-                                                is_offline_cached: track.is_offline_cached,
+                                                is_offline_cached: is_cached,
                                                 starred: track.starred,
                                                 rating: track.rating,
                                             }
@@ -710,6 +783,43 @@ pub fn AlbumDetailPage(id: String) -> Element {
         editions_req_id.set(next_ed);
         let next_ed_det = edition_detail_req_id.peek().wrapping_add(1);
         edition_detail_req_id.set(next_ed_det);
+        if player.offline_only() {
+            let matching: Vec<_> = studio
+                .offline_cached_tracks()
+                .into_iter()
+                .filter(|entry| crate::offline_cache::offline_album_id_for_entry(entry) == aid)
+                .collect();
+            let next_req = req_id.peek().wrapping_add(1);
+            req_id.set(next_req);
+            if let Some(first) = matching.first() {
+                let first_track = first.to_player_track();
+                let summary = SubsonicAlbumSummary {
+                    id: aid.clone(),
+                    name: first
+                        .album
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Saved Offline".to_string()),
+                    artist: first.artist.clone(),
+                    song_count: matching.len() as u32,
+                    year: None,
+                    cover_art_url: first_track.cover_art_url.clone(),
+                };
+                let list: Vec<PlayerTrack> = matching
+                    .iter()
+                    .map(crate::offline_cache::CachedTrackEntry::to_player_track)
+                    .collect();
+                album.set(Some(summary));
+                tracks.set(list);
+                error.set(None);
+            } else {
+                error.set(Some(
+                    "Offline Only mode is active and this album has no cached tracks.".to_string(),
+                ));
+            }
+            loading.set(false);
+            return;
+        }
         let boot = studio.bootstrap.read().clone();
         let Some(boot) = boot else {
             loading.set(true);
@@ -920,6 +1030,11 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                         },
                                         IconShuffle { size: 14 }
                                         span { "Shuffle" }
+                                    }
+                                    OfflineSaveButton {
+                                        tracks: display_tracks.clone(),
+                                        album_id: Some(alb.id.clone()),
+                                        offline_only,
                                     }
                                     {
                                         let ed_alb_id = alb.id.clone();
@@ -1265,11 +1380,12 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                             studio.drop_track(auth, player, t_drop.clone());
                                         })
                                     });
-                                    let row_state = if offline_only && !track.is_offline_cached {
+                                    let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                    let row_state = if offline_only && !is_cached {
                                         TrackRowState::OfflineUnavailable
                                     } else {
                                         TrackRowState::Owned {
-                                            is_offline_cached: track.is_offline_cached,
+                                            is_offline_cached: is_cached,
                                             starred: track.starred,
                                             rating: track.rating,
                                         }

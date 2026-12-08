@@ -7,7 +7,10 @@ use ui::settings::{
     AccountPanel, AppConfigManager, ConnectedAppsPanel, ConnectionStatusPanel, DeletionChecksPanel,
     FolderAdminPanel, FolderManager, RemoteAccessPanel, SecurityStatusPanel, UserManager,
 };
-use ui::{use_system_health, IconLibrary, IconSlidersHorizontal};
+use ui::{
+    use_player, use_system_health, IconCloudCheck, IconLibrary, IconSlidersHorizontal, IconTrash2,
+    OfflineTogglePill,
+};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 pub(crate) enum SettingsTab {
@@ -191,6 +194,7 @@ pub fn SettingsPage() -> Element {
                         }
                     },
                     SettingsTab::Config => rsx! {
+                        OfflineStoragePanel {}
                         if auth.is_admin() {
                             AppConfigManager {}
                             SecurityStatusPanel {}
@@ -261,6 +265,70 @@ fn IconUsers(#[props(default = 15)] size: u32) -> Element {
             circle { cx: "9", cy: "7", r: "4" }
             path { d: "M22 21v-2a4 4 0 0 0-3-3.87" }
             path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
+        }
+    }
+}
+
+/// Browser-side offline audio cache summary, Offline Only switch, and cache clear control.
+#[component]
+fn OfflineStoragePanel() -> Element {
+    let player = use_player();
+    let studio = crate::web_player::use_studio();
+    let offline_only = player.offline_only();
+    let cached_count = studio.offline_cached_count();
+    let size_label = studio.offline_cache_size_label();
+    let progress = studio.offline_cache_progress();
+    let track_word = if cached_count == 1 { "track" } else { "tracks" };
+
+    rsx! {
+        section {
+            aria_label: "Offline Storage",
+            class: "bg-beet-surface-low border border-beet-border-subtle p-4 md:p-6 rounded-[12px]",
+            h2 { class: "text-[18px] font-semibold tracking-[-0.015em] leading-[1.25] mb-4 text-beet-text-primary font-display",
+                "Offline Storage"
+            }
+            div { class: "p-4 rounded-[12px] bg-beet-surface border border-beet-border-subtle space-y-4",
+                div { class: "flex flex-wrap items-start justify-between gap-3",
+                    div { class: "space-y-1 min-w-0",
+                        div { class: "flex items-center gap-2",
+                            IconCloudCheck { size: 16, class: "text-beet-leaf-text shrink-0".to_string() }
+                            span { class: "text-[15px] font-semibold text-beet-text-primary",
+                                "{cached_count} {track_word} cached"
+                            }
+                            span { class: "tabular-nums-mono text-[12px] font-semibold px-2 py-0.5 rounded-full bg-beet-surface-high border border-beet-border-subtle text-beet-text-secondary",
+                                "{size_label}"
+                            }
+                        }
+                        p { class: "text-[13px] text-beet-text-secondary leading-[1.4]",
+                            "Audio saved for offline playback is stored locally in this browser's Cache Storage. Open any album or playlist while online to save it offline."
+                        }
+                        if let Some((done, total)) = progress {
+                            p { class: "tabular-nums-mono text-[12px] text-beet-leaf-text",
+                                "Downloading offline tracks: {done}/{total}"
+                            }
+                        }
+                    }
+
+                    div { class: "flex flex-wrap items-center gap-2.5 shrink-0",
+                        OfflineTogglePill {
+                            offline_only,
+                            on_toggle: move |next| player.set_offline_only(next),
+                            cached_tracks: Some(cached_count.min(u32::MAX as usize) as u32),
+                            cache_size_label: Some(size_label.clone()),
+                        }
+
+                        if cached_count > 0 {
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-3.5 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/30 text-[13px] font-medium text-beet-crimson-text hover:brightness-110 transition-colors cursor-pointer",
+                                onclick: move |_| studio.clear_all_offline_cache(),
+                                IconTrash2 { size: 14 }
+                                span { "Clear Offline Cache" }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

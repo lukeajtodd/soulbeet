@@ -333,6 +333,8 @@ pub struct PersistedWebPrefs {
     pub shuffle: bool,
     #[serde(default = "default_pref_repeat")]
     pub repeat: String,
+    #[serde(default)]
+    pub offline_only: bool,
 }
 
 impl Default for PersistedWebPrefs {
@@ -342,6 +344,7 @@ impl Default for PersistedWebPrefs {
             muted: false,
             shuffle: false,
             repeat: "off".to_string(),
+            offline_only: false,
         }
     }
 }
@@ -354,6 +357,7 @@ impl PersistedWebPrefs {
             muted: state.muted,
             shuffle: state.shuffle,
             repeat: repeat_mode_to_storage_str(state.repeat).to_string(),
+            offline_only: state.offline_only,
         }
     }
 
@@ -561,6 +565,7 @@ pub fn hydrate_initial_player_state(
         state.muted = p.muted;
         state.shuffle = p.shuffle;
         state.repeat = p.repeat_mode();
+        state.offline_only = p.offline_only;
     }
 
     let Some(sess) = session
@@ -779,6 +784,10 @@ pub struct WebStudioContext {
     pub jam_loaded_key: Signal<Arc<Mutex<Option<(String, String, String)>>>>,
     #[cfg(feature = "web")]
     pub(crate) jam_audio_slot: Signal<Rc<RefCell<Rc<Option<WebAudioEngine>>>>>,
+    pub offline_cached_map: Signal<HashMap<String, crate::offline_cache::CachedTrackEntry>>,
+    pub offline_caching_progress: Signal<Option<(usize, usize)>>,
+    pub offline_caching_ids: Signal<HashSet<String>>,
+    pub offline_op_gen: Signal<u64>,
 }
 
 pub fn use_studio() -> WebStudioContext {
@@ -1013,6 +1022,201 @@ impl WebStudioContext {
                 track.days_remaining = *days_rem;
             }
         }
+        track.is_offline_cached = self.is_track_cached(&track.id);
+    }
+
+    pub fn is_track_cached(&self, track_id: &str) -> bool {
+        !track_id.trim().is_empty() && self.offline_cached_map.read().contains_key(track_id)
+    }
+
+    pub fn offline_cached_count(&self) -> usize {
+        self.offline_cached_map.read().len()
+    }
+
+    pub fn offline_cache_bytes(&self) -> u64 {
+        self.offline_cached_map
+            .read()
+            .values()
+            .map(|e| e.size_bytes)
+            .sum()
+    }
+
+    pub fn offline_cache_size_label(&self) -> String {
+        crate::offline_cache::format_byte_size(self.offline_cache_bytes())
+    }
+
+    pub fn offline_cached_tracks(&self) -> Vec<crate::offline_cache::CachedTrackEntry> {
+        let mut entries: Vec<_> = self.offline_cached_map.read().values().cloned().collect();
+        entries.sort_by(|a, b| {
+            b.cached_at
+                .cmp(&a.cached_at)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        entries
+    }
+
+    pub fn offline_cache_progress(&self) -> Option<(usize, usize)> {
+        *self.offline_caching_progress.read()
+    }
+
+    pub fn is_caching_track(&self, track_id: &str) -> bool {
+        !track_id.is_empty() && self.offline_caching_ids.read().contains(track_id)
+    }
+
+    pub fn cache_tracks_offline(&self, tracks: Vec<PlayerTrack>) {
+        self.cache_tracks_offline_with_album(tracks, None);
+    }
+
+    pub fn cache_tracks_offline_with_album(
+        &self,
+        tracks: Vec<PlayerTrack>,
+        album_id: Option<String>,
+    ) {
+        let Some(nav) = self.navidrome_info() else {
+            let mut studio = *self;
+            studio.show_toast("Connect Navidrome in Settings to download tracks offline.");
+            return;
+        };
+
+        let cached_snapshot = self.offline_cached_map.peek().clone();
+        let active_snapshot = self.offline_caching_ids.peek().clone();
+        let mut seen = HashSet::new();
+        let mut queue: Vec<PlayerTrack> = Vec::new();
+        let mut had_playable = false;
+        for track in tracks {
+            if track.id.trim().is_empty() {
+                continue;
+            }
+            had_playable = true;
+            if cached_snapshot.contains_key(&track.id)
+                || active_snapshot.contains(&track.id)
+                || !seen.insert(track.id.clone())
+            {
+                continue;
+            }
+            queue.push(track);
+        }
+
+        if queue.is_empty() {
+            if had_playable {
+                let mut studio = *self;
+                studio.show_toast("All tracks are already saved offline.");
+            }
+            return;
+        }
+
+        let mut studio = *self;
+        let total = queue.len();
+        let op_gen = *studio.offline_op_gen.peek();
+        {
+            let mut active = studio.offline_caching_ids.write();
+            for t in &queue {
+                active.insert(t.id.clone());
+            }
+        }
+        studio.offline_caching_progress.set(Some((0, total)));
+
+        spawn(async move {
+            let mut saved = 0usize;
+            let mut failed = 0usize;
+            let mut last_err: Option<String> = None;
+
+            for (idx, track) in queue.into_iter().enumerate() {
+                if *studio.offline_op_gen.peek() != op_gen {
+                    studio.offline_caching_ids.write().remove(&track.id);
+                    return;
+                }
+                let meta =
+                    crate::offline_cache::CachedTrackMeta::from_player_track(&track, album_id.clone());
+                let stream_url = ui::subsonic_stream_url(&nav, &track.id);
+                match crate::offline_cache::cache_track(&meta, &stream_url).await {
+                    Ok(_) => {
+                        if *studio.offline_op_gen.peek() != op_gen {
+                            let _ = crate::offline_cache::remove_cached_track(&track.id).await;
+                            return;
+                        }
+                        let map: HashMap<String, crate::offline_cache::CachedTrackEntry> =
+                            crate::offline_cache::load_offline_index()
+                                .into_iter()
+                                .map(|e| (e.id.clone(), e))
+                                .collect();
+                        studio.offline_cached_map.set(map);
+                        saved += 1;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        last_err = Some(err);
+                    }
+                }
+                studio.offline_caching_ids.write().remove(&track.id);
+                if *studio.offline_op_gen.peek() == op_gen {
+                    studio.offline_caching_progress.set(Some((idx + 1, total)));
+                }
+            }
+
+            if *studio.offline_op_gen.peek() == op_gen {
+                studio.offline_caching_progress.set(None);
+                if failed == 0 {
+                    studio.show_toast(if saved == 1 {
+                        "Saved 1 track offline".to_string()
+                    } else {
+                        format!("Saved {saved} tracks offline")
+                    });
+                } else if saved > 0 {
+                    studio.show_toast(format!(
+                        "Saved {saved} of {total} tracks offline ({failed} failed)"
+                    ));
+                } else if let Some(err) = last_err {
+                    studio.show_toast(format!("Offline download failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn remove_tracks_offline(&self, track_ids: Vec<String>) {
+        let ids: Vec<String> = track_ids
+            .into_iter()
+            .filter(|id| !id.trim().is_empty())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut studio = *self;
+        let op_gen = *studio.offline_op_gen.peek();
+        spawn(async move {
+            let mut removed = 0usize;
+            for id in ids {
+                if *studio.offline_op_gen.peek() != op_gen {
+                    return;
+                }
+                if crate::offline_cache::remove_cached_track(&id).await.is_ok() {
+                    studio.offline_cached_map.write().remove(&id);
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                studio.show_toast(if removed == 1 {
+                    "Removed 1 track from offline storage".to_string()
+                } else {
+                    format!("Removed {removed} tracks from offline storage")
+                });
+            }
+        });
+    }
+
+    pub fn clear_all_offline_cache(&self) {
+        let mut studio = *self;
+        let next_gen = studio.offline_op_gen.peek().wrapping_add(1);
+        studio.offline_op_gen.set(next_gen);
+        studio.offline_caching_ids.write().clear();
+        studio.offline_caching_progress.set(None);
+        studio.offline_cached_map.write().clear();
+        spawn(async move {
+            match crate::offline_cache::clear_offline_cache().await {
+                Ok(()) => studio.show_toast("Cleared offline music cache"),
+                Err(err) => studio.show_toast(format!("Could not clear offline cache: {err}")),
+            }
+        });
     }
 
     fn record_curation_override(
@@ -2903,6 +3107,7 @@ impl WebStudioContext {
             .reset_with_discovery(song_id.to_string(), is_discovery);
 
         let st_snap = player_state.peek().clone();
+        revoke_active_blob_url(&engine.active_blob_url);
         engine.audio.set_src(stream_url);
         engine.audio.set_volume(f64::from(sanitize_volume(st_snap.volume)));
         engine.audio.set_muted(st_snap.muted);
@@ -3490,8 +3695,16 @@ pub(crate) struct WebAudioEngine {
     pending_restore_autoplay_gen: Rc<Cell<Option<u64>>>,
     last_session_save_ms: Rc<Cell<f64>>,
     scrobble: Rc<RefCell<ScrobbleTracker>>,
+    active_blob_url: Rc<RefCell<Option<String>>>,
     listeners: Vec<AudioEventListener>,
     window_listeners: Vec<AudioEventListener>,
+}
+
+#[cfg(feature = "web")]
+fn revoke_active_blob_url(slot: &RefCell<Option<String>>) {
+    if let Some(prev) = slot.borrow_mut().take() {
+        crate::offline_cache::revoke_blob_url(&prev);
+    }
 }
 
 #[cfg(feature = "web")]
@@ -3512,6 +3725,7 @@ impl Drop for WebAudioEngine {
         }
         let _ = self.audio.pause();
         self.audio.set_src("");
+        revoke_active_blob_url(&self.active_blob_url);
     }
 }
 
@@ -3736,6 +3950,15 @@ pub fn WebStudioProvider(children: Element) -> Element {
     let jam_loaded_key = use_signal(|| Arc::new(Mutex::new(None::<(String, String, String)>)));
     #[cfg(feature = "web")]
     let jam_audio_slot = use_signal(|| Rc::new(RefCell::new(Rc::new(None::<WebAudioEngine>))));
+    let offline_cached_map = use_signal(|| {
+        crate::offline_cache::load_offline_index()
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect::<HashMap<String, crate::offline_cache::CachedTrackEntry>>()
+    });
+    let offline_caching_progress = use_signal(|| None::<(usize, usize)>);
+    let offline_caching_ids = use_signal(HashSet::<String>::new);
+    let offline_op_gen = use_signal(|| 0u64);
 
     #[allow(unused_mut)]
     let mut auto_download_signal = use_signal(|| None::<shared::download::AutoDownloadEvent>);
@@ -3813,6 +4036,10 @@ pub fn WebStudioProvider(children: Element) -> Element {
         jam_loaded_key,
         #[cfg(feature = "web")]
         jam_audio_slot,
+        offline_cached_map,
+        offline_caching_progress,
+        offline_caching_ids,
+        offline_op_gen,
     });
 
     // Browser HTML5 <audio> engine
@@ -3841,6 +4068,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
         let pending_restore_autoplay_gen = Rc::new(Cell::new(None::<u64>));
         let last_session_save_ms = Rc::new(Cell::new(0.0f64));
         let scrobble = Rc::new(RefCell::new(ScrobbleTracker::default()));
+        let active_blob_url = Rc::new(RefCell::new(None::<String>));
         let mut listeners: Vec<AudioEventListener> = Vec::new();
         let mut window_listeners: Vec<AudioEventListener> = Vec::new();
 
@@ -4329,6 +4557,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
             pending_restore_autoplay_gen,
             last_session_save_ms,
             scrobble,
+            active_blob_url,
             listeners,
             window_listeners,
         }))
@@ -4630,6 +4859,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     | PlayerCommand::ToggleMute
                     | PlayerCommand::ToggleShuffle
                     | PlayerCommand::CycleRepeat
+                    | PlayerCommand::SetOfflineOnly(_)
             ) {
                 save_web_prefs(&next_state);
             }
@@ -4729,6 +4959,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             track,
                             is_disc,
                             bootstrap.peek().as_ref().and_then(|b| b.navidrome.as_ref()),
+                            &studio,
                             &mut player_state,
                             *autoplay,
                             initial_seek,
@@ -4758,6 +4989,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                     track,
                                     is_disc,
                                     bootstrap.peek().as_ref().and_then(|b| b.navidrome.as_ref()),
+                                    &studio,
                                     &mut player_state,
                                     true,
                                     (pos > 0.0).then_some(pos),
@@ -4800,6 +5032,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                 track,
                                 is_disc,
                                 bootstrap.peek().as_ref().and_then(|b| b.navidrome.as_ref()),
+                                &studio,
                                 &mut player_state,
                                 true,
                                 (pos > 0.0).then_some(pos),
@@ -4825,6 +5058,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                 track,
                                 is_disc,
                                 bootstrap.peek().as_ref().and_then(|b| b.navidrome.as_ref()),
+                                &studio,
                                 &mut player_state,
                                 true,
                                 None,
@@ -4957,20 +5191,16 @@ pub fn WebStudioProvider(children: Element) -> Element {
             if let Some(engine) = audio_for_bootstrap.as_ref() {
                 if let Some(restore) = take_pending_restore(&engine.pending_restore) {
                     let mut st_sig = player_state;
-                    if let Some(ref nav) = nav_for_restore {
-                        start_web_audio_restore(
-                            auth,
-                            engine,
-                            restore,
-                            nav,
-                            &studio,
-                            &mut st_sig,
-                            position_secs,
-                            duration_secs,
-                        );
-                    } else if st_sig.peek().status == PlaybackStatus::Loading {
-                        st_sig.write().status = PlaybackStatus::Paused;
-                    }
+                    start_web_audio_restore(
+                        auth,
+                        engine,
+                        restore,
+                        nav_for_restore.as_ref(),
+                        &studio,
+                        &mut st_sig,
+                        position_secs,
+                        duration_secs,
+                    );
                 }
             }
 
@@ -5419,6 +5649,7 @@ fn clear_web_audio(engine: &WebAudioEngine) {
         .reset_with_discovery(String::new(), false);
     let _ = engine.audio.pause();
     engine.audio.set_src("");
+    revoke_active_blob_url(&engine.active_blob_url);
 }
 
 #[cfg(feature = "web")]
@@ -5427,7 +5658,7 @@ fn start_web_audio_restore(
     auth: Auth,
     engine: &WebAudioEngine,
     restore: PendingRestore,
-    nav: &NavidromeSessionInfo,
+    nav: Option<&NavidromeSessionInfo>,
     studio: &WebStudioContext,
     player_state: &mut Signal<PlayerState>,
     position_secs: Signal<f64>,
@@ -5441,7 +5672,8 @@ fn start_web_audio_restore(
     else {
         return;
     };
-    if state_snap.offline_only && !track.is_offline_cached {
+    let is_cached = studio.is_track_cached(&track.id);
+    if (state_snap.offline_only && !is_cached) || (!is_cached && nav.is_none()) {
         engine.pending_seek_secs.set(None);
         if state_snap.status == PlaybackStatus::Loading {
             player_state.write().status = PlaybackStatus::Paused;
@@ -5456,6 +5688,94 @@ fn start_web_audio_restore(
     let should_autoplay = restore.autoplay && !remote_active;
     let is_disc = track.is_discovery || studio.is_pending_discovery_song(&track.id);
 
+    if is_cached {
+        clear_web_audio(engine);
+        let next_gen = engine.load_gen.get().wrapping_add(1);
+        engine.load_gen.set(next_gen);
+        engine
+            .pending_seek_secs
+            .set((restore.position_secs > 0.0).then_some(restore.position_secs));
+        engine
+            .pending_restore_autoplay_gen
+            .set(should_autoplay.then_some(next_gen));
+
+        let track_id = track.id.clone();
+        let fallback_url = (!state_snap.offline_only)
+            .then(|| nav.map(|info| ui::subsonic_stream_url(info, &track_id)))
+            .flatten();
+        let audio_ref = engine.audio.clone();
+        let gen_ref = Rc::clone(&engine.load_gen);
+        let loaded_ref = Rc::clone(&engine.loaded_track_id);
+        let pending_seek_ref = Rc::clone(&engine.pending_seek_secs);
+        let pending_restore_ref = Rc::clone(&engine.pending_restore);
+        let pending_autoplay_ref = Rc::clone(&engine.pending_restore_autoplay_gen);
+        let last_save_ref = Rc::clone(&engine.last_session_save_ms);
+        let scrobble_ref = Rc::clone(&engine.scrobble);
+        let blob_ref = Rc::clone(&engine.active_blob_url);
+        let mut st_sig = *player_state;
+        let studio_ref = *studio;
+
+        spawn(async move {
+            let blob_opt = crate::offline_cache::get_cached_audio_blob_url(&track_id).await;
+            if gen_ref.get() != next_gen {
+                if let Some(b) = blob_opt {
+                    crate::offline_cache::revoke_blob_url(&b);
+                }
+                return;
+            }
+            let src_url = if let Some(blob_url) = blob_opt {
+                revoke_active_blob_url(&blob_ref);
+                *blob_ref.borrow_mut() = Some(blob_url.clone());
+                blob_url
+            } else if let Some(url) = fallback_url {
+                revoke_active_blob_url(&blob_ref);
+                url
+            } else {
+                pending_seek_ref.set(None);
+                pending_autoplay_ref.set(None);
+                if st_sig.peek().status == PlaybackStatus::Loading {
+                    st_sig.write().status = PlaybackStatus::Paused;
+                }
+                return;
+            };
+
+            *loaded_ref.borrow_mut() = Some(track_id.clone());
+            scrobble_ref
+                .borrow_mut()
+                .reset_with_discovery(track_id, is_disc);
+            let cur_snap = st_sig.peek().clone();
+            audio_ref.set_src(&src_url);
+            audio_ref.set_volume(f64::from(cur_snap.volume));
+            audio_ref.set_muted(cur_snap.muted);
+
+            if !should_autoplay {
+                let _ = audio_ref.pause();
+                if st_sig.peek().status == PlaybackStatus::Loading {
+                    st_sig.write().status = PlaybackStatus::Paused;
+                }
+                persist_engine_session_now(
+                    auth,
+                    &audio_ref,
+                    &loaded_ref,
+                    &pending_seek_ref,
+                    &pending_restore_ref,
+                    &pending_autoplay_ref,
+                    &gen_ref,
+                    &last_save_ref,
+                    st_sig,
+                    position_secs,
+                    duration_secs,
+                    studio_ref.connect_devices,
+                    studio_ref.local_device_id,
+                );
+            }
+        });
+        return;
+    }
+
+    let Some(info) = nav else {
+        return;
+    };
     let next_gen = engine.load_gen.get().wrapping_add(1);
     engine.load_gen.set(next_gen);
     *engine.loaded_track_id.borrow_mut() = Some(track.id.clone());
@@ -5470,7 +5790,8 @@ fn start_web_audio_restore(
         .borrow_mut()
         .reset_with_discovery(track.id.clone(), is_disc);
 
-    let url = ui::subsonic_stream_url(nav, &track.id);
+    let url = ui::subsonic_stream_url(info, &track.id);
+    revoke_active_blob_url(&engine.active_blob_url);
     engine.audio.set_src(&url);
     engine.audio.set_volume(f64::from(state_snap.volume));
     engine.audio.set_muted(state_snap.muted);
@@ -5499,25 +5820,104 @@ fn start_web_audio_track(
     track: &PlayerTrack,
     is_discovery: bool,
     nav: Option<&NavidromeSessionInfo>,
+    studio: &WebStudioContext,
     player_state: &mut Signal<PlayerState>,
     autoplay: bool,
     initial_seek_secs: Option<f64>,
     jam_stream_override: Option<&str>,
 ) {
     let state_snap = player_state.peek().clone();
-    if state_snap.offline_only && !track.is_offline_cached {
-        clear_web_audio(engine);
-        player_state.write().status = PlaybackStatus::Error(
-            "Offline Only mode is active: this track is not cached offline.".to_string(),
-        );
-        return;
-    }
     if track.id.is_empty() {
         clear_web_audio(engine);
         player_state.write().status =
             PlaybackStatus::Error("Track is not indexed in Navidrome yet.".to_string());
         return;
     }
+
+    let is_cached = studio.is_track_cached(&track.id);
+    if jam_stream_override.is_none() && state_snap.offline_only && !is_cached {
+        clear_web_audio(engine);
+        player_state.write().status = PlaybackStatus::Error(
+            "Offline Only mode is active: this track is not cached offline.".to_string(),
+        );
+        return;
+    }
+
+    if jam_stream_override.is_none() && is_cached {
+        clear_web_audio(engine);
+        let next_gen = engine.load_gen.get().wrapping_add(1);
+        engine.load_gen.set(next_gen);
+        engine
+            .pending_seek_secs
+            .set(initial_seek_secs.filter(|s| s.is_finite() && *s > 0.0));
+
+        let track_id = track.id.clone();
+        let fallback_url = (!state_snap.offline_only)
+            .then(|| nav.map(|info| ui::subsonic_stream_url(info, &track_id)))
+            .flatten();
+        let audio_ref = engine.audio.clone();
+        let gen_ref = Rc::clone(&engine.load_gen);
+        let loaded_ref = Rc::clone(&engine.loaded_track_id);
+        let scrobble_ref = Rc::clone(&engine.scrobble);
+        let blob_ref = Rc::clone(&engine.active_blob_url);
+        let mut st_sig = *player_state;
+
+        spawn(async move {
+            let blob_opt = crate::offline_cache::get_cached_audio_blob_url(&track_id).await;
+            if gen_ref.get() != next_gen {
+                if let Some(b) = blob_opt {
+                    crate::offline_cache::revoke_blob_url(&b);
+                }
+                return;
+            }
+            let src_url = if let Some(blob_url) = blob_opt {
+                revoke_active_blob_url(&blob_ref);
+                *blob_ref.borrow_mut() = Some(blob_url.clone());
+                blob_url
+            } else if let Some(url) = fallback_url {
+                revoke_active_blob_url(&blob_ref);
+                url
+            } else {
+                st_sig.write().status = PlaybackStatus::Error(
+                    "Offline cached audio is missing. Try re-saving this track.".to_string(),
+                );
+                return;
+            };
+
+            *loaded_ref.borrow_mut() = Some(track_id.clone());
+            scrobble_ref
+                .borrow_mut()
+                .reset_with_discovery(track_id, is_discovery);
+
+            let cur_snap = st_sig.peek().clone();
+            audio_ref.set_src(&src_url);
+            audio_ref.set_volume(f64::from(cur_snap.volume));
+            audio_ref.set_muted(cur_snap.muted);
+
+            let wants_play = autoplay && cur_snap.status != PlaybackStatus::Paused;
+            if !wants_play {
+                let _ = audio_ref.pause();
+                if st_sig.peek().status == PlaybackStatus::Loading {
+                    st_sig.write().status = PlaybackStatus::Paused;
+                }
+                return;
+            }
+
+            if let Ok(promise) = audio_ref.play() {
+                if wasm_bindgen_futures::JsFuture::from(promise).await.is_err()
+                    && gen_ref.get() == next_gen
+                    && matches!(
+                        st_sig.peek().status,
+                        PlaybackStatus::Loading | PlaybackStatus::Playing
+                    )
+                {
+                    st_sig.write().status = PlaybackStatus::Paused;
+                }
+            }
+        });
+        return;
+    }
+
     let url = if let Some(jurl) = jam_stream_override {
         jurl.to_string()
     } else if let Some(info) = nav {
@@ -5541,6 +5941,7 @@ fn start_web_audio_track(
         .borrow_mut()
         .reset_with_discovery(track.id.clone(), is_discovery);
 
+    revoke_active_blob_url(&engine.active_blob_url);
     engine.audio.set_src(&url);
     engine.audio.set_volume(f64::from(state_snap.volume));
     engine.audio.set_muted(state_snap.muted);
@@ -6400,6 +6801,7 @@ mod tests {
             muted: false,
             shuffle: false,
             repeat: "ALL".into(),
+            offline_only: false,
         };
         assert_eq!(negative.sanitized_volume(), 0.0);
         assert_eq!(negative.repeat_mode(), RepeatMode::All);

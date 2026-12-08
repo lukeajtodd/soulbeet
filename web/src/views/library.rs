@@ -137,7 +137,11 @@ fn empty_tracks_message(
     applied_query: &str,
 ) -> String {
     if offline_only {
-        "Offline Only mode is active. Turn it off to browse tracks from Navidrome.".to_string()
+        if !applied_query.is_empty() {
+            format!("Offline Only mode is active: no offline tracks match \"{applied_query}\".")
+        } else {
+            "Offline Only mode is active: no tracks saved offline yet. Open an album or playlist while online and click Save Offline.".to_string()
+        }
     } else if !has_navidrome {
         "Connect Navidrome in Settings to browse your tracks.".to_string()
     } else if !applied_query.is_empty() {
@@ -145,6 +149,61 @@ fn empty_tracks_message(
     } else {
         "No tracks found in your Navidrome library.".to_string()
     }
+}
+
+fn filter_offline_entries(
+    entries: &[crate::offline_cache::CachedTrackEntry],
+    query: &str,
+) -> Vec<crate::offline_cache::CachedTrackEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|e| {
+            e.title.to_ascii_lowercase().contains(&q)
+                || e.artist.to_ascii_lowercase().contains(&q)
+                || e.album
+                    .as_deref()
+                    .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect()
+}
+
+fn build_offline_albums(
+    entries: &[crate::offline_cache::CachedTrackEntry],
+) -> Vec<SubsonicAlbumSummary> {
+    let mut map: std::collections::HashMap<String, SubsonicAlbumSummary> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        let aid = crate::offline_cache::offline_album_id_for_entry(entry);
+        let entry_mut = map.entry(aid.clone()).or_insert_with(|| {
+            let pt = entry.to_player_track();
+            SubsonicAlbumSummary {
+                id: aid,
+                name: entry
+                    .album
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Single / Unknown Album".to_string()),
+                artist: entry.artist.clone(),
+                song_count: 0,
+                year: None,
+                cover_art_url: pt.cover_art_url,
+            }
+        });
+        entry_mut.song_count = entry_mut.song_count.saturating_add(1);
+    }
+    let mut list: Vec<SubsonicAlbumSummary> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.artist.to_ascii_lowercase().cmp(&b.artist.to_ascii_lowercase()))
+    });
+    list
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -291,7 +350,7 @@ fn WebLibrarySearchBar(
 
 fn empty_albums_message(has_navidrome: bool, offline_only: bool, sort: AlbumListSort) -> &'static str {
     if offline_only {
-        "Offline Only mode is active. Turn it off to browse albums from Navidrome."
+        "Offline Only mode is active: no albums saved offline yet. Open an album while online and click Save Offline."
     } else if !has_navidrome {
         "Connect Navidrome in Settings to browse your albums."
     } else if sort == AlbumListSort::Recent {
@@ -654,7 +713,26 @@ pub fn LibraryPage() -> Element {
     });
 
     let play_or_shuffle_tracks = use_callback(move |shuffle: bool| {
-        if player.offline_only() || tracks_queue_action.peek().is_some() {
+        if tracks_queue_action.peek().is_some() {
+            return;
+        }
+        if player.offline_only() {
+            let applied_q = tracks_applied_query.peek().clone();
+            let offline_entries = filter_offline_entries(&studio.offline_cached_tracks(), &applied_q);
+            let mut queue: Vec<PlayerTrack> = offline_entries
+                .into_iter()
+                .map(|entry| {
+                    let mut t = entry.to_player_track();
+                    studio.apply_curation_overrides(&mut t);
+                    t
+                })
+                .collect();
+            if shuffle {
+                shuffle_tracks(&mut queue);
+            }
+            if !queue.is_empty() {
+                player.play_queue(queue, 0);
+            }
             return;
         }
         let loaded = tracks_items.peek().clone();
@@ -767,7 +845,21 @@ pub fn LibraryPage() -> Element {
 
     let play_album_now = use_callback(move |(aid, name): (String, String)| {
         if player.offline_only() {
-            studio.show_toast("Offline Only mode is active: album streaming is unavailable.");
+            let tracks: Vec<PlayerTrack> = studio
+                .offline_cached_tracks()
+                .into_iter()
+                .filter(|entry| crate::offline_cache::offline_album_id_for_entry(entry) == aid)
+                .map(|entry| {
+                    let mut t = entry.to_player_track();
+                    studio.apply_curation_overrides(&mut t);
+                    t
+                })
+                .collect();
+            if !tracks.is_empty() {
+                player.play_queue(tracks, 0);
+            } else {
+                studio.show_toast(format!("No cached offline tracks found in {name}"));
+            }
             return;
         }
         let Some(info) = studio.navidrome_info() else {
@@ -946,12 +1038,17 @@ pub fn LibraryPage() -> Element {
         .filter(|p| !(p.category == PlaylistCategory::Seasonal && p.song_count == 0))
         .cloned()
         .collect();
-    let albums: Vec<_> = albums_list
-        .read()
-        .iter()
-        .filter(|a| !deleted_albums.iter().any(|d| d == &a.id))
-        .cloned()
-        .collect();
+    let offline_entries = studio.offline_cached_tracks();
+    let albums: Vec<_> = if offline_only {
+        build_offline_albums(&offline_entries)
+    } else {
+        albums_list
+            .read()
+            .iter()
+            .filter(|a| !deleted_albums.iter().any(|d| d == &a.id))
+            .cloned()
+            .collect()
+    };
     let starred: Vec<_> = studio
         .starred_tracks
         .read()
@@ -974,20 +1071,41 @@ pub fn LibraryPage() -> Element {
     });
 
     let artists = artists_list.read().clone();
-    let library_song_items: Vec<_> = tracks_items
-        .read()
-        .iter()
-        .filter(|s| !deleted_songs.iter().any(|d| d == &s.id))
-        .cloned()
-        .collect();
-    let library_tracks: Vec<PlayerTrack> = library_song_items
-        .iter()
-        .map(|item| {
+    let (library_track_rows, library_tracks): (
+        Vec<(String, Option<String>, Option<String>)>,
+        Vec<PlayerTrack>,
+    ) = if offline_only {
+        let filtered_offline = filter_offline_entries(&offline_entries, &tracks_applied_query());
+        let mut rows = Vec::with_capacity(filtered_offline.len());
+        let mut pts = Vec::with_capacity(filtered_offline.len());
+        for entry in filtered_offline {
+            if deleted_songs.iter().any(|d| d == &entry.id) {
+                continue;
+            }
+            let aid = Some(crate::offline_cache::offline_album_id_for_entry(&entry));
+            let mut t = entry.to_player_track();
+            studio.apply_curation_overrides(&mut t);
+            rows.push((entry.id, None, aid));
+            pts.push(t);
+        }
+        (rows, pts)
+    } else {
+        let items: Vec<_> = tracks_items
+            .read()
+            .iter()
+            .filter(|s| !deleted_songs.iter().any(|d| d == &s.id))
+            .cloned()
+            .collect();
+        let mut rows = Vec::with_capacity(items.len());
+        let mut pts = Vec::with_capacity(items.len());
+        for item in &items {
             let mut t = library_song_to_player_track(item);
             studio.apply_curation_overrides(&mut t);
-            t
-        })
-        .collect();
+            rows.push((item.id.clone(), item.artist_id.clone(), item.album_id.clone()));
+            pts.push(t);
+        }
+        (rows, pts)
+    };
     let current_tracks_key = nav_info.as_ref().map(|info| {
         (
             info.base_url.clone(),
@@ -1023,12 +1141,17 @@ pub fn LibraryPage() -> Element {
                             (
                                 LibraryTab::Tracks,
                                 "Tracks",
-                                tracks_badge_text(tracks_unfiltered_total(), tracks_total()),
+                                if offline_only {
+                                    (!offline_entries.is_empty())
+                                        .then(|| format_count(offline_entries.len() as u64))
+                                } else {
+                                    tracks_badge_text(tracks_unfiltered_total(), tracks_total())
+                                },
                             ),
                             (
                                 LibraryTab::Albums,
                                 "Albums",
-                                albums_badge_text(albums.len(), albums_has_more()),
+                                albums_badge_text(albums.len(), !offline_only && albums_has_more()),
                             ),
                             (
                                 LibraryTab::Artists,
@@ -1314,14 +1437,19 @@ pub fn LibraryPage() -> Element {
                     LibraryTab::Albums => {
                         let alb_query = albums_query();
                         let alb_query_trimmed = alb_query.trim().to_string();
+                        let alb_placeholder = if offline_only {
+                            "Search offline albums…"
+                        } else {
+                            "Search albums…"
+                        };
                         let filtered_albums = filter_albums_by_query(&albums, &alb_query);
                         rsx! {
                             div { class: "space-y-4",
                                 WebLibrarySearchBar {
                                     value: alb_query.clone(),
-                                    placeholder: "Search albums…",
+                                    placeholder: alb_placeholder,
                                     aria_label: "Search albums",
-                                    disabled: offline_only || !has_navidrome,
+                                    disabled: !offline_only && !has_navidrome,
                                     on_input: move |val| albums_query.set(val),
                                     on_clear: move |()| albums_query.set(String::new()),
                                 }
@@ -1399,27 +1527,32 @@ pub fn LibraryPage() -> Element {
                                     IconLoader { size: 16 }
                                     span { "Loading albums…" }
                                 }
-                            } else if let Some(err) = albums_error() {
-                                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-6 text-center space-y-3",
-                                    p { class: "text-[13px] text-beet-text-secondary",
-                                        "Could not load albums from Navidrome: {err}"
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        disabled: albums_loading() || offline_only,
-                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-[12px] font-medium text-beet-text-primary hover:bg-beet-surface-highest disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
-                                        onclick: move |_| {
-                                            if let Some(info) = studio.navidrome_info() {
-                                                loaded_albums_key.set(Some((
-                                                    info.base_url.clone(),
-                                                    info.username.clone(),
-                                                    album_sort(),
-                                                )));
+                            } else if !offline_only && albums_error().is_some() {
+                                {
+                                    let err = albums_error().unwrap_or_default();
+                                    rsx! {
+                                        div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-6 text-center space-y-3",
+                                            p { class: "text-[13px] text-beet-text-secondary",
+                                                "Could not load albums from Navidrome: {err}"
                                             }
-                                            load_albums_page.call((album_sort(), false));
-                                        },
-                                        IconRefreshCw { size: 13 }
-                                        span { "Retry" }
+                                            button {
+                                                r#type: "button",
+                                                disabled: albums_loading() || offline_only,
+                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-[12px] font-medium text-beet-text-primary hover:bg-beet-surface-highest disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                onclick: move |_| {
+                                                    if let Some(info) = studio.navidrome_info() {
+                                                        loaded_albums_key.set(Some((
+                                                            info.base_url.clone(),
+                                                            info.username.clone(),
+                                                            album_sort(),
+                                                        )));
+                                                    }
+                                                    load_albums_page.call((album_sort(), false));
+                                                },
+                                                IconRefreshCw { size: 13 }
+                                                span { "Retry" }
+                                            }
+                                        }
                                     }
                                 }
                             } else if albums.is_empty() {
@@ -1439,7 +1572,7 @@ pub fn LibraryPage() -> Element {
                                         span { "Clear Filter" }
                                     }
                                 }
-                                if albums_has_more() {
+                                if !offline_only && albums_has_more() {
                                     div { class: "flex justify-center pt-2",
                                         button {
                                             r#type: "button",
@@ -1601,7 +1734,7 @@ pub fn LibraryPage() -> Element {
                                         }
                                     }
                                 }
-                                if albums_has_more() {
+                                if !offline_only && albums_has_more() {
                                     div { class: "flex justify-center pt-2",
                                         button {
                                             r#type: "button",
@@ -1730,7 +1863,11 @@ pub fn LibraryPage() -> Element {
                         let query_input_val = tracks_query_input();
                         let current_sort = tracks_sort();
                         let is_asc = tracks_ascending();
-                        let total_count = tracks_total();
+                        let total_count = if offline_only {
+                            Some(library_tracks.len() as u64)
+                        } else {
+                            tracks_total()
+                        };
                         let sort_options: Vec<SelectOption> = LibrarySongSort::ALL
                             .iter()
                             .map(|s| SelectOption::new(s.as_navidrome_sort(), s.label()))
@@ -1763,8 +1900,12 @@ pub fn LibraryPage() -> Element {
                                             input {
                                                 r#type: "text",
                                                 value: "{query_input_val}",
-                                                disabled: offline_only || !has_navidrome,
-                                                placeholder: "Filter tracks by title, artist, or album...",
+                                                disabled: !offline_only && !has_navidrome,
+                                                placeholder: if offline_only {
+                                                    "Filter offline tracks by title, artist, or album..."
+                                                } else {
+                                                    "Filter tracks by title, artist, or album..."
+                                                },
                                                 aria_label: "Filter tracks by title, artist, or album",
                                                 class: "w-full min-h-[40px] py-1.5 pl-9 pr-11 rounded-[8px] bg-beet-surface border border-beet-border-subtle focus:border-beet-leaf-solid/60 focus:outline-none text-[13px] text-beet-text-primary placeholder:text-beet-text-tertiary disabled:opacity-40 disabled:cursor-not-allowed transition-colors",
                                                 oninput: move |evt| {
@@ -1857,7 +1998,7 @@ pub fn LibraryPage() -> Element {
                                         div { class: "flex items-center gap-2 ml-auto",
                                             button {
                                                 r#type: "button",
-                                                disabled: library_tracks.is_empty() || offline_only || queue_busy,
+                                                disabled: library_tracks.is_empty() || queue_busy,
                                                 title: "{play_all_title}",
                                                 class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-1.5 px-4 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
                                                 onclick: move |_| play_or_shuffle_tracks.call(false),
@@ -1871,7 +2012,7 @@ pub fn LibraryPage() -> Element {
                                             }
                                             button {
                                                 r#type: "button",
-                                                disabled: library_tracks.is_empty() || offline_only || queue_busy,
+                                                disabled: library_tracks.is_empty() || queue_busy,
                                                 title: "{shuffle_title}",
                                                 class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                                 onclick: move |_| play_or_shuffle_tracks.call(true),
@@ -1942,16 +2083,21 @@ pub fn LibraryPage() -> Element {
                                             }
                                         }
                                     }
-                                } else if let Some(err) = tracks_error() {
-                                    div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-6 text-center space-y-3",
-                                        p { class: "text-[13px] text-beet-text-secondary", "Could not load tracks: {err}" }
-                                        button {
-                                            r#type: "button",
-                                            disabled: tracks_loading() || offline_only,
-                                            class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-[12px] font-medium text-beet-text-primary hover:bg-beet-surface-highest disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
-                                            onclick: move |_| load_tracks_page.call(false),
-                                            IconRefreshCw { size: 13 }
-                                            span { "Retry" }
+                                } else if !offline_only && tracks_error().is_some() {
+                                    {
+                                        let err = tracks_error().unwrap_or_default();
+                                        rsx! {
+                                            div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-6 text-center space-y-3",
+                                                p { class: "text-[13px] text-beet-text-secondary", "Could not load tracks: {err}" }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: tracks_loading() || offline_only,
+                                                    class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-[12px] font-medium text-beet-text-primary hover:bg-beet-surface-highest disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                    onclick: move |_| load_tracks_page.call(false),
+                                                    IconRefreshCw { size: 13 }
+                                                    span { "Retry" }
+                                                }
+                                            }
                                         }
                                     }
                                 } else if library_tracks.is_empty() {
@@ -1980,8 +2126,9 @@ pub fn LibraryPage() -> Element {
                                             class: if tracks_loading() { "space-y-1 opacity-60 transition-opacity" } else { "space-y-1 transition-opacity" },
                                             role: "list",
                                             aria_label: "Library tracks",
-                                            for (idx, (song, track)) in library_song_items.iter().zip(library_tracks.iter()).enumerate() {
+                                            for (idx, ((song_id, artist_id, album_id), track)) in library_track_rows.iter().zip(library_tracks.iter()).enumerate() {
                                                 {
+                                                    let all_queue = library_tracks.clone();
                                                     let t_next = track.clone();
                                                     let t_queue = track.clone();
                                                     let t_pl = track.clone();
@@ -1996,15 +2143,16 @@ pub fn LibraryPage() -> Element {
                                                             studio.drop_track(auth, player, t_drop.clone());
                                                         })
                                                     });
-                                                    let song_id_star = song.id.clone();
-                                                    let song_id_rate = song.id.clone();
-                                                    let artist_id = song.artist_id.clone();
-                                                    let album_id = song.album_id.clone();
-                                                    let state = if offline_only && !track.is_offline_cached {
+                                                    let song_id_star = song_id.clone();
+                                                    let song_id_rate = song_id.clone();
+                                                    let artist_id = artist_id.clone();
+                                                    let album_id = album_id.clone();
+                                                    let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                                    let state = if offline_only && !is_cached {
                                                         TrackRowState::OfflineUnavailable
                                                     } else {
                                                         TrackRowState::Owned {
-                                                            is_offline_cached: track.is_offline_cached,
+                                                            is_offline_cached: is_cached,
                                                             starred: track.starred,
                                                             rating: track.rating,
                                                         }
@@ -2021,20 +2169,9 @@ pub fn LibraryPage() -> Element {
                                                             is_playing: player.is_track_playing(&track.id),
                                                             state,
                                                             on_play: move |_| {
-                                                                let deleted = studio.deleted_song_ids.peek().clone();
-                                                                let queue: Vec<PlayerTrack> = tracks_items
-                                                                    .peek()
-                                                                    .iter()
-                                                                    .filter(|item| !deleted.iter().any(|d| d == &item.id))
-                                                                    .map(|item| {
-                                                                        let mut t = library_song_to_player_track(item);
-                                                                        studio.apply_curation_overrides(&mut t);
-                                                                        t
-                                                                    })
-                                                                    .collect();
-                                                                if !queue.is_empty() {
-                                                                    let target_idx = idx.min(queue.len() - 1);
-                                                                    player.play_queue(queue, target_idx);
+                                                                if !all_queue.is_empty() {
+                                                                    let target_idx = idx.min(all_queue.len() - 1);
+                                                                    player.play_queue(all_queue.clone(), target_idx);
                                                                 }
                                                             },
                                                             on_play_next: move |_| {
@@ -2090,7 +2227,7 @@ pub fn LibraryPage() -> Element {
                                                 }
                                             }
                                         }
-                                        if tracks_has_more() {
+                                        if !offline_only && tracks_has_more() {
                                             div { class: "flex justify-center pt-2",
                                                 button {
                                                     r#type: "button",
@@ -2139,11 +2276,12 @@ pub fn LibraryPage() -> Element {
                                                 studio.drop_track(auth, player, t_drop.clone());
                                             })
                                         });
-                                        let state = if offline_only && !track.is_offline_cached {
+                                        let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                        let state = if offline_only && !is_cached {
                                             TrackRowState::OfflineUnavailable
                                         } else {
                                             TrackRowState::Owned {
-                                                is_offline_cached: track.is_offline_cached,
+                                                is_offline_cached: is_cached,
                                                 starred: track.starred,
                                                 rating: track.rating,
                                             }
