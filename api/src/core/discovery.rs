@@ -763,6 +763,29 @@ pub(crate) fn staging_root(folder: &Folder, track: &DiscoveryTrack) -> PathBuf {
     }
 }
 
+/// Rewrites `path` onto a fresh inode in the same directory so both birth time (`btime`)
+/// and modification time (`mtime`) reflect the promotion moment rather than when Discovery
+/// originally downloaded the file.
+async fn refresh_file_birth_time(path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("track");
+    let tmp = parent.join(format!(".{fname}.promote-{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(e) = tokio::fs::copy(path, &tmp).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The promote of `track`, which claim_for_promote_in claimed. Once the import moved the staged
 /// file out of its staging folder, the file's item is dropped from that folder's library
 /// (forget_detached); a file the import left there, as beets' copy does, keeps its item.
@@ -796,6 +819,15 @@ async fn promote_claimed(
     };
 
     let target = PathBuf::from(&target_folder.path);
+    // Refresh the staged file's inode (birth + mtime = now) before beets moves it into the
+    // main library so media servers like Navidrome sort newly kept tracks at the top of
+    // Recently Added instead of keeping the older Discovery download timestamp.
+    if let Err(e) = refresh_file_birth_time(&src).await {
+        warn!(
+            "Could not refresh timestamps before promoting '{}': {e}",
+            track.title
+        );
+    }
     if let Err(failure) = effects.import(&src, &target, user, replace).await {
         back_to_pending().await;
         return Err(failure);
