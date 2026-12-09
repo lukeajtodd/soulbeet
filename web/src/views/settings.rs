@@ -8,8 +8,8 @@ use ui::settings::{
     FolderAdminPanel, FolderManager, RemoteAccessPanel, SecurityStatusPanel, UserManager,
 };
 use ui::{
-    use_player, use_system_health, IconCloudCheck, IconLibrary, IconSlidersHorizontal, IconTrash2,
-    OfflineTogglePill,
+    use_player, use_system_health, IconCloudCheck, IconLibrary, IconRadio, IconSlidersHorizontal,
+    IconTrash2, OfflineTogglePill,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
@@ -194,6 +194,7 @@ pub fn SettingsPage() -> Element {
                         }
                     },
                     SettingsTab::Config => rsx! {
+                        PlaybackPrefsPanel {}
                         OfflineStoragePanel {}
                         if auth.is_admin() {
                             AppConfigManager {}
@@ -265,6 +266,76 @@ fn IconUsers(#[props(default = 15)] size: u32) -> Element {
             circle { cx: "9", cy: "7", r: "4" }
             path { d: "M22 21v-2a4 4 0 0 0-3-3.87" }
             path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
+        }
+    }
+}
+
+/// Browser-side playback preferences including Auto-Continue Queue (Infinite Radio).
+#[component]
+fn PlaybackPrefsPanel() -> Element {
+    let auth = crate::auth::use_auth();
+    let mut studio = crate::web_player::use_studio();
+    let auto_continue = studio.auto_continue_enabled();
+    let pill_class = if auto_continue {
+        "bg-beet-leaf-surface border-beet-leaf-solid/40 text-beet-leaf-text"
+    } else {
+        "bg-beet-surface-high border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary"
+    };
+    let knob_class = if auto_continue {
+        "bg-beet-leaf-solid translate-x-4"
+    } else {
+        "bg-beet-text-tertiary translate-x-0"
+    };
+    let track_class = if auto_continue {
+        "bg-beet-leaf-solid/30 border-beet-leaf-solid/50"
+    } else {
+        "bg-beet-surface border-beet-border-default"
+    };
+
+    rsx! {
+        section {
+            aria_label: "Playback Preferences",
+            class: "bg-beet-surface-low border border-beet-border-subtle p-4 md:p-6 rounded-[12px]",
+            h2 { class: "text-[18px] font-semibold tracking-[-0.015em] leading-[1.25] mb-4 text-beet-text-primary font-display",
+                "Playback"
+            }
+            div { class: "p-4 rounded-[12px] bg-beet-surface border border-beet-border-subtle",
+                div { class: "flex flex-wrap items-center justify-between gap-3",
+                    div { class: "space-y-1 min-w-0 flex-1",
+                        div { class: "flex items-center gap-2",
+                            IconRadio { size: 16, class: "text-beet-leaf-text shrink-0".to_string() }
+                            span { class: "text-[15px] font-semibold text-beet-text-primary",
+                                "Auto-Continue Queue"
+                            }
+                            span { class: "tabular-nums-mono text-[11px] font-semibold px-2 py-0.5 rounded-full bg-beet-surface-high border border-beet-border-subtle text-beet-text-secondary",
+                                "Infinite Radio"
+                            }
+                        }
+                        p { class: "text-[13px] text-beet-text-secondary leading-[1.4]",
+                            "Automatically append similar library tracks when your queue nears the end and Repeat is Off."
+                        }
+                    }
+
+                    button {
+                        r#type: "button",
+                        role: "switch",
+                        aria_checked: if auto_continue { "true" } else { "false" },
+                        aria_label: "Toggle Auto-Continue Queue",
+                        class: "inline-flex items-center gap-2.5 min-h-[36px] py-1.5 px-3.5 rounded-full border text-[13px] font-medium transition-colors cursor-pointer shrink-0 {pill_class}",
+                        onclick: move |_| {
+                            let next = !auto_continue;
+                            studio.set_auto_continue(next);
+                            if next {
+                                studio.maybe_auto_continue(auth, false);
+                            }
+                        },
+                        span { class: "relative inline-flex items-center w-9 h-5 p-0.5 rounded-full border transition-colors {track_class}",
+                            span { class: "block w-3.5 h-3.5 rounded-full transition-transform {knob_class}" }
+                        }
+                        span { if auto_continue { "On" } else { "Off" } }
+                    }
+                }
+            }
         }
     }
 }

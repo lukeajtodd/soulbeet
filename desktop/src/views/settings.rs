@@ -1081,6 +1081,39 @@ pub fn SettingsView() -> Element {
                         }
                     }
                 }
+
+                // Auto-Continue Queue (Infinite Radio) Toggle
+                div { class: "flex items-center justify-between gap-4 pt-3 border-t border-beet-border-subtle",
+                    div { class: "min-w-0",
+                        p { class: "text-[14px] font-medium text-beet-text-primary",
+                            "Auto-Continue Queue (Infinite Radio)"
+                        }
+                        p { class: "text-[12px] text-beet-text-tertiary mt-0.5 leading-relaxed",
+                            "Automatically appends similar library tracks when reaching the end of your queue with Repeat Off."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        role: "switch",
+                        aria_checked: if cfg.auto_continue { "true" } else { "false" },
+                        aria_label: "Auto-Continue Queue",
+                        class: format!(
+                            "relative w-11 h-6 rounded-full cursor-pointer transition-colors shrink-0 {}",
+                            if cfg.auto_continue {
+                                "bg-beet-leaf-solid"
+                            } else {
+                                "bg-beet-surface-highest border border-beet-border-default"
+                            }
+                        ),
+                        onclick: move |_| studio.set_auto_continue(!cfg.auto_continue),
+                        span {
+                            class: format!(
+                                "absolute top-0.5 left-0.5 w-5 h-5 bg-beet-text-primary rounded-full transition-transform {}",
+                                if cfg.auto_continue { "translate-x-5" } else { "" }
+                            ),
+                        }
+                    }
+                }
             }
 
             // Appearance & Mini-Player Card

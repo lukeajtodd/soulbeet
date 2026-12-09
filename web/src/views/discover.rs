@@ -429,6 +429,7 @@ pub fn DiscoverPage() -> Element {
             seed_track: None,
             seed_artist_mbid: None,
             limit: Some(25),
+            ..Default::default()
         };
         spawn(async move {
             match auth.call(api::start_seed_radio(req)).await {

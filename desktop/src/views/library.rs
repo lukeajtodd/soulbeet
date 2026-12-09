@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use client_core::models::{LocalAlbum, LocalArtist, LocalPlaylist, PinTarget, TrackListQuery, TrackSort};
 use dioxus::prelude::*;
+use shared::recommendation::SeedRadioType;
 use ui::{
     classify_local_playlist_category, format_duration, resolve_playlist_mix_sleeve_slug,
     use_player, ArtFallbackKind, ConfirmModal, CoverImage, IconChevronDown, IconChevronLeft,
-    IconChevronUp, IconCloudCheck, IconDownload, IconListPlus, IconPlay, IconPlus, IconRefreshCw,
-    IconSearch, IconShare2, IconShuffle, IconSlidersHorizontal, IconTrash2, IconX, Modal,
-    PlayerTrack, PlaylistArtwork, PlaylistCategory, SelectOption, ShareModalTarget, StudioSelect,
-    TrackRow, TrackRowState,
+    IconChevronUp, IconCloudCheck, IconDownload, IconListPlus, IconPlay, IconPlus, IconRadio,
+    IconRefreshCw, IconSearch, IconShare2, IconShuffle, IconSlidersHorizontal, IconTrash2, IconX,
+    Modal, PlayerTrack, PlaylistArtwork, PlaylistCategory, SelectOption, ShareModalTarget,
+    StudioSelect, TrackRow, TrackRowState,
 };
 
 fn desktop_playlist_cover_url(pl: &LocalPlaylist) -> Option<String> {
@@ -584,6 +585,9 @@ pub fn LibraryView() -> Element {
                                     let shuffle_all = pl_tracks.clone();
                                     let pl_label_play = pl_name.clone();
                                     let pl_label_shuffle = pl_name.clone();
+                                    let pl_id_radio = pl_id.clone();
+                                    let pl_name_radio = pl_name.clone();
+                                    let radio_disabled = offline_only || !has_server;
                                     let edit_id = pl_id.clone();
                                     let edit_name = pl_name.clone();
                                     let edit_comment = pl_comment.clone();
@@ -666,6 +670,28 @@ pub fn LibraryView() -> Element {
                                                             IconShuffle { size: 12 }
                                                             span { "Shuffle" }
                                                         }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: radio_disabled,
+                                                        title: if offline_only {
+                                                            "Disable Offline Only mode to start Radio"
+                                                        } else if !has_server {
+                                                            "Connect a Soulbeet server in Settings to start Radio"
+                                                        } else {
+                                                            "Start Radio from this playlist"
+                                                        },
+                                                        class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 hover:text-beet-leaf-text disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none text-[12px] font-medium cursor-pointer transition-colors",
+                                                        onclick: move |_| {
+                                                            studio.start_entity_radio(
+                                                                SeedRadioType::Playlist,
+                                                                pl_id_radio.clone(),
+                                                                pl_name_radio.clone(),
+                                                                player,
+                                                            );
+                                                        },
+                                                        IconRadio { size: 12 }
+                                                        span { "Start Radio" }
                                                     }
                                                     if is_editable {
                                                         button {
@@ -821,6 +847,9 @@ pub fn LibraryView() -> Element {
                                     !has_owned_tracks || offline_only || !has_server;
                                 let aname_play = album.name.clone();
                                 let aname_shuffle = album.name.clone();
+                                let aid_radio = album.id.clone();
+                                let aname_radio = album.name.clone();
+                                let radio_disabled = offline_only || !has_server;
                                 let play_tracks = album_tracks.clone();
                                 let shuffle_tracks = album_tracks.clone();
                                 let total_secs: u32 = album_tracks
@@ -898,6 +927,28 @@ pub fn LibraryView() -> Element {
                                                         onclick: move |_| studio.shuffle_collection(player, shuffle_tracks.clone(), &aname_shuffle),
                                                         IconShuffle { size: 13 }
                                                         span { "Shuffle" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: radio_disabled,
+                                                        title: if offline_only {
+                                                            "Disable Offline Only mode to start Radio"
+                                                        } else if !has_server {
+                                                            "Connect a Soulbeet server in Settings to start Radio"
+                                                        } else {
+                                                            "Start Radio from this album"
+                                                        },
+                                                        class: "inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 hover:text-beet-leaf-text disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none text-[12px] font-medium cursor-pointer transition-colors",
+                                                        onclick: move |_| {
+                                                            studio.start_entity_radio(
+                                                                SeedRadioType::Album,
+                                                                aid_radio.clone(),
+                                                                aname_radio.clone(),
+                                                                player,
+                                                            );
+                                                        },
+                                                        IconRadio { size: 13 }
+                                                        span { "Start Radio" }
                                                     }
                                                     button {
                                                         r#type: "button",
@@ -1155,6 +1206,9 @@ pub fn LibraryView() -> Element {
                                 let shuffle_tracks = artist_tracks.clone();
                                 let play_name = artist.name.clone();
                                 let shuffle_name = artist.name.clone();
+                                let arid_radio = artist.id.clone();
+                                let arname_radio = artist.name.clone();
+                                let radio_disabled = offline_only || !has_server;
                                 rsx! {
                                     div { class: "space-y-5",
                                         button {
@@ -1203,6 +1257,28 @@ pub fn LibraryView() -> Element {
                                                         onclick: move |_| studio.shuffle_collection(player, shuffle_tracks.clone(), &shuffle_name),
                                                         IconShuffle { size: 13 }
                                                         span { "Shuffle" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: radio_disabled,
+                                                        title: if offline_only {
+                                                            "Disable Offline Only mode to start Radio"
+                                                        } else if !has_server {
+                                                            "Connect a Soulbeet server in Settings to start Radio"
+                                                        } else {
+                                                            "Start Radio from this artist"
+                                                        },
+                                                        class: "inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 hover:text-beet-leaf-text disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none text-[12px] font-medium cursor-pointer transition-colors",
+                                                        onclick: move |_| {
+                                                            studio.start_entity_radio(
+                                                                SeedRadioType::Artist,
+                                                                arid_radio.clone(),
+                                                                arname_radio.clone(),
+                                                                player,
+                                                            );
+                                                        },
+                                                        IconRadio { size: 13 }
+                                                        span { "Start Radio" }
                                                     }
                                                 }
                                             }

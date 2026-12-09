@@ -246,6 +246,12 @@ data class SeedRadioResponseUi(
     val prefetchCandidates: List<SeedRadioCandidateUi>,
 )
 
+data class ContinueQueueResponseUi(
+    val ok: Boolean,
+    val tracks: List<PlaybackQueueTrackDto>,
+    val seedSummary: String,
+)
+
 data class MornyeProviderInfo(
     val id: String,
     val name: String,
@@ -1466,10 +1472,14 @@ class SoulbeetApiClient(
         seedTrack: String? = null,
         seedArtistMbid: String? = null,
         limit: Int = 25,
+        seedType: String? = null,
+        seedId: String? = null,
     ): Result<SeedRadioResponseUi> = withContext(Dispatchers.IO) {
         runCatching {
             val base = normalizeBaseUrl(config.serverUrl)
             val inner = JSONObject().apply {
+                if (!seedType.isNullOrBlank()) put("seed_type", seedType.trim())
+                if (!seedId.isNullOrBlank()) put("seed_id", seedId.trim())
                 if (!seedSongId.isNullOrBlank()) put("seed_song_id", seedSongId.trim())
                 if (!seedArtist.isNullOrBlank()) put("seed_artist", seedArtist.trim())
                 if (!seedTrack.isNullOrBlank()) put("seed_track", seedTrack.trim())
@@ -1543,6 +1553,71 @@ class SoulbeetApiClient(
                     ownedTracks = ownedTracks,
                     prefetchCandidates = prefetchCandidates,
                 )
+            }
+        }
+    }
+
+    /**
+     * Starts an entity-seeded Radio (`POST /api/radio/start`) from an album, artist, playlist, or track.
+     */
+    suspend fun startEntityRadio(
+        config: PersistedAppConfig,
+        seedType: String,
+        seedId: String,
+        label: String? = null,
+        limit: Int = 20,
+    ): Result<SeedRadioResponseUi> = startSeedRadio(
+        config = config,
+        seedType = seedType,
+        seedId = seedId,
+        limit = limit,
+    ).map { response ->
+        if (response.seedLabel.isNotBlank() || label.isNullOrBlank()) {
+            response
+        } else {
+            response.copy(seedLabel = label.trim())
+        }
+    }
+
+    /**
+     * Requests follow-up tracks for infinite queue auto-continuation (`POST /api/radio/continue`).
+     */
+    suspend fun continueQueue(
+        config: PersistedAppConfig,
+        recentSongIds: List<String>,
+        excludeSongIds: List<String>,
+        limit: Int = 12,
+    ): Result<ContinueQueueResponseUi> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val body = JSONObject().apply {
+                val recentArr = JSONArray()
+                for (id in recentSongIds) {
+                    val clean = id.trim()
+                    if (clean.isNotEmpty()) recentArr.put(clean)
+                }
+                val excludeArr = JSONArray()
+                for (id in excludeSongIds) {
+                    val clean = id.trim()
+                    if (clean.isNotEmpty()) excludeArr.put(clean)
+                }
+                put("recent_song_ids", recentArr)
+                put("exclude_song_ids", excludeArr)
+                put("limit", limit.coerceIn(1, 50))
+            }.toString()
+
+            val request = Request.Builder()
+                .url("$base/api/radio/continue")
+                .post(body.toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Continue queue HTTP ${response.code}")
+                }
+                parseContinueQueueResponse(raw)
             }
         }
     }
@@ -2788,6 +2863,21 @@ class SoulbeetApiClient(
                 ok = obj.optBoolean("ok", true),
                 removeSongIds = removeIds,
                 replacementTracks = replacements,
+            )
+        }
+
+        internal fun parseContinueQueueResponse(raw: String): ContinueQueueResponseUi {
+            val obj = JSONObject(raw)
+            val tracksArr = obj.optJSONArray("tracks") ?: JSONArray()
+            val tracks = ArrayList<PlaybackQueueTrackDto>(tracksArr.length())
+            for (i in 0 until tracksArr.length()) {
+                val item = tracksArr.optJSONObject(i) ?: continue
+                parsePlaybackQueueTrack(item)?.let(tracks::add)
+            }
+            return ContinueQueueResponseUi(
+                ok = obj.optBoolean("ok", true),
+                tracks = tracks,
+                seedSummary = obj.optNonNullString("seed_summary").orEmpty(),
             )
         }
     }

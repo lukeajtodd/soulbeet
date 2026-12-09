@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nightlight
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speaker
@@ -82,6 +83,7 @@ fun SettingsSheet(
     state: AppUiState,
     onDismiss: () -> Unit,
     onToggleOled: (Boolean) -> Unit,
+    onToggleAutoContinue: (Boolean) -> Unit = {},
     onSelectAutoSecondaryAction: (LibrarySecondaryAction) -> Unit,
     onSelectQualityProfile: (String) -> Unit,
     onSelectAudioOutput: (Int?) -> Unit,
@@ -196,6 +198,43 @@ fun SettingsSheet(
                 Switch(
                     checked = state.config.oledMode,
                     onCheckedChange = onToggleOled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.leafInk,
+                        checkedTrackColor = colors.leafSolid,
+                        uncheckedThumbColor = colors.textMuted,
+                        uncheckedTrackColor = colors.surface,
+                    ),
+                )
+            }
+
+            HorizontalDivider(color = colors.borderSubtle)
+
+            // 2b. Auto-Continue Queue (Infinite Radio)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.Radio, contentDescription = null, tint = colors.leafText)
+                    Column {
+                        Text("Auto-Continue Queue", style = type.body, color = colors.textPrimary)
+                        Text(
+                            "Queue similar tracks automatically when playback reaches the end",
+                            style = type.bodySm,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                Switch(
+                    checked = state.autoContinueEnabled,
+                    onCheckedChange = onToggleAutoContinue,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = colors.leafInk,
                         checkedTrackColor = colors.leafSolid,

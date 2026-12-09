@@ -260,4 +260,117 @@ class JamAndSeedRadioApiTest {
         assertEquals(1, reqBody.getJSONArray("items").length())
         assertEquals("file-42", reqBody.getJSONArray("items").getJSONObject(0).getString("id"))
     }
+
+    @Test
+    fun startEntityRadioSendsSeedTypeAndSeedIdInsideReqEnvelope() = runBlocking {
+        val capturedRequest = AtomicReference<Request>()
+        val capturedBody = AtomicReference<String>()
+        val responseJson = """
+            {
+              "radio_id": "rad-album-99",
+              "seed_label": "OutRun",
+              "owned_tracks": [
+                {
+                  "song_id": "s10",
+                  "title": "ProtoVision",
+                  "artist": "Kavinsky",
+                  "album": "OutRun",
+                  "duration": 206,
+                  "rating": 4,
+                  "starred": false
+                }
+              ],
+              "prefetch_candidates": []
+            }
+        """.trimIndent()
+
+        val client = fakeClient(responseJson, capturedRequest, capturedBody)
+        val res = client.startEntityRadio(
+            config = testCfg,
+            seedType = "album",
+            seedId = "al-99",
+            label = "OutRun",
+            limit = 20,
+        ).getOrThrow()
+
+        val req = capturedRequest.get()
+        assertEquals("POST", req.method)
+        assertEquals("/api/radio/start", req.url.encodedPath)
+        assertEquals("Bearer test-jwt-token", req.header("Authorization"))
+
+        val inner = JSONObject(capturedBody.get()).getJSONObject("req")
+        assertEquals("album", inner.getString("seed_type"))
+        assertEquals("al-99", inner.getString("seed_id"))
+        assertEquals(20, inner.getInt("limit"))
+
+        assertEquals("rad-album-99", res.radioId)
+        assertEquals("OutRun", res.seedLabel)
+        assertEquals(1, res.ownedTracks.size)
+        assertEquals("s10", res.ownedTracks[0].songId)
+    }
+
+    @Test
+    fun continueQueuePostsUnwrappedJsonAndParsesPlaybackQueueTracks() = runBlocking {
+        val capturedRequest = AtomicReference<Request>()
+        val capturedBody = AtomicReference<String>()
+        val responseJson = """
+            {
+              "ok": true,
+              "seed_summary": "Synthwave & Outrun",
+              "tracks": [
+                {
+                  "id": "s21",
+                  "title": "Pacific Coast Highway",
+                  "artist": "Kavinsky",
+                  "album": "Nightcall EP",
+                  "album_id": "al-21",
+                  "cover_art": "cov-21",
+                  "duration": 222,
+                  "genre": "Synthwave",
+                  "rating": 5,
+                  "starred": true
+                },
+                {
+                  "id": "s22",
+                  "title": "Turbo Killer",
+                  "artist": "Carpenter Brut",
+                  "album": "Trilogy",
+                  "duration": 208
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = fakeClient(responseJson, capturedRequest, capturedBody)
+        val res = client.continueQueue(
+            config = testCfg,
+            recentSongIds = listOf("s1", "s2"),
+            excludeSongIds = listOf("s1", "s2", "s3"),
+            limit = 12,
+        ).getOrThrow()
+
+        val req = capturedRequest.get()
+        assertEquals("POST", req.method)
+        assertEquals("/api/radio/continue", req.url.encodedPath)
+        assertEquals("Bearer test-jwt-token", req.header("Authorization"))
+
+        val body = JSONObject(capturedBody.get())
+        assertEquals(listOf("s1", "s2"), List(body.getJSONArray("recent_song_ids").length()) {
+            body.getJSONArray("recent_song_ids").getString(it)
+        })
+        assertEquals(listOf("s1", "s2", "s3"), List(body.getJSONArray("exclude_song_ids").length()) {
+            body.getJSONArray("exclude_song_ids").getString(it)
+        })
+        assertEquals(12, body.getInt("limit"))
+
+        assertTrue(res.ok)
+        assertEquals("Synthwave & Outrun", res.seedSummary)
+        assertEquals(2, res.tracks.size)
+        assertEquals("s21", res.tracks[0].id)
+        assertEquals("al-21", res.tracks[0].albumId)
+        assertEquals(5, res.tracks[0].rating)
+        assertTrue(res.tracks[0].starred)
+        assertEquals("s22", res.tracks[1].id)
+        assertEquals("Carpenter Brut", res.tracks[1].artist)
+    }
 }

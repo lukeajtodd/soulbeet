@@ -2256,8 +2256,19 @@ pub struct SteerSeasonalPackRequest {
     pub steering: CultureSteering,
 }
 
-/// Request to start an on-demand Seed Radio from a track or artist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Entity type for seeding an on-demand radio station.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedRadioType {
+    #[default]
+    Track,
+    Album,
+    Artist,
+    Playlist,
+}
+
+/// Request to start an on-demand Seed Radio from a track, album, artist, or playlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedRadioRequest {
     #[serde(default)]
     pub seed_song_id: Option<String>,
@@ -2267,6 +2278,10 @@ pub struct SeedRadioRequest {
     pub seed_track: Option<String>,
     #[serde(default)]
     pub seed_artist_mbid: Option<String>,
+    #[serde(default)]
+    pub seed_type: Option<SeedRadioType>,
+    #[serde(default)]
+    pub seed_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }

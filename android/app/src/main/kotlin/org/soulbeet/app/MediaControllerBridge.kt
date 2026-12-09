@@ -495,6 +495,73 @@ class MediaControllerBridge(
     }
 
     /**
+     * Returns all track IDs currently in the active queue in playback order.
+     */
+    fun getQueueTrackIds(): List<String> {
+        if (released) return emptyList()
+        val active = controller?.takeIf { it.isConnected } ?: return emptyList()
+        val count = active.mediaItemCount
+        if (count <= 0) return emptyList()
+        return buildList(count) {
+            for (i in 0 until count) {
+                val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
+                if (id.isNotBlank()) add(id)
+            }
+        }
+    }
+
+    /**
+     * Appends [tracks] (deduplicated against the existing queue) to the end of the active queue
+     * so playback continues seamlessly without interrupting the current track.
+     */
+    fun appendTracksToQueue(
+        tracks: List<FfiTrack>,
+        offlineIds: Set<String> = emptySet(),
+        sourceLabel: String? = null,
+    ): Int {
+        if (released || tracks.isEmpty()) return 0
+        val active = controller?.takeIf { it.isConnected } ?: return 0
+        val existingIds = HashSet<String>(active.mediaItemCount)
+        for (i in 0 until active.mediaItemCount) {
+            val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
+            if (id.isNotBlank()) existingIds.add(id)
+        }
+        return appendDeduplicatedMediaItems(
+            active = active,
+            tracks = tracks,
+            existingIds = existingIds,
+            offlineIds = offlineIds,
+            sourceLabel = sourceLabel,
+        )
+    }
+
+    private fun appendDeduplicatedMediaItems(
+        active: MediaController,
+        tracks: List<FfiTrack>,
+        existingIds: MutableSet<String>,
+        offlineIds: Set<String>,
+        sourceLabel: String?,
+    ): Int {
+        val itemsToAppend = tracks.mapNotNull { track ->
+            if (track.id.isBlank() || !existingIds.add(track.id)) {
+                null
+            } else {
+                AutoBrowseTree.mapTrack(
+                    track = track,
+                    artAuthority = artAuthority,
+                    isOfflineCached = offlineIds.contains(track.id),
+                    mediaUri = SoulbeetDataSourceFactory.trackUri(track.id),
+                    sourceLabel = sourceLabel,
+                )
+            }
+        }
+        if (itemsToAppend.isNotEmpty()) {
+            active.addMediaItems(itemsToAppend)
+        }
+        return itemsToAppend.size
+    }
+
+    /**
      * Returns the track IDs strictly after [currentMediaItemIndex] in the active queue.
      */
     fun getRemainingQueueTrackIds(): List<String> {
@@ -540,22 +607,13 @@ class MediaControllerBridge(
             if (id.isNotBlank()) existingIds.add(id)
         }
 
-        val itemsToAppend = replacementTracks.mapNotNull { track ->
-            if (track.id.isBlank() || !existingIds.add(track.id)) {
-                null
-            } else {
-                AutoBrowseTree.mapTrack(
-                    track = track,
-                    artAuthority = artAuthority,
-                    isOfflineCached = offlineIds.contains(track.id),
-                    mediaUri = SoulbeetDataSourceFactory.trackUri(track.id),
-                    sourceLabel = sourceLabel,
-                )
-            }
-        }
-        if (itemsToAppend.isNotEmpty()) {
-            active.addMediaItems(itemsToAppend)
-        }
+        appendDeduplicatedMediaItems(
+            active = active,
+            tracks = replacementTracks,
+            existingIds = existingIds,
+            offlineIds = offlineIds,
+            sourceLabel = sourceLabel,
+        )
     }
 
     /**

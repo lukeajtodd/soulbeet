@@ -18,8 +18,9 @@ use rand::seq::SliceRandom;
 use serde::Deserialize;
 #[cfg(feature = "server")]
 use shared::client::{
-    FeedbackSignal, GetPlayHistoryResponse, GetPlaybackSessionResponse, PlayHistoryEntry,
-    PlaybackFeedbackRequest, PlaybackFeedbackResponse, PlaybackQueueTrack, PlaybackSessionPayload,
+    ContinueQueueRequest, ContinueQueueResponse, FeedbackSignal, GetPlayHistoryResponse,
+    GetPlaybackSessionResponse, PlayHistoryEntry, PlaybackFeedbackRequest,
+    PlaybackFeedbackResponse, PlaybackQueueTrack, PlaybackSessionPayload,
     PutPlaybackSessionRequest, PutPlaybackSessionResponse, RecordPlayHistoryRequest,
     RecordPlayHistoryResponse,
 };
@@ -96,6 +97,7 @@ pub fn playback_router() -> Router {
             "/api/playback/history",
             get(get_play_history).post(post_play_history),
         )
+        .route("/api/radio/continue", post(post_continue_queue))
 }
 
 #[cfg(feature = "server")]
@@ -474,6 +476,333 @@ async fn post_play_history(
     }
 }
 
+#[cfg(feature = "server")]
+const CONTINUE_QUEUE_DEFAULT_LIMIT: usize = 12;
+#[cfg(feature = "server")]
+const CONTINUE_QUEUE_TAIL_WINDOW: usize = 10;
+#[cfg(feature = "server")]
+const CONTINUE_QUEUE_MAX_PER_ARTIST: usize = 2;
+
+#[cfg(feature = "server")]
+fn split_genre_entries(raw: &str) -> Vec<(String, String)> {
+    raw.split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|label| {
+            let mut keys = split_genre_keys(label);
+            keys.pop().map(|k| (k, label.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(feature = "server")]
+fn build_continue_seed_summary(
+    genre_weights: &HashMap<String, (usize, String)>,
+    artist_weights: &HashMap<String, (usize, String)>,
+    target_year: Option<u32>,
+) -> String {
+    let mut genres: Vec<(usize, &str)> = genre_weights
+        .values()
+        .map(|(cnt, label)| (*cnt, label.as_str()))
+        .collect();
+    genres.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let top_genres: Vec<&str> = genres.into_iter().take(2).map(|(_, l)| l).collect();
+
+    let mut artists: Vec<(usize, &str)> = artist_weights
+        .values()
+        .map(|(cnt, name)| (*cnt, name.as_str()))
+        .collect();
+    artists.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let top_artists: Vec<&str> = artists.into_iter().take(2).map(|(_, n)| n).collect();
+
+    let mut parts: Vec<String> = Vec::new();
+    if !top_genres.is_empty() {
+        parts.push(top_genres.join(", "));
+    }
+    if !top_artists.is_empty() {
+        parts.push(top_artists.join(", "));
+    }
+    if let Some(yr) = target_year {
+        parts.push(format!("{}s", (yr / 10) * 10));
+    }
+
+    if parts.is_empty() {
+        "Library favorites & unplayed picks".to_string()
+    } else {
+        format!("Based on {}", parts.join(" · "))
+    }
+}
+
+#[cfg(feature = "server")]
+pub(crate) async fn continue_queue_in(
+    db: &SqlitePool,
+    navidrome: &dyn NavidromeOf,
+    ctx: &UserCtx,
+    req: &ContinueQueueRequest,
+) -> Result<ContinueQueueResponse, (StatusCode, String)> {
+    let recent_ids: Vec<String> = req
+        .recent_song_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if recent_ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "recent_song_ids must not be empty".to_string(),
+        ));
+    }
+
+    let limit = req
+        .limit
+        .unwrap_or(CONTINUE_QUEUE_DEFAULT_LIMIT)
+        .clamp(1, 30);
+
+    let navi = navidrome.navidrome_of(&ctx.id()).await.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Navidrome unavailable: {e}"),
+        )
+    })?;
+
+    let all_songs = fetch_library_snapshot_cached(&ctx.user_id, &navi)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to fetch Navidrome library: {e}"),
+            )
+        })?;
+
+    let song_by_id: HashMap<&str, &SubsonicSong> =
+        all_songs.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    let mut excluded_ids: HashSet<String> = recent_ids.iter().cloned().collect();
+    if let Some(ref extra) = req.exclude_song_ids {
+        for id in extra {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                excluded_ids.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    let tail_start = recent_ids.len().saturating_sub(CONTINUE_QUEUE_TAIL_WINDOW);
+    let mut seed_songs: Vec<SubsonicSong> = Vec::new();
+    for id in &recent_ids[tail_start..] {
+        if let Some(song) = song_by_id.get(id.as_str()).copied() {
+            seed_songs.push(song.clone());
+        } else if let Ok(Some(song)) = navi.get_song(id).await {
+            seed_songs.push(song);
+        }
+    }
+
+    let mut excluded_keys: HashSet<String> = HashSet::new();
+    for id in &excluded_ids {
+        if let Some(song) = song_by_id.get(id.as_str()).copied() {
+            excluded_keys.insert(CandidateSet::key(
+                song.artist.as_deref().unwrap_or(""),
+                &song.title,
+            ));
+        }
+    }
+    for song in &seed_songs {
+        excluded_keys.insert(CandidateSet::key(
+            song.artist.as_deref().unwrap_or(""),
+            &song.title,
+        ));
+    }
+
+    let mut artist_weights: HashMap<String, (usize, String)> = HashMap::new();
+    let mut genre_weights: HashMap<String, (usize, String)> = HashMap::new();
+    let mut seed_years: Vec<u32> = Vec::new();
+
+    for song in &seed_songs {
+        if let Some(raw_artist) = song.artist.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let a_key = normalize_artist_key(raw_artist);
+            if !a_key.is_empty() {
+                let entry = artist_weights
+                    .entry(a_key)
+                    .or_insert_with(|| (0, raw_artist.to_string()));
+                entry.0 += 1;
+            }
+        }
+        for raw_genre in song.all_genres() {
+            for (g_key, g_label) in split_genre_entries(raw_genre) {
+                let entry = genre_weights.entry(g_key).or_insert((0, g_label));
+                entry.0 += 1;
+            }
+        }
+        if let Some(yr) = song.year.filter(|&y| (1900..=2100).contains(&y)) {
+            seed_years.push(yr);
+        }
+    }
+
+    let target_year = if seed_years.is_empty() {
+        None
+    } else {
+        seed_years.sort_unstable();
+        Some(seed_years[seed_years.len() / 2])
+    };
+
+    let penalties = NegativeFeedbackPenalties::load_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+    let rejected_keys = DiscoveryRejectionRow::keys_for_user_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+
+    let max_genre_w = genre_weights
+        .values()
+        .map(|(c, _)| *c)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+
+    let mut rng = rand::rng();
+    let mut scored: Vec<(f64, &SubsonicSong)> = Vec::new();
+    for song in all_songs.iter() {
+        if excluded_ids.contains(&song.id) {
+            continue;
+        }
+        if song.path.as_deref().is_some_and(is_staged_discovery_path) {
+            continue;
+        }
+        if matches!(normalized_rating(song.user_rating), Some(1..=2)) {
+            continue;
+        }
+        let artist_name = song.artist.as_deref().unwrap_or("");
+        if penalties.is_artist_suppressed(artist_name) {
+            continue;
+        }
+        let key = CandidateSet::key(artist_name, &song.title);
+        if excluded_keys.contains(&key) || rejected_keys.contains(&key) {
+            continue;
+        }
+
+        let mut genre_score = 0.0_f64;
+        let mut matched_genre_keys: HashSet<String> = HashSet::new();
+        for raw_g in song.all_genres() {
+            for g_key in split_genre_keys(raw_g) {
+                if matched_genre_keys.insert(g_key.clone()) {
+                    if let Some(&(cnt, _)) = genre_weights.get(&g_key) {
+                        genre_score += 3.0 * (cnt as f64 / max_genre_w);
+                    }
+                }
+            }
+        }
+
+        let a_key = normalize_artist_key(artist_name);
+        let artist_score = if !a_key.is_empty() && artist_weights.contains_key(&a_key) {
+            1.8
+        } else {
+            0.0
+        };
+
+        let era_score = match (target_year, song.year) {
+            (Some(ty), Some(sy)) if (1900..=2100).contains(&sy) => {
+                let diff = (sy as i32 - ty as i32).abs();
+                if diff <= 3 {
+                    1.2
+                } else if diff <= 8 {
+                    0.7
+                } else if diff <= 15 {
+                    0.2
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+
+        let vibe_quality = if song.starred.is_some() { 0.8 } else { 0.0 }
+            + match normalized_rating(song.user_rating) {
+                Some(5) => 0.9,
+                Some(4) => 0.5,
+                Some(3) => 0.1,
+                _ => 0.0,
+            }
+            + if song.play_count.unwrap_or(0) == 0 {
+                0.35
+            } else {
+                0.0
+            };
+
+        let jitter: f64 = rand::Rng::random_range(&mut rng, 0.0..0.35);
+        let total = (genre_score + artist_score + era_score + vibe_quality + jitter)
+            * penalties.score_multiplier_tags(artist_name, song.all_genres());
+        scored.push((total, song));
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut tracks: Vec<PlaybackQueueTrack> = Vec::with_capacity(limit);
+    let mut chosen_ids: HashSet<String> = HashSet::new();
+    let mut chosen_keys: HashSet<String> = HashSet::new();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+    for &(_, song) in &scored {
+        if tracks.len() >= limit {
+            break;
+        }
+        let artist_name = song.artist.as_deref().unwrap_or("");
+        let a_key = normalize_artist_key(artist_name);
+        if !a_key.is_empty()
+            && artist_counts.get(&a_key).copied().unwrap_or(0) >= CONTINUE_QUEUE_MAX_PER_ARTIST
+        {
+            continue;
+        }
+        let t_key = CandidateSet::key(artist_name, &song.title);
+        if !chosen_keys.insert(t_key) {
+            continue;
+        }
+        if !a_key.is_empty() {
+            *artist_counts.entry(a_key).or_insert(0) += 1;
+        }
+        chosen_ids.insert(song.id.clone());
+        tracks.push(subsonic_to_queue_track(song));
+    }
+
+    // Small-library fallback: relax per-artist diversity cap if slots remain unfilled.
+    if tracks.len() < limit {
+        for &(_, song) in &scored {
+            if tracks.len() >= limit {
+                break;
+            }
+            if chosen_ids.contains(&song.id) {
+                continue;
+            }
+            let artist_name = song.artist.as_deref().unwrap_or("");
+            let t_key = CandidateSet::key(artist_name, &song.title);
+            if !chosen_keys.insert(t_key) {
+                continue;
+            }
+            chosen_ids.insert(song.id.clone());
+            tracks.push(subsonic_to_queue_track(song));
+        }
+    }
+
+    let seed_summary = build_continue_seed_summary(&genre_weights, &artist_weights, target_year);
+
+    Ok(ContinueQueueResponse {
+        ok: true,
+        tracks,
+        seed_summary,
+    })
+}
+
+#[cfg(feature = "server")]
+async fn post_continue_queue(
+    auth: AuthSession,
+    Json(req): Json<ContinueQueueRequest>,
+) -> Response {
+    match continue_queue_in(&DB, &ServerNavidrome, &auth.0, &req).await {
+        Ok(resp) => json_no_store(StatusCode::OK, &resp),
+        Err((status, msg)) => api_error(status, msg),
+    }
+}
+
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
@@ -747,6 +1076,7 @@ mod tests {
             ("GET", "/api/playback/history"),
             ("POST", "/api/playback/history"),
             ("POST", "/api/playback/feedback"),
+            ("POST", "/api/radio/continue"),
         ] {
             let req = Request::builder()
                 .method(method)
@@ -760,5 +1090,146 @@ mod tests {
                 "{method} {uri} must require auth"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn continue_queue_matches_theme_deduplicates_and_excludes_negative_feedback() {
+        let db = test_db::migrated().await;
+        folder_of(&db, "alice").await;
+        let alice = test_ctx("alice");
+
+        DiscoveryRejectionRow::record_in(
+            &db,
+            "alice",
+            "Synth Peer",
+            "Rejected Track",
+            None,
+            "dropped",
+        )
+        .await
+        .unwrap();
+
+        // Accumulate >= 1.5 penalty for "Suppressed Synth"
+        for t in ["Skip 1", "Skip 2"] {
+            PlaybackFeedbackRow::record_in(
+                &db,
+                "alice",
+                None,
+                "Suppressed Synth",
+                t,
+                Some("Synthwave"),
+                FeedbackSignal::Drop,
+            )
+            .await
+            .unwrap();
+        }
+
+        let stub = NavidromeStub::start();
+        let library_body = subsonic_ok(
+            r#""searchResult3":{"song":[
+                {"id":"q-1","title":"Night Drive","artist":"Neon Hero","album":"LP","genre":"Synthwave","year":2018,"duration":200},
+                {"id":"q-2","title":"Grid Runner","artist":"Neon Hero","album":"LP","genre":"Synthwave","year":2019,"duration":210},
+                {"id":"q-ex","title":"Already Queued","artist":"Synth Peer","album":"LP2","genre":"Synthwave","year":2018,"duration":205},
+                {"id":"c-good-1","title":"Laser Horizon","artist":"Synth Peer","album":"LP2","genre":"Synthwave","year":2019,"duration":220,"userRating":5},
+                {"id":"c-good-2","title":"Analog Sunset","artist":"Wave Rider","album":"LP3","genre":"Synthwave","year":2017,"duration":215,"starred":"2026-01-01T00:00:00Z"},
+                {"id":"c-good-3","title":"Chrome Dawn","artist":"Chrome Cat","album":"LP4","genre":"Synthwave","year":2020,"duration":225},
+                {"id":"c-cap-1","title":"Hero Track 1","artist":"Neon Hero","album":"LP5","genre":"Synthwave","year":2018,"duration":200,"userRating":5},
+                {"id":"c-cap-2","title":"Hero Track 2","artist":"Neon Hero","album":"LP5","genre":"Synthwave","year":2018,"duration":200,"userRating":5},
+                {"id":"c-cap-3","title":"Hero Track 3","artist":"Neon Hero","album":"LP5","genre":"Synthwave","year":2018,"duration":200,"userRating":5},
+                {"id":"c-low","title":"One Star Cut","artist":"Synth Peer","album":"LP2","genre":"Synthwave","year":2018,"duration":180,"userRating":1},
+                {"id":"c-rej","title":"Rejected Track","artist":"Synth Peer","album":"LP2","genre":"Synthwave","year":2018,"duration":180},
+                {"id":"c-sup","title":"Suppressed Track","artist":"Suppressed Synth","album":"LP6","genre":"Synthwave","year":2018,"duration":190},
+                {"id":"c-other","title":"Baroque Fugue","artist":"Bach Ensemble","album":"Strings","genre":"Classical","year":1975,"duration":300}
+            ]}"#,
+        );
+        stub.answer("/rest/search3", &[&library_body]);
+
+        let resp = continue_queue_in(
+            &db,
+            &StubNavidrome(stub.client()),
+            &alice,
+            &ContinueQueueRequest {
+                recent_song_ids: vec!["q-1".into(), "q-2".into()],
+                exclude_song_ids: Some(vec!["q-ex".into()]),
+                limit: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(resp.ok);
+        assert_eq!(resp.tracks.len(), 5);
+        assert!(
+            resp.seed_summary.contains("Synthwave"),
+            "unexpected summary: {}",
+            resp.seed_summary
+        );
+
+        let ids: Vec<&str> = resp.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains(&"q-1"), "recent songs excluded");
+        assert!(!ids.contains(&"q-2"), "recent songs excluded");
+        assert!(!ids.contains(&"q-ex"), "exclude_song_ids excluded");
+        assert!(!ids.contains(&"c-low"), "1-2 star track excluded");
+        assert!(!ids.contains(&"c-rej"), "rejected track excluded");
+        assert!(!ids.contains(&"c-sup"), "suppressed artist excluded");
+
+        let hero_count = resp
+            .tracks
+            .iter()
+            .filter(|t| t.artist == "Neon Hero")
+            .count();
+        assert!(
+            hero_count <= 2,
+            "artist diversity cap should limit Neon Hero to <=2, got {hero_count}"
+        );
+        assert!(ids.contains(&"c-good-1"));
+        assert!(ids.contains(&"c-good-2"));
+        assert!(ids.contains(&"c-good-3"));
+    }
+
+    #[tokio::test]
+    async fn continue_queue_falls_back_gracefully_for_small_libraries_and_clamps_limit() {
+        let db = test_db::migrated().await;
+        folder_of(&db, "alice").await;
+        let alice = test_ctx("alice");
+
+        let stub = NavidromeStub::start();
+        let library_body = subsonic_ok(
+            r#""searchResult3":{"song":[
+                {"id":"s-seed","title":"Seed","artist":"Artist A","album":"LP","genre":"Rock","duration":200},
+                {"id":"s-1","title":"Unplayed Favorite","artist":"Artist B","album":"LP2","genre":"Jazz","duration":210,"userRating":5,"playCount":0},
+                {"id":"s-2","title":"Artist B Cut 2","artist":"Artist B","album":"LP2","genre":"Jazz","duration":215},
+                {"id":"s-3","title":"Artist B Cut 3","artist":"Artist B","album":"LP2","genre":"Jazz","duration":220}
+            ]}"#,
+        );
+        stub.answer("/rest/search3", &[&library_body]);
+
+        let resp = continue_queue_in(
+            &db,
+            &StubNavidrome(stub.client()),
+            &alice,
+            &ContinueQueueRequest {
+                recent_song_ids: vec!["s-seed".into()],
+                exclude_song_ids: None,
+                limit: Some(99),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(resp.ok);
+        // Relaxed diversity fallback returns all 3 remaining tracks even though all are Artist B.
+        assert_eq!(resp.tracks.len(), 3);
+
+        // Empty recent_song_ids is rejected with 400.
+        let err = continue_queue_in(
+            &db,
+            &StubNavidrome(stub.client()),
+            &alice,
+            &ContinueQueueRequest::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
 }

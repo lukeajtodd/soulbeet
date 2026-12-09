@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.RemoveCircleOutline
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
@@ -1131,6 +1132,7 @@ internal fun ContainerDetailSheet(
     artAuthority: String,
     onDismiss: () -> Unit,
     onPlayAll: () -> Unit,
+    onStartRadio: () -> Unit = {},
     onPlayIndex: (Int) -> Unit,
     onTogglePin: () -> Unit,
     onStarTrack: (FfiTrack) -> Unit,
@@ -1375,6 +1377,33 @@ internal fun ContainerDetailSheet(
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Play All", style = type.body)
+                }
+
+                val canStartRadio = !state.config.offlineOnly && state.config.isConfigured
+                OutlinedButton(
+                    onClick = onStartRadio,
+                    enabled = canStartRadio,
+                    shape = SoulbeetShapes.full,
+                    border = BorderStroke(
+                        1.dp,
+                        if (canStartRadio) colors.borderDefault else colors.borderSubtle,
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Radio,
+                        contentDescription = null,
+                        tint = if (canStartRadio) colors.leafText else colors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Start Radio",
+                        style = type.bodySm,
+                        color = if (canStartRadio) colors.textPrimary else colors.textMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
 
                 if (detail.pinTarget != null) {

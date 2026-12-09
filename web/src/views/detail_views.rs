@@ -6,10 +6,10 @@
 use dioxus::prelude::*;
 use shared::download::DownloadQuery;
 use shared::metadata::{AlbumEdition, CatalogAlbumDetail};
-use shared::recommendation::SeedRadioRequest;
+use shared::recommendation::SeedRadioType;
 use ui::{
     format_duration, friendly_error, resolve_playlist_mix_sleeve_slug, use_player,
-    web_cover_art_url, ArtFallbackKind, ConfirmModal, CoverImage, IconChevronLeft, IconCloudCheck,
+    ArtFallbackKind, ConfirmModal, CoverImage, IconChevronLeft, IconCloudCheck,
     IconCopy, IconDisc3, IconDownload, IconListMusic, IconListPlus, IconLoader, IconMoreHorizontal,
     IconPencil, IconPlay, IconRadio, IconSearch, IconShare2, IconShuffle, IconTrash2, IconUser,
     IconX, PlayerTrack, PlaylistArtwork, ShareModalTarget, TrackRow, TrackRowState,
@@ -423,6 +423,29 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                     OfflineSaveButton {
                                         tracks: display_tracks.clone(),
                                         offline_only,
+                                    }
+
+                                    {
+                                        let radio_pl_id = pl.id.clone();
+                                        let radio_pl_label = pl.name.clone();
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                disabled: offline_only,
+                                                title: "Start radio from this playlist",
+                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                onclick: move |_| {
+                                                    studio.start_entity_radio(
+                                                        SeedRadioType::Playlist,
+                                                        radio_pl_id.clone(),
+                                                        radio_pl_label.clone(),
+                                                        player,
+                                                    );
+                                                },
+                                                IconRadio { size: 14 }
+                                                span { "Start Radio" }
+                                            }
+                                        }
                                     }
 
                                     // Overflow Menu (`Rename / Edit`, `Duplicate`, `Delete Playlist`)
@@ -1037,6 +1060,28 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                         offline_only,
                                     }
                                     {
+                                        let radio_alb_id = alb.id.clone();
+                                        let radio_alb_label = alb.name.clone();
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                disabled: offline_only,
+                                                title: "Start radio from this album",
+                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                onclick: move |_| {
+                                                    studio.start_entity_radio(
+                                                        SeedRadioType::Album,
+                                                        radio_alb_id.clone(),
+                                                        radio_alb_label.clone(),
+                                                        player,
+                                                    );
+                                                },
+                                                IconRadio { size: 14 }
+                                                span { "Start Radio" }
+                                            }
+                                        }
+                                    }
+                                    {
                                         let ed_alb_id = alb.id.clone();
                                         let ed_alb_artist = alb.artist.clone();
                                         let ed_alb_title = alb.name.clone();
@@ -1449,7 +1494,6 @@ pub fn ArtistDetailPage(id: String) -> Element {
     let mut artist = use_signal(|| None::<SubsonicArtistSummary>);
     let mut albums = use_signal(Vec::<SubsonicAlbumSummary>::new);
     let mut loading = use_signal(|| true);
-    let mut radio_busy = use_signal(|| false);
     let mut art_failed = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut req_id = use_signal(|| 0u64);
@@ -1461,7 +1505,6 @@ pub fn ArtistDetailPage(id: String) -> Element {
         albums.set(Vec::new());
         error.set(None);
         art_failed.set(false);
-        radio_busy.set(false);
         let boot = studio.bootstrap.read().clone();
         let Some(boot) = boot else {
             loading.set(true);
@@ -1541,6 +1584,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                 }
             } else if let Some(art) = artist.read().clone() {
                 {
+                    let art_id_radio = art.id.clone();
                     let art_name_radio = art.name.clone();
                     let art_name_search = art.name.clone();
                     let offline_only = player.offline_only();
@@ -1585,68 +1629,19 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                 div { class: "flex flex-wrap items-center gap-2.5 pt-1",
                                     button {
                                         r#type: "button",
-                                        disabled: radio_busy(),
+                                        disabled: offline_only,
+                                        title: "Start radio from this artist",
                                         class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
                                         onclick: move |_| {
-                                            if radio_busy() {
-                                                return;
-                                            }
-                                            radio_busy.set(true);
-                                            let artist_name = art_name_radio.clone();
-                                            spawn(async move {
-                                                let req = SeedRadioRequest {
-                                                    seed_song_id: None,
-                                                    seed_artist: Some(artist_name.clone()),
-                                                    seed_track: None,
-                                                    seed_artist_mbid: None,
-                                                    limit: Some(25),
-                                                };
-                                                match auth.call(api::start_seed_radio(req)).await {
-                                                    Ok(res) => {
-                                                        let nav_info = studio.navidrome_info();
-                                                        let queue: Vec<PlayerTrack> = res
-                                                            .owned_tracks
-                                                            .into_iter()
-                                                            .map(|t| {
-                                                                let cover = nav_info
-                                                                    .as_ref()
-                                                                    .map(|_| web_cover_art_url(&t.song_id, 256));
-                                                                let mut pt = PlayerTrack {
-                                                                    id: t.song_id.clone(),
-                                                                    title: t.title,
-                                                                    artist: t.artist,
-                                                                    album: t.album,
-                                                                    cover_art_url: cover,
-                                                                    cover_art_id: Some(t.song_id),
-                                                                    duration_secs: t.duration,
-                                                                    starred: t.starred,
-                                                                    rating: t.rating.unwrap_or(0).min(5),
-                                                                    ..Default::default()
-                                                                };
-                                                                studio.apply_curation_overrides(&mut pt);
-                                                                pt
-                                                            })
-                                                            .collect();
-                                                        if queue.is_empty() {
-                                                            studio.show_toast(format!("No tracks matched {artist_name} radio."));
-                                                        } else {
-                                                            player.play_queue(queue, 0);
-                                                            studio.show_toast(format!("Playing {artist_name} radio"));
-                                                        }
-                                                    }
-                                                    Err(err) => {
-                                                        studio.show_toast(format!("Radio failed: {}", friendly_error(&err)));
-                                                    }
-                                                }
-                                                radio_busy.set(false);
-                                            });
+                                            studio.start_entity_radio(
+                                                SeedRadioType::Artist,
+                                                art_id_radio.clone(),
+                                                art_name_radio.clone(),
+                                                player,
+                                            );
                                         },
-                                        if radio_busy() {
-                                            IconLoader { size: 15, class: "animate-spin".to_string() }
-                                        } else {
-                                            IconRadio { size: 15 }
-                                        }
-                                        span { "Start Artist Radio" }
+                                        IconRadio { size: 15 }
+                                        span { "Start Radio" }
                                     }
                                     button {
                                         r#type: "button",

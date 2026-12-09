@@ -28,10 +28,10 @@ use dioxus_desktop::wry::http::{header, Response as HttpResponse, StatusCode};
 use dioxus_desktop::{use_asset_handler, DesktopContext};
 use serde::{Deserialize, Serialize};
 use shared::client::{
-    ClientBootstrap, ConnectDevice, DeleteGuardPreview, DevicePlatform as SharedDevicePlatform,
-    FeedbackSignal, GetPlaybackSessionResponse, PlaybackFeedbackRequest, PlaybackFeedbackResponse,
-    PlaybackQueueTrack, PlaybackSessionPayload, PlaybackSnapshot, PutPlaybackSessionRequest,
-    RecordPlayHistoryRequest, TrackLyrics,
+    ClientBootstrap, ConnectDevice, ContinueQueueRequest, ContinueQueueResponse, DeleteGuardPreview,
+    DevicePlatform as SharedDevicePlatform, FeedbackSignal, GetPlaybackSessionResponse,
+    PlaybackFeedbackRequest, PlaybackFeedbackResponse, PlaybackQueueTrack, PlaybackSessionPayload,
+    PlaybackSnapshot, PutPlaybackSessionRequest, RecordPlayHistoryRequest, TrackLyrics,
 };
 use shared::download::{
     AcquireAndPlayEvent, AcquireAndPlayInitialStatus, AcquireAndPlayRequest,
@@ -43,14 +43,14 @@ use shared::jam::{
 use shared::navidrome::{DiscoveryProgress, GenerationStatus, ProfilePhase};
 use shared::recommendation::{
     Candidate, ContextualMixSummary, CultureSteering, SeedRadioRequest, SeedRadioResponse,
-    SeedRadioTrack, SteerSeasonalPackRequest,
+    SeedRadioTrack, SeedRadioType, SteerSeasonalPackRequest,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use ui::{
     classify_guard_mode, classify_local_playlist_category, discovery_days_remaining,
     percent_encode_param, AcquireStageBadge, DrawerTab, GuardModalMode, PendingDropItem,
     PendingDropQueue, PlaybackStatus, PlayerCommand, PlayerContext, PlayerState, PlayerTrack,
-    ShareModalTarget, SidebarPlaylistItem, StudioNavSection,
+    RepeatMode, ShareModalTarget, SidebarPlaylistItem, StudioNavSection,
 };
 use uuid::Uuid;
 
@@ -322,6 +322,12 @@ pub struct DesktopConfig {
     pub cover_art_dir: Option<PathBuf>,
     #[serde(default)]
     pub mornye_providers: Option<Vec<String>>,
+    #[serde(default = "default_auto_continue")]
+    pub auto_continue: bool,
+}
+
+fn default_auto_continue() -> bool {
+    true
 }
 
 fn default_device_id() -> String {
@@ -364,6 +370,7 @@ impl Default for DesktopConfig {
             cache_dir: None,
             cover_art_dir: None,
             mornye_providers: None,
+            auto_continue: default_auto_continue(),
         }
     }
 }
@@ -1609,6 +1616,8 @@ pub struct DesktopStudio {
     pub pending_acquire_events: Signal<PendingAcquireEventBuffer>,
     pub radio_gen: Signal<Arc<AtomicU64>>,
     pub radio_acquire_requests: Signal<HashSet<String>>,
+    pub auto_continue_in_flight: Signal<Arc<AtomicBool>>,
+    pub auto_continue_gen: Signal<Arc<AtomicU64>>,
     pub downloading_albums: Signal<HashMap<String, RemoteAlbumDownloadState>>,
     pub transfers_snapshot: Signal<TransferSnapshot>,
     pub connect_devices: Signal<Vec<ConnectDevice>>,
@@ -2197,6 +2206,106 @@ async fn post_server_playback_feedback(
         .await
         .ok()
         .filter(|r| r.ok)
+}
+
+async fn post_radio_continue(
+    client: &reqwest::Client,
+    base: &str,
+    auth: Option<&SoulbeetAuth>,
+    req_body: &ContinueQueueRequest,
+) -> Option<ContinueQueueResponse> {
+    let url = format!("{}/api/radio/continue", base.trim_end_matches('/'));
+    let req = apply_soulbeet_auth_header(client.post(&url), auth).json(req_body);
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::debug!("POST /api/radio/continue failed: {err}");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        tracing::debug!("POST /api/radio/continue returned HTTP {}", resp.status());
+        return None;
+    }
+    resp.json::<ContinueQueueResponse>()
+        .await
+        .ok()
+        .filter(|r| r.ok)
+}
+
+struct AutoContinueFlightGuard {
+    in_flight: Arc<AtomicBool>,
+    gen_arc: Arc<AtomicU64>,
+    my_gen: u64,
+}
+
+impl Drop for AutoContinueFlightGuard {
+    fn drop(&mut self) {
+        if self.gen_arc.load(Ordering::SeqCst) == self.my_gen {
+            self.in_flight.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn build_continue_queue_request(
+    queue: &[PlayerTrack],
+    current_index: usize,
+    limit: usize,
+) -> Option<ContinueQueueRequest> {
+    if queue.is_empty() || current_index >= queue.len() {
+        return None;
+    }
+    let remaining = queue.len().saturating_sub(current_index + 1);
+    if remaining > 1 {
+        return None;
+    }
+    let recent_start = (current_index + 1).saturating_sub(10);
+    let recent_song_ids: Vec<String> = queue[recent_start..=current_index]
+        .iter()
+        .map(|t| t.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if recent_song_ids.is_empty() {
+        return None;
+    }
+    let mut seen_exclude = HashSet::new();
+    let exclude_song_ids: Vec<String> = queue
+        .iter()
+        .map(|t| t.id.trim().to_string())
+        .filter(|id| !id.is_empty() && seen_exclude.insert(id.clone()))
+        .collect();
+    Some(ContinueQueueRequest {
+        recent_song_ids,
+        exclude_song_ids: Some(exclude_song_ids),
+        limit: Some(limit),
+    })
+}
+
+fn append_deduplicated_tracks_to_player_state(
+    st: &mut PlayerState,
+    new_tracks: Vec<PlayerTrack>,
+) -> usize {
+    let mut seen: HashSet<String> = st
+        .queue
+        .iter()
+        .map(|t| t.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut appended = 0usize;
+    for track in new_tracks {
+        let tid = track.id.trim();
+        if tid.is_empty() || !seen.insert(tid.to_string()) {
+            continue;
+        }
+        if st.shuffle {
+            let idx = st.queue.len();
+            st.insert_track_at(idx, track);
+        } else {
+            st.queue.push(track);
+        }
+        appended += 1;
+    }
+    appended
 }
 
 /// Returns `true` when `track` is an owned library track eligible to be shared with other users.
@@ -2960,6 +3069,120 @@ impl DesktopStudio {
         });
     }
 
+    fn reset_auto_continue_guard(&self) {
+        self.auto_continue_gen.peek().fetch_add(1, Ordering::SeqCst);
+        self.auto_continue_in_flight
+            .peek()
+            .store(false, Ordering::SeqCst);
+    }
+
+    /// Triggers infinite-radio queue continuation when nearing the end of a non-repeating
+    /// online queue, guarded by `auto_continue_in_flight` and `auto_continue_gen`.
+    pub fn maybe_auto_continue_queue(&self, player: PlayerContext) {
+        let auto_continue_enabled = self
+            .config
+            .try_peek()
+            .ok()
+            .is_some_and(|c| c.auto_continue && !c.offline_only);
+        if !auto_continue_enabled {
+            return;
+        }
+        if self
+            .core
+            .try_peek()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|c| c.is_offline_only()))
+        {
+            return;
+        }
+        let in_active_jam = self.jam_room.try_peek().ok().is_some_and(|g| g.is_some())
+            && self
+                .jam_playback_active
+                .try_peek()
+                .ok()
+                .is_some_and(|v| *v);
+        if in_active_jam {
+            return;
+        }
+        let Some((base, auth, client, _)) = self.playback_endpoint_context() else {
+            return;
+        };
+        let req_body = {
+            let st_sig = player.state_signal();
+            let Ok(st) = st_sig.try_peek() else {
+                return;
+            };
+            if st.offline_only || st.repeat != RepeatMode::Off || st.queue.is_empty() {
+                return;
+            }
+            let Some(cur_idx) = st.queue_index else {
+                return;
+            };
+            let Some(req) = build_continue_queue_request(&st.queue, cur_idx, 12) else {
+                return;
+            };
+            req
+        };
+
+        let in_flight_arc = self.auto_continue_in_flight.peek().clone();
+        if in_flight_arc
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let gen_arc = self.auto_continue_gen.peek().clone();
+        let my_gen = gen_arc.load(Ordering::SeqCst);
+        let core_opt = self.core.peek().clone();
+        let studio = *self;
+
+        spawn(async move {
+            let _guard = AutoContinueFlightGuard {
+                in_flight: in_flight_arc,
+                gen_arc: gen_arc.clone(),
+                my_gen,
+            };
+            let Some(resp) = post_radio_continue(&client, &base, auth.as_ref(), &req_body).await
+            else {
+                return;
+            };
+            if gen_arc.load(Ordering::SeqCst) != my_gen || resp.tracks.is_empty() {
+                return;
+            }
+            let hydrated = hydrate_playback_queue_tracks(core_opt.as_deref(), &resp.tracks).await;
+            if gen_arc.load(Ordering::SeqCst) != my_gen || hydrated.is_empty() {
+                return;
+            }
+            let still_enabled = studio
+                .config
+                .try_peek()
+                .ok()
+                .is_some_and(|c| c.auto_continue && !c.offline_only);
+            if !still_enabled {
+                return;
+            }
+            let appended = {
+                let mut st_sig = player.state_signal();
+                let mut w = st_sig.write();
+                if w.offline_only || w.repeat != RepeatMode::Off || w.queue.is_empty() {
+                    0
+                } else {
+                    append_deduplicated_tracks_to_player_state(&mut w, hydrated)
+                }
+            };
+            if appended > 0 {
+                tracing::debug!(
+                    "Auto-continued queue with {appended} tracks ({})",
+                    resp.seed_summary
+                );
+                studio.schedule_gapless_prefetch(player);
+                studio.push_mini_snapshot(player);
+                studio.publish_connect_snapshot(player);
+                studio.persist_playback_session(player, None, false);
+            }
+        });
+    }
+
     /// Loads `track` into `libmpv` using `client-core`'s offline-first resolver, guarded by a
     /// monotonic `load_gen` token so rapid track switching never lets a stale load clobber the
     /// active track. Supports `start_paused` and `start_position_secs` for session restoration
@@ -3106,6 +3329,7 @@ impl DesktopStudio {
                     }
                     studio.schedule_gapless_prefetch(player);
                     studio.publish_connect_snapshot(player);
+                    studio.maybe_auto_continue_queue(player);
                 }
                 Err(err) => {
                     if load_gen_arc.load(Ordering::SeqCst) != my_gen {
@@ -3231,6 +3455,7 @@ impl DesktopStudio {
 
         match cmd {
             PlayerCommand::PlayTrack(_) | PlayerCommand::PlayQueue { .. } => {
+                self.reset_auto_continue_guard();
                 if let Some(track) = next_track {
                     self.load_current_track_in_mpv(player, track, false, None);
                 } else {
@@ -3241,6 +3466,7 @@ impl DesktopStudio {
                 }
             }
             PlayerCommand::LoadQueue { autoplay, .. } => {
+                self.reset_auto_continue_guard();
                 if let Some(track) = next_track {
                     self.load_current_track_in_mpv(player, track, !autoplay, None);
                 } else {
@@ -3352,6 +3578,9 @@ impl DesktopStudio {
             }
             PlayerCommand::CycleRepeat => {
                 self.schedule_gapless_prefetch(player);
+                if next_state.repeat == RepeatMode::Off {
+                    self.maybe_auto_continue_queue(player);
+                }
             }
             PlayerCommand::RemoveFromQueue(idx) => {
                 let active_slot_removed = prev_queue_index == Some(idx);
@@ -3409,6 +3638,7 @@ impl DesktopStudio {
                 }
             }
             PlayerCommand::ClearQueue => {
+                self.reset_auto_continue_guard();
                 self.load_gen.peek().fetch_add(1, Ordering::SeqCst);
                 self.send_mpv(MpvCommand::Stop);
                 self.set_pending_history_track(None);
@@ -3501,6 +3731,7 @@ impl DesktopStudio {
                 }
             });
             self.schedule_gapless_prefetch(player);
+            self.maybe_auto_continue_queue(player);
         }
 
         self.push_mini_snapshot(player);
@@ -3521,6 +3752,7 @@ impl DesktopStudio {
 
         if enabled {
             // Immediately sever Connect, Transfers & Jam WS and cancel background loops.
+            self.reset_auto_continue_guard();
             self.radio_gen.peek().fetch_add(1, Ordering::SeqCst);
             self.radio_acquire_requests.write().clear();
             self.clear_jam_session();
@@ -3952,6 +4184,11 @@ impl DesktopStudio {
         self.config.write().oled_mode = enabled;
         let _ = self.config.peek().save_to_disk();
         self.push_mini_snapshot(player);
+    }
+
+    pub fn set_auto_continue(&mut self, enabled: bool) {
+        self.config.write().auto_continue = enabled;
+        let _ = self.config.peek().save_to_disk();
     }
 
     pub fn saved_mornye_providers(&self) -> Option<Vec<String>> {
@@ -4702,22 +4939,94 @@ impl DesktopStudio {
     }
 
     pub fn start_local_radio(&mut self, player: PlayerContext, seed: PlayerTrack) {
+        let payload = SeedRadioRequest {
+            seed_song_id: (!seed.id.trim().is_empty()).then(|| seed.id.clone()),
+            seed_artist: (!seed.artist.trim().is_empty()).then(|| seed.artist.clone()),
+            seed_track: (!seed.title.trim().is_empty()).then(|| seed.title.clone()),
+            seed_artist_mbid: None,
+            seed_type: Some(SeedRadioType::Track),
+            seed_id: (!seed.id.trim().is_empty()).then(|| seed.id.clone()),
+            limit: Some(25),
+        };
+        let label = if seed.title.trim().is_empty() {
+            "Track Radio".to_string()
+        } else {
+            seed.title.clone()
+        };
+        self.start_seed_radio_inner(player, payload, Some(seed), label, "Track Radio");
+    }
+
+    pub fn start_entity_radio(
+        &mut self,
+        seed_type: SeedRadioType,
+        seed_id: String,
+        label: String,
+        player: PlayerContext,
+    ) {
+        let trimmed_id = seed_id.trim().to_string();
+        if trimmed_id.is_empty() {
+            self.status_toast
+                .set(Some("Cannot start radio: missing seed ID.".to_string()));
+            return;
+        }
+        let trimmed_label = label.trim().to_string();
+        let kind_label = match seed_type {
+            SeedRadioType::Track => "Track Radio",
+            SeedRadioType::Album => "Album Radio",
+            SeedRadioType::Artist => "Artist Radio",
+            SeedRadioType::Playlist => "Playlist Radio",
+        };
+        let payload = SeedRadioRequest {
+            seed_song_id: (seed_type == SeedRadioType::Track).then(|| trimmed_id.clone()),
+            seed_artist: (seed_type == SeedRadioType::Artist && !trimmed_label.is_empty())
+                .then(|| trimmed_label.clone()),
+            seed_track: None,
+            seed_artist_mbid: None,
+            seed_type: Some(seed_type),
+            seed_id: Some(trimmed_id),
+            limit: Some(25),
+        };
+        let display_label = if trimmed_label.is_empty() {
+            kind_label.to_string()
+        } else {
+            trimmed_label
+        };
+        self.start_seed_radio_inner(player, payload, None, display_label, kind_label);
+    }
+
+    fn start_seed_radio_inner(
+        &mut self,
+        player: PlayerContext,
+        payload: SeedRadioRequest,
+        seed_track: Option<PlayerTrack>,
+        display_label: String,
+        kind_label: &'static str,
+    ) {
         let my_radio_gen = self.radio_gen.peek().fetch_add(1, Ordering::SeqCst) + 1;
         let radio_gen_arc = self.radio_gen.peek().clone();
         self.radio_acquire_requests.write().clear();
 
         let cfg = self.config.peek().clone();
         let core_opt = self.core.peek().clone();
+        let is_offline =
+            cfg.offline_only || core_opt.as_ref().is_some_and(|c| c.is_offline_only());
         let base_opt = cfg
             .soulbeet_base_url
             .clone()
             .filter(|u| !u.trim().is_empty())
-            .filter(|_| {
-                !cfg.offline_only && !core_opt.as_ref().is_some_and(|c| c.is_offline_only())
-            });
+            .filter(|_| !is_offline);
 
         let Some(base) = base_opt else {
-            self.start_local_library_radio(core_opt, player, seed);
+            if let Some(seed) = seed_track {
+                self.start_local_library_radio(core_opt, player, seed);
+            } else if is_offline {
+                self.status_toast
+                    .set(Some("Disable Offline Only mode to start Radio.".to_string()));
+            } else {
+                self.status_toast.set(Some(
+                    "Connect a Soulbeet server in Settings to start Radio.".to_string(),
+                ));
+            }
             return;
         };
 
@@ -4727,13 +5036,6 @@ impl DesktopStudio {
 
         spawn(async move {
             let url = format!("{}/api/radio/start", base.trim_end_matches('/'));
-            let payload = SeedRadioRequest {
-                seed_song_id: (!seed.id.trim().is_empty()).then(|| seed.id.clone()),
-                seed_artist: (!seed.artist.trim().is_empty()).then(|| seed.artist.clone()),
-                seed_track: (!seed.title.trim().is_empty()).then(|| seed.title.clone()),
-                seed_artist_mbid: None,
-                limit: Some(25),
-            };
             let mut req = client
                 .post(&url)
                 .json(&serde_json::json!({ "req": payload }));
@@ -4748,25 +5050,43 @@ impl DesktopStudio {
                     Err(err) => {
                         tracing::warn!("Invalid SeedRadioResponse from /api/radio/start: {err}");
                         if radio_gen_arc.load(Ordering::SeqCst) == my_radio_gen {
-                            studio.start_local_library_radio(core_opt, player, seed);
+                            if let Some(seed) = seed_track {
+                                studio.start_local_library_radio(core_opt, player, seed);
+                            } else {
+                                studio.status_toast.set(Some(format!(
+                                    "Could not start {kind_label} for \"{display_label}\""
+                                )));
+                            }
                         }
                         return;
                     }
                 },
                 Ok(r) => {
                     tracing::warn!(
-                        "Seed radio endpoint returned HTTP {}; falling back to local radio",
+                        "Seed radio endpoint returned HTTP {}; falling back",
                         r.status().as_u16()
                     );
                     if radio_gen_arc.load(Ordering::SeqCst) == my_radio_gen {
-                        studio.start_local_library_radio(core_opt, player, seed);
+                        if let Some(seed) = seed_track {
+                            studio.start_local_library_radio(core_opt, player, seed);
+                        } else {
+                            studio.status_toast.set(Some(format!(
+                                "Could not start {kind_label} for \"{display_label}\""
+                            )));
+                        }
                     }
                     return;
                 }
                 Err(err) => {
-                    tracing::warn!("Seed radio request failed ({err}); falling back to local radio");
+                    tracing::warn!("Seed radio request failed ({err}); falling back");
                     if radio_gen_arc.load(Ordering::SeqCst) == my_radio_gen {
-                        studio.start_local_library_radio(core_opt, player, seed);
+                        if let Some(seed) = seed_track {
+                            studio.start_local_library_radio(core_opt, player, seed);
+                        } else {
+                            studio.status_toast.set(Some(format!(
+                                "Could not start {kind_label} for \"{display_label}\""
+                            )));
+                        }
                     }
                     return;
                 }
@@ -4777,7 +5097,13 @@ impl DesktopStudio {
             }
 
             if resp.owned_tracks.is_empty() && resp.prefetch_candidates.is_empty() {
-                studio.start_local_library_radio(core_opt, player, seed);
+                if let Some(seed) = seed_track {
+                    studio.start_local_library_radio(core_opt, player, seed);
+                } else {
+                    studio.status_toast.set(Some(format!(
+                        "No radio tracks found for \"{display_label}\""
+                    )));
+                }
                 return;
             }
 
@@ -4785,11 +5111,12 @@ impl DesktopStudio {
             let prefetch_candidates: Vec<Candidate> =
                 resp.prefetch_candidates.into_iter().take(8).collect();
             let disc_count = prefetch_candidates.len();
+            let fallback_seed = seed_track.unwrap_or_default();
 
             let queue = build_seed_radio_queue(
                 core_opt.as_deref(),
                 resp.owned_tracks,
-                &seed,
+                &fallback_seed,
             )
             .await;
 
@@ -4798,10 +5125,22 @@ impl DesktopStudio {
             }
 
             let mut session_ids: HashSet<String> = queue.iter().map(|t| t.id.clone()).collect();
-            player.play_queue(queue, 0);
-            studio.status_toast.set(Some(format!(
-                "Track Radio: {owned_count} library + {disc_count} discovery tracks"
-            )));
+            let mut started_playback = !queue.is_empty();
+            let station_title = if resp.seed_label.trim().is_empty() {
+                format!("{kind_label} · {display_label}")
+            } else {
+                resp.seed_label.clone()
+            };
+            if started_playback {
+                player.play_queue(queue, 0);
+                studio.status_toast.set(Some(format!(
+                    "{station_title}: {owned_count} library + {disc_count} discovery tracks"
+                )));
+            } else {
+                studio.status_toast.set(Some(format!(
+                    "Starting {station_title}: acquiring {disc_count} discovery tracks…"
+                )));
+            }
 
             if prefetch_candidates.is_empty() {
                 return;
@@ -4823,26 +5162,30 @@ impl DesktopStudio {
                 .map(|c| c.transfers_client().subscribe_events());
             let mut next_insert_at: usize = 2;
 
+            let check_cancelled =
+                |st: &DesktopStudio, started: bool, ids: &HashSet<String>| -> bool {
+                    if started {
+                        is_radio_session_cancelled(st, player, &radio_gen_arc, my_radio_gen, ids)
+                    } else {
+                        radio_gen_arc.load(Ordering::SeqCst) != my_radio_gen
+                            || st.config.peek().offline_only
+                            || st.config.peek().soulbeet_base_url.is_none()
+                            || st
+                                .core
+                                .peek()
+                                .as_ref()
+                                .is_some_and(|c| c.is_offline_only())
+                    }
+                };
+
             for (idx, cand) in prefetch_candidates.into_iter().enumerate() {
-                if is_radio_session_cancelled(
-                    &studio,
-                    player,
-                    &radio_gen_arc,
-                    my_radio_gen,
-                    &session_ids,
-                ) {
+                if check_cancelled(&studio, started_playback, &session_ids) {
                     break;
                 }
 
                 if idx > 0 {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
-                    if is_radio_session_cancelled(
-                        &studio,
-                        player,
-                        &radio_gen_arc,
-                        my_radio_gen,
-                        &session_ids,
-                    ) {
+                    if check_cancelled(&studio, started_playback, &session_ids) {
                         break;
                     }
                 }
@@ -4888,13 +5231,8 @@ impl DesktopStudio {
                         let mut outcome = None;
                         if let Some(ref mut rx) = ev_rx {
                             loop {
-                                if is_radio_session_cancelled(
-                                    &studio,
-                                    player,
-                                    &radio_gen_arc,
-                                    my_radio_gen,
-                                    &session_ids,
-                                ) || tokio::time::Instant::now() >= deadline
+                                if check_cancelled(&studio, started_playback, &session_ids)
+                                    || tokio::time::Instant::now() >= deadline
                                 {
                                     break;
                                 }
@@ -4934,13 +5272,7 @@ impl DesktopStudio {
                     continue;
                 };
 
-                if is_radio_session_cancelled(
-                    &studio,
-                    player,
-                    &radio_gen_arc,
-                    my_radio_gen,
-                    &session_ids,
-                ) {
+                if check_cancelled(&studio, started_playback, &session_ids) {
                     break;
                 }
 
@@ -4966,19 +5298,26 @@ impl DesktopStudio {
                         cand.reason
                             .as_ref()
                             .map(ui::format_candidate_reason)
-                            .unwrap_or_else(|| "Track Radio Discovery".to_string()),
+                            .unwrap_or_else(|| format!("{kind_label} Discovery")),
                     );
                 }
 
-                let cur_idx = player.queue_index().unwrap_or(0);
-                let q_len = player.queue_len();
-                let insert_idx = next_insert_at.max(cur_idx + 1).min(q_len);
                 let inserted_id = pt.id.clone();
-                player.insert_track_at(insert_idx, pt);
-                session_ids.insert(inserted_id);
-                next_insert_at = insert_idx + 3;
-                studio.schedule_gapless_prefetch(player);
-                studio.push_mini_snapshot(player);
+                if !started_playback {
+                    player.play_queue(vec![pt], 0);
+                    session_ids.insert(inserted_id);
+                    started_playback = true;
+                    next_insert_at = 2;
+                } else {
+                    let cur_idx = player.queue_index().unwrap_or(0);
+                    let q_len = player.queue_len();
+                    let insert_idx = next_insert_at.max(cur_idx + 1).min(q_len);
+                    player.insert_track_at(insert_idx, pt);
+                    session_ids.insert(inserted_id);
+                    next_insert_at = insert_idx + 3;
+                    studio.schedule_gapless_prefetch(player);
+                    studio.push_mini_snapshot(player);
+                }
             }
         });
     }
@@ -7612,6 +7951,8 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
     let pending_acquire_events = use_signal(PendingAcquireEventBuffer::default);
     let radio_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
     let radio_acquire_requests = use_signal(HashSet::<String>::new);
+    let auto_continue_in_flight = use_signal(|| Arc::new(AtomicBool::new(false)));
+    let auto_continue_gen = use_signal(|| Arc::new(AtomicU64::new(0)));
     let downloading_albums = use_signal(HashMap::<String, RemoteAlbumDownloadState>::new);
     let transfers_snapshot = use_signal(TransferSnapshot::default);
     let connect_devices = use_signal(Vec::<ConnectDevice>::new);
@@ -7756,6 +8097,8 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
         pending_acquire_events,
         radio_gen,
         radio_acquire_requests,
+        auto_continue_in_flight,
+        auto_continue_gen,
         downloading_albums,
         transfers_snapshot,
         connect_devices,
@@ -9080,5 +9423,92 @@ mod tests {
         assert_eq!(ids, vec!["prev-remove", "cur-remove", "next-keep", "rep-1"]);
         assert_eq!(st.queue_index, Some(1));
         assert_eq!(st.current_track.as_ref().map(|t| t.id.as_str()), Some("cur-remove"));
+    }
+
+    #[test]
+    fn desktop_config_auto_continue_defaults_true_and_roundtrips_false() {
+        let def = DesktopConfig::default();
+        assert!(def.auto_continue);
+
+        let parsed_legacy: DesktopConfig = serde_json::from_str("{}").expect("empty json");
+        assert!(parsed_legacy.auto_continue);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let cfg = DesktopConfig {
+            auto_continue: false,
+            ..Default::default()
+        };
+        cfg.save_to_path(&cfg_path).expect("save config");
+        let loaded = DesktopConfig::load_from_path(&cfg_path).expect("load config");
+        assert!(!loaded.auto_continue);
+    }
+
+    #[test]
+    fn build_continue_queue_request_enforces_remaining_threshold_and_recent_window() {
+        let mk_track = |id: &str| PlayerTrack {
+            id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+
+        assert!(build_continue_queue_request(&[], 0, 12).is_none());
+
+        let queue: Vec<PlayerTrack> = (1..=14).map(|i| mk_track(&format!("s{i}"))).collect();
+        // 2 remaining tracks (index 11 out of 14 -> 12, 13 remain) should not trigger yet.
+        assert!(build_continue_queue_request(&queue, 11, 12).is_none());
+        // Out of bounds should not trigger.
+        assert!(build_continue_queue_request(&queue, 14, 12).is_none());
+
+        // 1 remaining track (index 12 out of 14) triggers with last 10 through index 12 (s4..=s13).
+        let req = build_continue_queue_request(&queue, 12, 12).expect("should build request");
+        let expected_recent: Vec<String> = (4..=13).map(|i| format!("s{i}")).collect();
+        let expected_exclude: Vec<String> = (1..=14).map(|i| format!("s{i}")).collect();
+        assert_eq!(req.recent_song_ids, expected_recent);
+        assert_eq!(req.exclude_song_ids, Some(expected_exclude));
+        assert_eq!(req.limit, Some(12));
+
+        // 0 remaining tracks (index 13 out of 14) also triggers.
+        let req_end = build_continue_queue_request(&queue, 13, 12).expect("should build at end");
+        let expected_recent_end: Vec<String> = (5..=14).map(|i| format!("s{i}")).collect();
+        assert_eq!(req_end.recent_song_ids, expected_recent_end);
+    }
+
+    #[test]
+    fn append_deduplicated_tracks_preserves_index_and_skips_duplicates() {
+        let mk_track = |id: &str| PlayerTrack {
+            id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        let mut st = PlayerState::default();
+        let mut pos = 0.0;
+        let mut dur = 0.0;
+        st.apply_local_command(
+            &PlayerCommand::PlayQueue {
+                tracks: vec![mk_track("s1"), mk_track("s2")],
+                start_index: 1,
+            },
+            &mut pos,
+            &mut dur,
+        );
+
+        let appended = append_deduplicated_tracks_to_player_state(
+            &mut st,
+            vec![
+                mk_track("s2"),
+                mk_track(""),
+                mk_track("s3"),
+                mk_track("s3"),
+                mk_track("s4"),
+            ],
+        );
+        assert_eq!(appended, 2);
+        let ids: Vec<&str> = st.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s2", "s3", "s4"]);
+        assert_eq!(st.queue_index, Some(1));
+        assert_eq!(st.current_track.as_ref().map(|t| t.id.as_str()), Some("s2"));
     }
 }

@@ -74,6 +74,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.soulbeet.app.AppTab
 import org.soulbeet.app.AppUiState
+import org.soulbeet.app.ContainerKind
 import org.soulbeet.app.MainViewModel
 import org.soulbeet.app.data.AppUpdateInfo
 import org.soulbeet.app.theme.LocalSoulbeetColors
@@ -521,6 +522,7 @@ private fun MainStudioShell(
             onRemoveQueueIndex = viewModel::removeQueueItemAt,
             onMoveQueueItem = viewModel::moveQueueItem,
             onClearQueue = viewModel::clearQueue,
+            onToggleAutoContinue = viewModel::setAutoContinueEnabled,
             onOpenConnect = { viewModel.setShowConnectSheet(true) },
             onDismissConnect = { viewModel.setShowConnectSheet(false) },
             onReconnectConnect = { viewModel.reconnectConnect(force = true) },
@@ -578,6 +580,7 @@ private fun MainStudioShell(
             state = state,
             onDismiss = { viewModel.setShowSettingsSheet(false) },
             onToggleOled = viewModel::toggleOledMode,
+            onToggleAutoContinue = viewModel::setAutoContinueEnabled,
             onSelectAutoSecondaryAction = viewModel::setLibrarySecondaryAction,
             onSelectQualityProfile = viewModel::setAudioQualityProfile,
             onSelectAudioOutput = viewModel::selectAudioOutput,
@@ -635,6 +638,19 @@ private fun MainStudioShell(
             artAuthority = viewModel.artAuthority,
             onDismiss = viewModel::closeContainerDetail,
             onPlayAll = { viewModel.playQueue(detail.tracks, 0, detail.title) },
+            onStartRadio = {
+                val seedType = when (detail.kind) {
+                    ContainerKind.ALBUM -> "album"
+                    ContainerKind.ARTIST -> "artist"
+                    ContainerKind.USER_PLAYLIST,
+                    ContainerKind.SMART_PLAYLIST -> "playlist"
+                }
+                viewModel.startEntityRadio(
+                    seedType = seedType,
+                    seedId = detail.id,
+                    label = detail.title,
+                )
+            },
             onPlayIndex = { idx -> viewModel.playQueue(detail.tracks, idx, detail.title) },
             onTogglePin = {
                 detail.pinTarget?.let { target -> viewModel.togglePin(target, detail.title) }

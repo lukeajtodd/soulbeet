@@ -54,6 +54,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -127,6 +129,7 @@ fun NowPlayingSheet(
     onRemoveQueueIndex: (Int) -> Unit,
     onMoveQueueItem: (fromIndex: Int, toIndex: Int) -> Unit,
     onClearQueue: () -> Unit,
+    onToggleAutoContinue: (Boolean) -> Unit = {},
     onOpenConnect: () -> Unit,
     onDismissConnect: () -> Unit,
     onReconnectConnect: () -> Unit,
@@ -760,6 +763,7 @@ fun NowPlayingSheet(
             onRemoveIndex = onRemoveQueueIndex,
             onMoveItem = onMoveQueueItem,
             onClearQueue = onClearQueue,
+            onToggleAutoContinue = onToggleAutoContinue,
         )
     }
 
@@ -892,6 +896,7 @@ private fun UpNextQueueSheet(
     onRemoveIndex: (Int) -> Unit,
     onMoveItem: (fromIndex: Int, toIndex: Int) -> Unit,
     onClearQueue: () -> Unit,
+    onToggleAutoContinue: (Boolean) -> Unit = {},
 ) {
     val colors = LocalSoulbeetColors.current
     val type = LocalSoulbeetTypography.current
@@ -928,6 +933,64 @@ private fun UpNextQueueSheet(
                             color = colors.crimsonText,
                         )
                     }
+                }
+            }
+
+            Surface(
+                color = colors.surfaceLow,
+                shape = SoulbeetShapes.md,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Radio,
+                            contentDescription = null,
+                            tint = if (state.autoContinueEnabled && !state.config.offlineOnly) {
+                                colors.leafText
+                            } else {
+                                colors.textMuted
+                            },
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Auto-Continue Queue",
+                                style = type.bodySm,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = if (state.config.offlineOnly) {
+                                    "Unavailable in offline mode"
+                                } else {
+                                    "Infinite Radio keeps similar tracks playing"
+                                },
+                                style = type.monoXs,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = state.autoContinueEnabled,
+                        onCheckedChange = onToggleAutoContinue,
+                        enabled = !state.config.offlineOnly,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.leafInk,
+                            checkedTrackColor = colors.leafSolid,
+                            uncheckedThumbColor = colors.textMuted,
+                            uncheckedTrackColor = colors.surface,
+                        ),
+                    )
                 }
             }
 

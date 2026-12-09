@@ -25,11 +25,13 @@ use shared::client::{
     RecordPlayHistoryResponse,
 };
 use shared::client::{
-    AlbumDeleteGuardPreview, ClientBootstrap, ConnectClientMessage, ConnectDevice, CurationAction,
-    DeleteGuardPreview, DropAlbumRequest, DropTrackRequest, FeedbackSignal, KeepTrackRequest,
-    NavidromeSessionInfo, PlaybackQueueTrack, PlaybackSessionPayload, PlaybackSnapshot,
-    RateTrackRequest, StarTrackRequest, TrackLyrics,
+    AlbumDeleteGuardPreview, ClientBootstrap, ConnectClientMessage, ConnectDevice,
+    ContinueQueueRequest, CurationAction, DeleteGuardPreview, DropAlbumRequest, DropTrackRequest,
+    FeedbackSignal, KeepTrackRequest, NavidromeSessionInfo, PlaybackQueueTrack,
+    PlaybackSessionPayload, PlaybackSnapshot, RateTrackRequest, StarTrackRequest, TrackLyrics,
 };
+#[cfg(feature = "web")]
+use shared::client::ContinueQueueResponse;
 #[cfg(any(feature = "web", test))]
 use shared::download::{AcquireAndPlayEvent, AcquireAndPlayStage};
 use shared::download::{
@@ -41,7 +43,7 @@ use shared::jam::{
 };
 use shared::navidrome::DiscoveryTrack;
 use shared::recommendation::{
-    ContextualMixSummary, ContextualMixTrack, CultureSteering, SeedRadioRequest,
+    ContextualMixSummary, ContextualMixTrack, CultureSteering, SeedRadioRequest, SeedRadioType,
     SteerSeasonalPackRequest, UserCultureProfile,
 };
 use ui::{
@@ -310,6 +312,10 @@ fn default_pref_repeat() -> String {
     "off".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
 pub fn repeat_mode_to_storage_str(mode: RepeatMode) -> &'static str {
     match mode {
@@ -359,6 +365,8 @@ pub struct PersistedWebPrefs {
     pub repeat: String,
     #[serde(default)]
     pub offline_only: bool,
+    #[serde(default = "default_true")]
+    pub auto_continue: bool,
 }
 
 impl Default for PersistedWebPrefs {
@@ -369,19 +377,26 @@ impl Default for PersistedWebPrefs {
             shuffle: false,
             repeat: "off".to_string(),
             offline_only: false,
+            auto_continue: true,
         }
     }
 }
 
 impl PersistedWebPrefs {
-    #[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_state(state: &PlayerState) -> Self {
+        Self::from_state_with_auto_continue(state, true)
+    }
+
+    #[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+    pub fn from_state_with_auto_continue(state: &PlayerState, auto_continue: bool) -> Self {
         Self {
             volume: sanitize_volume(state.volume),
             muted: state.muted,
             shuffle: state.shuffle,
             repeat: repeat_mode_to_storage_str(state.repeat).to_string(),
             offline_only: state.offline_only,
+            auto_continue,
         }
     }
 
@@ -587,6 +602,100 @@ pub fn is_quick_skip(current_time_secs: f64, duration_secs: f64) -> bool {
         && duration_secs >= 30.0
 }
 
+/// Builds a `ContinueQueueRequest` when auto-continue preconditions hold:
+/// `auto_continue` is enabled, online, `RepeatMode::Off`, queue is non-empty,
+/// and remaining tracks after `current_index` is `<= 1` (or `allow_any_remaining` is set
+/// because `TrackEnded` paused at the end of a shuffled queue).
+/// Returns `(tail_key, request)`.
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn build_continue_queue_request(
+    state: &PlayerState,
+    auto_continue: bool,
+    allow_any_remaining: bool,
+) -> Option<(String, ContinueQueueRequest)> {
+    if !auto_continue
+        || state.offline_only
+        || state.repeat != RepeatMode::Off
+        || state.queue.is_empty()
+    {
+        return None;
+    }
+    let cur_idx = state.queue_index.filter(|&i| i < state.queue.len())?;
+    let remaining = state.queue.len().saturating_sub(cur_idx + 1);
+    if !allow_any_remaining && remaining > 1 {
+        return None;
+    }
+
+    let mut recent_song_ids: Vec<String> = state.queue[..=cur_idx]
+        .iter()
+        .map(|t| t.id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    if recent_song_ids.is_empty() {
+        return None;
+    }
+    if recent_song_ids.len() > 10 {
+        let excess = recent_song_ids.len() - 10;
+        recent_song_ids.drain(..excess);
+    }
+
+    let mut seen_exclude = HashSet::new();
+    let exclude_song_ids: Vec<String> = state
+        .queue
+        .iter()
+        .map(|t| t.id.trim())
+        .filter(|id| !id.is_empty() && seen_exclude.insert(*id))
+        .map(str::to_string)
+        .collect();
+
+    let tail_id = state
+        .queue
+        .last()
+        .map(|t| t.id.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let tail_key = format!("{}:{tail_id}", state.queue.len());
+
+    Some((
+        tail_key,
+        ContinueQueueRequest {
+            recent_song_ids,
+            exclude_song_ids: Some(exclude_song_ids),
+            limit: Some(12),
+        },
+    ))
+}
+
+/// Appends deduplicated auto-continue tracks to the end of `state.queue`.
+/// Returns the number of tracks appended.
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn append_auto_continue_tracks(
+    state: &mut PlayerState,
+    new_tracks: Vec<PlayerTrack>,
+) -> usize {
+    if state.queue.is_empty() || new_tracks.is_empty() {
+        return 0;
+    }
+    let mut existing_ids: HashSet<String> = state
+        .queue
+        .iter()
+        .map(|t| t.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut appended = 0;
+    for pt in new_tracks {
+        let trimmed_id = pt.id.trim();
+        if trimmed_id.is_empty() || !existing_ids.insert(trimmed_id.to_string()) {
+            continue;
+        }
+        let len = state.queue.len();
+        state.insert_track_at(len, pt);
+        appended += 1;
+    }
+    appended
+}
+
 /// Prunes any tracks in `queue[current_index + 1..]` matching `remove_song_ids` (never
 /// disturbing `queue[..=current_index]`) and appends deduplicated `replacements`.
 /// Returns `true` if `state.queue` was modified.
@@ -788,8 +897,8 @@ fn load_web_prefs() -> Option<PersistedWebPrefs> {
 }
 
 #[cfg(feature = "web")]
-fn save_web_prefs(state: &PlayerState) {
-    let prefs = PersistedWebPrefs::from_state(state);
+fn save_web_prefs(state: &PlayerState, auto_continue: bool) {
+    let prefs = PersistedWebPrefs::from_state_with_auto_continue(state, auto_continue);
     if let (Some(storage), Ok(json)) = (
         web_sys::window().and_then(|w| w.local_storage().ok().flatten()),
         serde_json::to_string(&prefs),
@@ -979,6 +1088,16 @@ pub struct WebStudioContext {
     pub(crate) startup_user_interacted: Signal<bool>,
     #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub(crate) suppress_next_quick_skip: Signal<bool>,
+    pub(crate) auth: Auth,
+    pub auto_continue: Signal<bool>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) auto_continue_in_flight: Signal<Option<String>>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) auto_continue_req_id: Signal<u64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) auto_continue_play_on_ready: Signal<bool>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) player_dispatcher: CopyValue<Option<Callback<PlayerCommand>>>,
 }
 
 pub fn use_studio() -> WebStudioContext {
@@ -1242,6 +1361,131 @@ impl WebStudioContext {
         #[cfg(not(feature = "web"))]
         {
             let _ = (auth, track, signal);
+        }
+    }
+
+    pub fn auto_continue_enabled(&self) -> bool {
+        *self.auto_continue.read()
+    }
+
+    pub fn set_auto_continue(&mut self, enabled: bool) {
+        self.auto_continue.set(enabled);
+        #[cfg(feature = "web")]
+        save_web_prefs(&self.player_state.peek(), enabled);
+    }
+
+    pub fn maybe_auto_continue(&self, auth: Auth, play_on_ready: bool) {
+        #[cfg(feature = "web")]
+        {
+            if !auth.is_logged_in() || !is_browser_online() {
+                return;
+            }
+            let jam_guest_listening_locally = self
+                .jam_room
+                .peek()
+                .as_ref()
+                .is_some_and(|r| !self.is_jam_host_for(r))
+                && *self.jam_listening_locally.peek();
+            if jam_guest_listening_locally {
+                return;
+            }
+
+            let auto_continue_on = *self.auto_continue.peek();
+            let st_snap = self.player_state.peek().clone();
+            let Some((tail_key, req)) =
+                build_continue_queue_request(&st_snap, auto_continue_on, play_on_ready)
+            else {
+                return;
+            };
+
+            let mut studio = *self;
+            if play_on_ready {
+                studio.auto_continue_play_on_ready.set(true);
+            }
+
+            if studio.auto_continue_in_flight.peek().as_deref() == Some(tail_key.as_str()) {
+                return;
+            }
+
+            let my_transfer_gen = *studio.transfer_gen.peek();
+            let my_req_id = studio.auto_continue_req_id.peek().wrapping_add(1);
+            studio.auto_continue_req_id.set(my_req_id);
+            studio.auto_continue_in_flight.set(Some(tail_key));
+
+            spawn(async move {
+                let result = match serde_json::to_string(&req) {
+                    Ok(body) => {
+                        crate::mornye_web::fetch_json::<ContinueQueueResponse>(
+                            "POST",
+                            "/api/radio/continue",
+                            Some(body),
+                            10_000,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+
+                let is_latest_req = *studio.auto_continue_req_id.peek() == my_req_id;
+                if is_latest_req {
+                    studio.auto_continue_in_flight.set(None);
+                }
+
+                let Ok(resp) = result else {
+                    if is_latest_req {
+                        studio.auto_continue_play_on_ready.set(false);
+                    }
+                    return;
+                };
+                if !is_latest_req || *studio.transfer_gen.peek() != my_transfer_gen {
+                    return;
+                }
+                let should_play = *studio.auto_continue_play_on_ready.peek();
+                studio.auto_continue_play_on_ready.set(false);
+
+                if !resp.ok || resp.tracks.is_empty() {
+                    return;
+                }
+                let cur_state = studio.player_state.peek().clone();
+                if !*studio.auto_continue.peek()
+                    || cur_state.offline_only
+                    || cur_state.repeat != RepeatMode::Off
+                {
+                    return;
+                }
+
+                let new_tracks: Vec<PlayerTrack> = resp
+                    .tracks
+                    .into_iter()
+                    .map(|qt| {
+                        let mut pt = playback_queue_track_to_player_track(qt);
+                        studio.normalize_pending_discovery_track(&mut pt);
+                        studio.apply_curation_overrides(&mut pt);
+                        pt
+                    })
+                    .collect();
+
+                let appended =
+                    append_auto_continue_tracks(&mut studio.player_state.write(), new_tracks);
+                if appended == 0 {
+                    return;
+                }
+
+                let next_gen = studio.transfer_gen.peek().wrapping_add(1);
+                studio.transfer_gen.set(next_gen);
+                studio.save_local_session_now(auth);
+                studio.schedule_server_session_sync(auth, None, false);
+
+                if should_play && studio.player_state.peek().status == PlaybackStatus::Paused {
+                    if let Some(dispatcher) = *studio.player_dispatcher.read() {
+                        dispatcher.call(PlayerCommand::TrackEnded);
+                    }
+                }
+            });
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = (auth, play_on_ready);
         }
     }
 
@@ -3185,19 +3429,53 @@ impl WebStudioContext {
     }
 
     pub fn start_radio(&mut self, auth: Auth, player: PlayerContext, track: PlayerTrack) {
-        if player.offline_only() {
-            self.show_toast("Offline Only mode is active: Seed Radio requires a network connection.");
-            return;
-        }
-        let mut studio = *self;
         let req = SeedRadioRequest {
             seed_song_id: (!track.id.is_empty()).then(|| track.id.clone()),
             seed_artist: Some(track.artist.clone()),
             seed_track: Some(track.title.clone()),
             seed_artist_mbid: None,
+            seed_type: Some(SeedRadioType::Track),
+            seed_id: (!track.id.is_empty()).then(|| track.id.clone()),
             limit: Some(25),
+            ..Default::default()
         };
-        studio.show_toast(format!("Building radio from {}…", track.artist));
+        self.execute_seed_radio(auth, player, req, track.artist);
+    }
+
+    pub fn start_entity_radio(
+        &mut self,
+        seed_type: SeedRadioType,
+        seed_id: String,
+        seed_label: String,
+        player: PlayerContext,
+    ) {
+        let seed_artist = match seed_type {
+            SeedRadioType::Artist => Some(seed_label.clone()),
+            _ => None,
+        };
+        let req = SeedRadioRequest {
+            seed_type: Some(seed_type),
+            seed_id: (!seed_id.trim().is_empty()).then_some(seed_id),
+            seed_artist,
+            limit: Some(25),
+            ..Default::default()
+        };
+        self.execute_seed_radio(self.auth, player, req, seed_label);
+    }
+
+    fn execute_seed_radio(
+        &mut self,
+        auth: Auth,
+        player: PlayerContext,
+        req: SeedRadioRequest,
+        seed_display: String,
+    ) {
+        if player.offline_only() {
+            self.show_toast("Offline Only mode is active: Seed Radio requires a network connection.");
+            return;
+        }
+        let mut studio = *self;
+        studio.show_toast(format!("Building radio from {seed_display}…"));
         spawn(async move {
             match auth.call(api::start_seed_radio(req)).await {
                 Ok(res) => {
@@ -4285,6 +4563,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
     // queue vanish across a page reload. Reject and clear any session owned by a different user.
     let initial_hydrated = use_hook(|| {
         let prefs = load_web_prefs();
+        let initial_auto_continue = prefs.as_ref().map_or(true, |p| p.auto_continue);
         let current_uid = auth.peek_user_id();
         let session = match load_web_session() {
             Some(sess) if persisted_session_matches_user(&sess, current_uid.as_deref()) => {
@@ -4300,11 +4579,16 @@ pub fn WebStudioProvider(children: Element) -> Element {
             .as_ref()
             .map_or(0, PersistedWebSession::effective_updated_at);
         let hydrated = hydrate_initial_player_state(prefs, session, current_uid.as_deref());
-        Rc::new(std::cell::RefCell::new(Some((hydrated, local_updated_at))))
+        Rc::new(std::cell::RefCell::new(Some((
+            hydrated,
+            local_updated_at,
+            initial_auto_continue,
+        ))))
     });
     let mut init_taken = initial_hydrated.borrow_mut().take();
     #[cfg(feature = "web")]
     let local_session_updated_at = init_taken.as_ref().map(|b| b.1).unwrap_or(0);
+    let initial_auto_continue = init_taken.as_ref().map(|b| b.2).unwrap_or(true);
     let mut player_state = use_signal(|| {
         init_taken
             .as_mut()
@@ -4415,6 +4699,11 @@ pub fn WebStudioProvider(children: Element) -> Element {
     let min_session_updated_at = use_signal(|| 0i64);
     let startup_user_interacted = use_signal(|| false);
     let suppress_next_quick_skip = use_signal(|| false);
+    let auto_continue = use_signal(|| initial_auto_continue);
+    let auto_continue_in_flight = use_signal(|| None::<String>);
+    let auto_continue_req_id = use_signal(|| 0u64);
+    let auto_continue_play_on_ready = use_signal(|| false);
+    let player_dispatcher = use_hook(|| CopyValue::new(None::<Callback<PlayerCommand>>));
 
     #[allow(unused_mut)]
     let mut auto_download_signal = use_signal(|| None::<shared::download::AutoDownloadEvent>);
@@ -4505,6 +4794,12 @@ pub fn WebStudioProvider(children: Element) -> Element {
         min_session_updated_at,
         startup_user_interacted,
         suppress_next_quick_skip,
+        auth,
+        auto_continue,
+        auto_continue_in_flight,
+        auto_continue_req_id,
+        auto_continue_play_on_ready,
+        player_dispatcher,
     });
 
     // Browser HTML5 <audio> engine
@@ -5438,7 +5733,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     | PlayerCommand::CycleRepeat
                     | PlayerCommand::SetOfflineOnly(_)
             ) {
-                save_web_prefs(&next_state);
+                save_web_prefs(&next_state, *studio_cmd.auto_continue.peek());
             }
 
             // If the user toggles play/pause on the restored track before bootstrap returns
@@ -5697,8 +5992,54 @@ pub fn WebStudioProvider(children: Element) -> Element {
             {
                 studio_cmd.push_jam_host_state_sync_signals(player_state, position_secs);
             }
+
+            let ended_at_queue_tail = matches!(cmd, PlayerCommand::TrackEnded)
+                && next_state.status == PlaybackStatus::Paused
+                && next_state.repeat == RepeatMode::Off
+                && !next_state.queue.is_empty();
+            if ended_at_queue_tail {
+                studio_cmd.maybe_auto_continue(auth, true);
+            } else {
+                if matches!(
+                    cmd,
+                    PlayerCommand::PlayTrack(_)
+                        | PlayerCommand::PlayQueue { .. }
+                        | PlayerCommand::LoadQueue { .. }
+                        | PlayerCommand::ClearQueue
+                        | PlayerCommand::TogglePlayPause
+                        | PlayerCommand::Next
+                        | PlayerCommand::Previous
+                        | PlayerCommand::Seek(_)
+                ) {
+                    studio_cmd.auto_continue_play_on_ready.set(false);
+                }
+                let should_check_auto_continue = matches!(
+                    cmd,
+                    PlayerCommand::PlayTrack(_)
+                        | PlayerCommand::PlayQueue { .. }
+                        | PlayerCommand::LoadQueue { .. }
+                        | PlayerCommand::Next
+                        | PlayerCommand::Previous
+                        | PlayerCommand::TrackEnded
+                        | PlayerCommand::RemoveFromQueue(_)
+                        | PlayerCommand::RemoveTrackFromQueue(_)
+                        | PlayerCommand::CycleRepeat
+                        | PlayerCommand::SetOfflineOnly(false)
+                ) || (matches!(cmd, PlayerCommand::TogglePlayPause)
+                    && next_state.status.is_active());
+                if should_check_auto_continue {
+                    studio_cmd.maybe_auto_continue(auth, false);
+                }
+            }
         }
     });
+
+    {
+        let mut studio_for_disp = studio;
+        use_hook(move || {
+            studio_for_disp.player_dispatcher.set(Some(dispatcher));
+        });
+    }
 
     // Attach `ended` listener with explicit Drop guard and active Dioxus Runtime scope.
     #[cfg(feature = "web")]
@@ -7464,9 +7805,12 @@ mod tests {
             shuffle: false,
             repeat: "ALL".into(),
             offline_only: false,
+            auto_continue: false,
         };
         assert_eq!(negative.sanitized_volume(), 0.0);
         assert_eq!(negative.repeat_mode(), RepeatMode::All);
+        assert!(!negative.auto_continue);
+        assert!(edge.auto_continue);
 
         let nan_vol = PersistedWebPrefs {
             volume: f32::NAN,
@@ -8035,5 +8379,69 @@ mod tests {
         assert_eq!(ids, vec!["t0", "t1", "t3", "t5", "t6"]);
         assert_eq!(st.queue_index, Some(1));
         assert_eq!(st.current_track.as_ref().map(|t| t.id.as_str()), Some("t1"));
+    }
+
+    #[test]
+    fn build_continue_queue_request_respects_preconditions_and_slices_recent_ids() {
+        let mk = |id: &str| PlayerTrack {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: "Artist".into(),
+            duration_secs: Some(180),
+            ..Default::default()
+        };
+        let mut st = PlayerState::default();
+        let tracks: Vec<PlayerTrack> = (0..13).map(|i| mk(&format!("s{i}"))).collect();
+        st.hydrate_restored_session(tracks, 10, PlaybackStatus::Playing);
+
+        // Remaining = 2 -> should not trigger when allow_any_remaining is false
+        assert!(build_continue_queue_request(&st, true, false).is_none());
+
+        // Advance to penultimate track (index 11, remaining = 1)
+        st.queue_index = Some(11);
+        assert!(build_continue_queue_request(&st, false, false).is_none());
+
+        st.repeat = RepeatMode::One;
+        assert!(build_continue_queue_request(&st, true, false).is_none());
+        st.repeat = RepeatMode::All;
+        assert!(build_continue_queue_request(&st, true, false).is_none());
+        st.repeat = RepeatMode::Off;
+
+        st.offline_only = true;
+        assert!(build_continue_queue_request(&st, true, false).is_none());
+        st.offline_only = false;
+
+        let (tail_key, req) = build_continue_queue_request(&st, true, false).unwrap();
+        assert_eq!(tail_key, "13:s12");
+        assert_eq!(req.limit, Some(12));
+        // Last up to 10 track IDs up to and including index 11: s2..=s11
+        assert_eq!(
+            req.recent_song_ids,
+            vec!["s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"]
+        );
+        // All 13 IDs in queue excluded
+        assert_eq!(req.exclude_song_ids.as_ref().map(|v| v.len()), Some(13));
+    }
+
+    #[test]
+    fn append_auto_continue_tracks_deduplicates_and_preserves_order() {
+        let mk = |id: &str| PlayerTrack {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: "Artist".into(),
+            duration_secs: Some(180),
+            ..Default::default()
+        };
+        let mut st = PlayerState::default();
+        st.hydrate_restored_session(vec![mk("s1"), mk("s2")], 1, PlaybackStatus::Paused);
+
+        let appended = append_auto_continue_tracks(
+            &mut st,
+            vec![mk("s2"), mk("s3"), mk(""), mk("s4"), mk("s3")],
+        );
+        assert_eq!(appended, 2);
+        let ids: Vec<&str> = st.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s2", "s3", "s4"]);
+        assert_eq!(st.queue_index, Some(1));
     }
 }

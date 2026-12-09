@@ -10,6 +10,7 @@ import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.Player
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -79,6 +80,7 @@ import org.soulbeet.app.data.PendingDropUndoController
 import org.soulbeet.app.data.PersistedAppConfig
 import org.soulbeet.app.data.PlaybackFeedbackSignal
 import org.soulbeet.app.data.PlaybackQueueTrackDto
+import org.soulbeet.app.data.SeedRadioResponseUi
 import org.soulbeet.app.data.SeedRadioTrackUi
 import org.soulbeet.app.data.ShareController
 import org.soulbeet.app.data.SoulbeetApiClient
@@ -391,6 +393,7 @@ data class AppUiState(
     val livePositionMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = 0,
+    val autoContinueEnabled: Boolean = true,
     val currentTrackDetails: FfiTrack? = null,
     val currentDiscoveryInfo: FfiDiscoveryTrack? = null,
     val queueTracks: List<FfiTrack> = emptyList(),
@@ -629,9 +632,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         (application as? SoulbeetApplication)?.preferencesStore ?: AppPreferencesStore(appContext)
     private val apiClient = SoulbeetApiClient()
     private val mediaBridge = MediaControllerBridge(appContext)
+    private val playbackPrefs = appContext.getSharedPreferences(PLAYBACK_PREFS_NAME, Context.MODE_PRIVATE)
     val artAuthority: String = CoverArtContentProvider.authorityFor(appContext)
 
-    private val _uiState = MutableStateFlow(AppUiState())
+    private val _uiState = MutableStateFlow(
+        AppUiState(
+            autoContinueEnabled = playbackPrefs.getBoolean(KEY_AUTO_CONTINUE_ENABLED, true),
+        ),
+    )
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     private val hiddenTriageIds = MutableStateFlow<Set<String>>(emptySet())
@@ -691,6 +699,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var eventListenerAttachedCore: WeakReference<CoreClient>? = null
     private var radioPrefetchJob: Job? = null
     private val radioGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var autoContinueJob: Job? = null
+    private var lastAutoContinueKey: String? = null
     private var jamWebSocket: WebSocket? = null
     private var jamPingJob: Job? = null
     private var jamReconnectJob: Job? = null
@@ -775,6 +785,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val prev = _uiState.value.playback
                 val trackChanged = pb.currentTrackId != prev.currentTrackId
                 val queueChanged = pb.queueTrackIds != prev.queueTrackIds
+                val indexChanged = pb.currentIndex != prev.currentIndex
+                val playSeqChanged = pb.trackPlaySeq != prev.trackPlaySeq
                 val playStateChanged = pb.isPlaying != prev.isPlaying
                 val errorChanged = !pb.lastError.isNullOrBlank() && pb.lastError != prev.lastError
 
@@ -799,6 +811,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (trackChanged || queueChanged) {
                     loadActiveTrackDetails(pb.currentTrackId, pb.queueTrackIds, clearLyrics = trackChanged)
+                }
+                if (trackChanged || queueChanged || indexChanged || playSeqChanged) {
+                    maybeAutoContinueQueue()
                 }
                 if (trackChanged || playStateChanged) {
                     pushConnectPlaybackSnapshot(pb)
@@ -826,6 +841,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             mediaBridge.repeatMode.collectLatest { rm ->
                 _uiState.update { it.copy(repeatMode = rm) }
+                if (rm == Player.REPEAT_MODE_OFF) {
+                    maybeAutoContinueQueue()
+                }
+            }
+        }
+        viewModelScope.launch {
+            mediaBridge.isConnected.collectLatest { connected ->
+                if (connected) {
+                    maybeAutoContinueQueue()
+                }
             }
         }
         viewModelScope.launch {
@@ -2101,6 +2126,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun toggleShuffle() = mediaBridge.toggleShuffle()
     fun cycleRepeatMode() = mediaBridge.cycleRepeatMode()
+    fun setAutoContinueEnabled(enabled: Boolean) {
+        playbackPrefs.edit().putBoolean(KEY_AUTO_CONTINUE_ENABLED, enabled).apply()
+        _uiState.update { it.copy(autoContinueEnabled = enabled) }
+        if (enabled) {
+            lastAutoContinueKey = null
+            maybeAutoContinueQueue()
+        } else {
+            autoContinueJob?.cancel()
+            autoContinueJob = null
+        }
+    }
+
+    fun toggleAutoContinue() {
+        setAutoContinueEnabled(!_uiState.value.autoContinueEnabled)
+    }
+
+    private fun maybeAutoContinueQueue() {
+        val state = _uiState.value
+        if (!state.autoContinueEnabled) return
+        val cfg = state.config
+        if (cfg.offlineOnly || !cfg.isConfigured) return
+        if (state.repeatMode != Player.REPEAT_MODE_OFF) return
+        if (state.jamRoom != null) return
+
+        val queueIds = mediaBridge.getQueueTrackIds()
+            .ifEmpty { state.playback.queueTrackIds }
+            .filter { it.isNotBlank() }
+        if (queueIds.isEmpty()) return
+
+        val rawIdx = if (mediaBridge.mediaItemCount > 0) {
+            mediaBridge.currentMediaItemIndex
+        } else {
+            state.playback.currentIndex
+        }
+        val curIndex = rawIdx.coerceIn(0, queueIds.lastIndex)
+        val remainingAfterCurrent = queueIds.size - 1 - curIndex
+        if (remainingAfterCurrent > 1) {
+            lastAutoContinueKey = null
+            return
+        }
+
+        val triggerKey = "${queueIds[curIndex]}:$curIndex:${queueIds.size}"
+        if (autoContinueJob?.isActive == true || triggerKey == lastAutoContinueKey) return
+        lastAutoContinueKey = triggerKey
+
+        val recentSongIds = queueIds.subList(0, curIndex + 1).takeLast(10)
+        val excludeSongIds = queueIds.distinct()
+        val fallbackSourceLabel = state.playback.sourceLabel?.takeIf { it.isNotBlank() }
+
+        autoContinueJob = viewModelScope.launch {
+            val result = apiClient.continueQueue(
+                config = cfg,
+                recentSongIds = recentSongIds,
+                excludeSongIds = excludeSongIds,
+                limit = AUTO_CONTINUE_LIMIT,
+            )
+            val response = result.getOrNull() ?: return@launch
+            if (!response.ok || response.tracks.isEmpty()) return@launch
+
+            val latest = _uiState.value
+            if (!latest.autoContinueEnabled ||
+                latest.config.offlineOnly ||
+                !latest.config.isConfigured ||
+                latest.repeatMode != Player.REPEAT_MODE_OFF ||
+                latest.jamRoom != null
+            ) {
+                return@launch
+            }
+
+            val core = SoulbeetCoreProvider.getOrNull()
+            val ids = response.tracks.map { it.id }.filter { it.isNotBlank() }
+            val localById = if (core != null && ids.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    runCatching { core.getTracksByIds(ids) }
+                        .getOrDefault(emptyList())
+                        .associateBy { it.id }
+                }
+            } else {
+                emptyMap()
+            }
+            val resolvedTracks = response.tracks.map { dto ->
+                localById[dto.id] ?: dto.toFfiTrack()
+            }
+            val effectiveSourceLabel = fallbackSourceLabel
+                ?: response.seedSummary.takeIf { it.isNotBlank() }
+                ?: "Auto-Continue Radio"
+
+            withContext(Dispatchers.Main.immediate) {
+                val appended = mediaBridge.appendTracksToQueue(
+                    tracks = resolvedTracks,
+                    offlineIds = _uiState.value.offlineTrackIds,
+                    sourceLabel = effectiveSourceLabel,
+                )
+                if (appended > 0) {
+                    lastAutoContinueKey = null
+                }
+            }
+        }
+    }
     fun startTrackRadio() {
         val state = _uiState.value
         val activeTrack = state.currentTrackDetails
@@ -2144,6 +2268,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Starts Hybrid Radio seeded from a library entity (`album`, `artist`, `playlist`, or `track`).
+     */
+    fun startEntityRadio(seedType: String, seedId: String, label: String) {
+        val normalizedType = seedType.trim().lowercase(java.util.Locale.ROOT)
+        val normalizedId = seedId.trim()
+        if (normalizedType.isBlank() || normalizedId.isBlank()) return
+
+        radioPrefetchJob?.cancel()
+        val gen = radioGen.incrementAndGet()
+        val cfg = _uiState.value.config
+        if (cfg.offlineOnly || !cfg.isConfigured) {
+            showNotice("Connect to Soulbeet to start Radio")
+            return
+        }
+
+        val cleanLabel = label.trim().ifBlank {
+            normalizedType.replaceFirstChar { it.uppercaseChar() }
+        }
+        showNotice("Building $cleanLabel Radio…")
+        viewModelScope.launch {
+            val core = SoulbeetCoreProvider.getOrNull()
+            val result = apiClient.startEntityRadio(
+                config = cfg,
+                seedType = normalizedType,
+                seedId = normalizedId,
+                label = cleanLabel,
+                limit = 20,
+            )
+            if (radioGen.get() != gen) return@launch
+
+            result.fold(
+                onSuccess = { response ->
+                    val started = launchSeedRadioResponse(
+                        gen = gen,
+                        core = core,
+                        response = response,
+                        fallbackLabel = cleanLabel,
+                        noticePrefix = "$cleanLabel Radio",
+                    )
+                    if (!started) {
+                        showNotice("No radio tracks found for $cleanLabel")
+                    }
+                },
+                onFailure = { err ->
+                    showNotice(
+                        err.localizedMessage ?: "Failed to start $cleanLabel Radio",
+                        isError = true,
+                    )
+                },
+            )
+        }
+    }
+
+    /**
      * Starts Hybrid Track Radio seeded from [track]:
      * - Offline / unconfigured: builds a local library radio queue around [track.artistName].
      * - Online: calls `POST /api/radio/start`, starts immediate zero-wait playback of `owned_tracks`,
@@ -2171,96 +2349,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 seedArtist = track.artistName.takeIf { it.isNotBlank() },
                 seedTrack = track.title.takeIf { it.isNotBlank() },
                 limit = 25,
+                seedType = if (track.id.isNotBlank()) "track" else null,
+                seedId = track.id.takeIf { it.isNotBlank() },
             )
             if (radioGen.get() != gen) return@launch
 
             result.fold(
                 onSuccess = { response ->
-                    val ownedIds = response.ownedTracks.map { it.songId }
-                    val localById = if (core != null && ownedIds.isNotEmpty()) {
-                        withContext(Dispatchers.IO) {
-                            runCatching { core.getTracksByIds(ownedIds) }
-                                .getOrDefault(emptyList())
-                                .associateBy { it.id }
-                        }
-                    } else {
-                        emptyMap()
-                    }
-                    val resolvedOwned = response.ownedTracks.map { seedItem ->
-                        localById[seedItem.songId] ?: seedRadioTrackToFfi(seedItem)
-                    }
-                    val sourceLabel = "${response.seedLabel.ifBlank { track.artistName }} Radio"
-                    var startedQueue = false
-
-                    if (resolvedOwned.isNotEmpty()) {
-                        playQueue(
-                            tracks = resolvedOwned,
-                            startIndex = 0,
-                            sourceLabel = sourceLabel,
-                        )
-                        startedQueue = true
-                    } else if (response.prefetchCandidates.isEmpty()) {
-                        startLocalArtistRadio(track, offlineOnly = false, offlineIds = offlineIds)
-                        return@fold
-                    }
-
-                    showNotice(
-                        "Track Radio: ${resolvedOwned.size} library + ${response.prefetchCandidates.size} discovery tracks",
+                    val started = launchSeedRadioResponse(
+                        gen = gen,
+                        core = core,
+                        response = response,
+                        fallbackLabel = track.artistName,
+                        noticePrefix = "Track Radio",
                     )
-
-                    if (response.prefetchCandidates.isNotEmpty()) {
-                        val seenIds = resolvedOwned.mapTo(HashSet()) { it.id }
-                        radioPrefetchJob = viewModelScope.launch {
-                            var interleaveOffset = 1
-                            for (candidate in response.prefetchCandidates) {
-                                if (!isActive || radioGen.get() != gen) break
-                                val liveCfg = _uiState.value.config
-                                if (liveCfg.offlineOnly || !liveCfg.isConfigured) break
-
-                                val acquiredId = acquireCandidateSongId(
-                                    cfg = liveCfg,
-                                    artist = candidate.artist,
-                                    title = candidate.track,
-                                    album = candidate.album,
-                                    mbid = candidate.mbid,
-                                ) ?: continue
-
-                                if (!isActive || radioGen.get() != gen) break
-                                if (!seenIds.add(acquiredId)) continue
-
-                                val acquiredTrack = resolveAcquiredRadioTrack(
-                                    core = SoulbeetCoreProvider.getOrNull(),
-                                    songId = acquiredId,
-                                    artist = candidate.artist,
-                                    title = candidate.track,
-                                    album = candidate.album,
-                                )
-                                if (!isActive || radioGen.get() != gen) break
-
-                                withContext(Dispatchers.Main) {
-                                    if (radioGen.get() != gen) return@withContext
-                                    if (!startedQueue) {
-                                        playQueue(
-                                            tracks = listOf(acquiredTrack),
-                                            startIndex = 0,
-                                            sourceLabel = sourceLabel,
-                                        )
-                                        startedQueue = true
-                                    } else if (_uiState.value.playback.sourceLabel == sourceLabel) {
-                                        val insertAt = (mediaBridge.currentMediaItemIndex + interleaveOffset)
-                                            .coerceAtMost(mediaBridge.mediaItemCount)
-                                        mediaBridge.insertTrackIntoQueue(
-                                            index = insertAt,
-                                            track = acquiredTrack,
-                                            isOfflineCached = _uiState.value.offlineTrackIds.contains(acquiredTrack.id),
-                                            sourceLabel = sourceLabel,
-                                        )
-                                        interleaveOffset += 2
-                                    }
-                                }
-                            }
-                            refreshLibrarySnapshot()
-                        }
+                    if (!started) {
+                        startLocalArtistRadio(track, offlineOnly = false, offlineIds = offlineIds)
                     }
                 },
                 onFailure = { err ->
@@ -2274,6 +2378,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
         }
+    }
+
+    private suspend fun launchSeedRadioResponse(
+        gen: Long,
+        core: CoreClient?,
+        response: SeedRadioResponseUi,
+        fallbackLabel: String,
+        noticePrefix: String,
+    ): Boolean {
+        val ownedIds = response.ownedTracks.map { it.songId }
+        val localById = if (core != null && ownedIds.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                runCatching { core.getTracksByIds(ownedIds) }
+                    .getOrDefault(emptyList())
+                    .associateBy { it.id }
+            }
+        } else {
+            emptyMap()
+        }
+        val resolvedOwned = response.ownedTracks.map { seedItem ->
+            localById[seedItem.songId] ?: seedRadioTrackToFfi(seedItem)
+        }
+        if (resolvedOwned.isEmpty() && response.prefetchCandidates.isEmpty()) {
+            return false
+        }
+
+        val labelBase = response.seedLabel.ifBlank { fallbackLabel }.ifBlank { "Seed" }
+        val sourceLabel = if (labelBase.endsWith("Radio", ignoreCase = true)) {
+            labelBase
+        } else {
+            "$labelBase Radio"
+        }
+        var startedQueue = false
+
+        if (resolvedOwned.isNotEmpty()) {
+            playQueue(
+                tracks = resolvedOwned,
+                startIndex = 0,
+                sourceLabel = sourceLabel,
+            )
+            startedQueue = true
+        }
+
+        showNotice(
+            "$noticePrefix: ${resolvedOwned.size} library + ${response.prefetchCandidates.size} discovery tracks",
+        )
+
+        if (response.prefetchCandidates.isNotEmpty()) {
+            val seenIds = resolvedOwned.mapTo(HashSet()) { it.id }
+            radioPrefetchJob = viewModelScope.launch {
+                var interleaveOffset = 1
+                for (candidate in response.prefetchCandidates) {
+                    if (!isActive || radioGen.get() != gen) break
+                    val liveCfg = _uiState.value.config
+                    if (liveCfg.offlineOnly || !liveCfg.isConfigured) break
+
+                    val acquiredId = acquireCandidateSongId(
+                        cfg = liveCfg,
+                        artist = candidate.artist,
+                        title = candidate.track,
+                        album = candidate.album,
+                        mbid = candidate.mbid,
+                    ) ?: continue
+
+                    if (!isActive || radioGen.get() != gen) break
+                    if (!seenIds.add(acquiredId)) continue
+
+                    val acquiredTrack = resolveAcquiredRadioTrack(
+                        core = SoulbeetCoreProvider.getOrNull(),
+                        songId = acquiredId,
+                        artist = candidate.artist,
+                        title = candidate.track,
+                        album = candidate.album,
+                    )
+                    if (!isActive || radioGen.get() != gen) break
+
+                    withContext(Dispatchers.Main) {
+                        if (radioGen.get() != gen) return@withContext
+                        if (!startedQueue) {
+                            playQueue(
+                                tracks = listOf(acquiredTrack),
+                                startIndex = 0,
+                                sourceLabel = sourceLabel,
+                            )
+                            startedQueue = true
+                        } else if (_uiState.value.playback.sourceLabel == sourceLabel) {
+                            val insertAt = (mediaBridge.currentMediaItemIndex + interleaveOffset)
+                                .coerceAtMost(mediaBridge.mediaItemCount)
+                            mediaBridge.insertTrackIntoQueue(
+                                index = insertAt,
+                                track = acquiredTrack,
+                                isOfflineCached = _uiState.value.offlineTrackIds.contains(acquiredTrack.id),
+                                sourceLabel = sourceLabel,
+                            )
+                            interleaveOffset += 2
+                        }
+                    }
+                }
+                refreshLibrarySnapshot()
+            }
+        }
+        return true
     }
 
     private suspend fun startLocalArtistRadio(
@@ -7454,6 +7660,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val UPDATE_CHECK_STALE_MS = 15L * 60L * 1000L
         private const val SERVER_SESSION_PUSH_DEBOUNCE_MS = 1_500L
         private const val SERVER_SESSION_FETCH_COOLDOWN_MS = 8_000L
+        private const val PLAYBACK_PREFS_NAME = "soulbeet_playback_prefs"
+        private const val KEY_AUTO_CONTINUE_ENABLED = "auto_continue_enabled"
+        private const val AUTO_CONTINUE_LIMIT = 12
         internal const val STALE_ACQUIRE_SYNC_THRESHOLD_MS = 25_000L
         internal const val STALE_ACQUIRE_CLEAR_THRESHOLD_MS = 60_000L
         internal const val STALE_ACQUIRE_SYNC_COOLDOWN_MS = 10_000L

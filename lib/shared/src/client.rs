@@ -556,3 +556,24 @@ pub struct RecordPlayHistoryResponse {
     pub ok: bool,
     pub entry: PlayHistoryEntry,
 }
+
+// --- Auto-Continue Queue ---
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinueQueueRequest {
+    #[serde(default)]
+    pub recent_song_ids: Vec<String>,
+    #[serde(default)]
+    pub exclude_song_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinueQueueResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub tracks: Vec<PlaybackQueueTrack>,
+    #[serde(default)]
+    pub seed_summary: String,
+}
