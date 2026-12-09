@@ -1,10 +1,26 @@
 package org.soulbeet.media
 
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.soulbeet.core.FfiAudioQualityProfile
+
+/**
+ * Snapshot emitted when the local playback session is persisted by [SoulbeetMediaLibraryService],
+ * allowing `:app` to push debounced cross-device session updates without echoing restores.
+ */
+data class PersistedSessionSyncPayload(
+    val queue: List<PersistedTrackMetadata>,
+    val currentIndex: Int,
+    val positionMs: Long,
+    val isPlaying: Boolean,
+    val sourceLabel: String?,
+    val updatedAtMs: Long,
+)
 
 /**
  * Shared immutable UI & session playback snapshot consumed by both [SoulbeetMediaLibraryService]
@@ -31,6 +47,8 @@ data class MediaPlaybackUiState(
     val librarySecondaryAction: LibrarySecondaryAction = LibrarySecondaryAction.DISLIKE_SKIP,
     val audioQualityProfile: FfiAudioQualityProfile = FfiAudioQualityProfile.CellularOpus160,
     val lastError: String? = null,
+    val trackPlaySeq: Long = 0L,
+    val sessionUpdatedAtMs: Long = 0L,
 ) {
     fun toTrackActionContext(): TrackActionContext? {
         val id = currentTrackId?.takeIf { it.isNotBlank() } ?: return null
@@ -51,6 +69,9 @@ class SoulbeetMediaRepository {
 
     private val _playbackState = MutableStateFlow(MediaPlaybackUiState())
     val playbackState: StateFlow<MediaPlaybackUiState> = _playbackState.asStateFlow()
+
+    private val _sessionPersistEvents = MutableSharedFlow<PersistedSessionSyncPayload>(extraBufferCapacity = 16)
+    val sessionPersistEvents: SharedFlow<PersistedSessionSyncPayload> = _sessionPersistEvents.asSharedFlow()
 
     @Volatile
     private var soulbeetAuthHeaders: Map<String, String> = emptyMap()
@@ -75,8 +96,12 @@ class SoulbeetMediaRepository {
         userRating: Int,
         isOfflineCached: Boolean,
         sourceLabel: String?,
+        positionMs: Long? = null,
+        incrementPlaySeq: Boolean = true,
     ) {
         _playbackState.update { prev ->
+            val nextPos = positionMs?.coerceAtLeast(0L)
+                ?: if (prev.currentTrackId == trackId) prev.positionMs else 0L
             prev.copy(
                 currentTrackId = trackId,
                 title = title,
@@ -84,7 +109,7 @@ class SoulbeetMediaRepository {
                 album = album,
                 coverArtId = coverArtId,
                 durationMs = durationMs.coerceAtLeast(0L),
-                positionMs = if (prev.currentTrackId == trackId) prev.positionMs else 0L,
+                positionMs = nextPos,
                 queueTrackIds = queueTrackIds,
                 currentIndex = currentIndex.coerceAtLeast(0),
                 isPendingDiscovery = isPendingDiscovery,
@@ -93,8 +118,18 @@ class SoulbeetMediaRepository {
                 isOfflineCached = isOfflineCached,
                 sourceLabel = sourceLabel ?: prev.sourceLabel,
                 lastError = null,
+                trackPlaySeq = if (incrementPlaySeq) prev.trackPlaySeq + 1L else prev.trackPlaySeq,
             )
         }
+    }
+
+    fun notifySessionPersisted(payload: PersistedSessionSyncPayload) {
+        _playbackState.update { it.copy(sessionUpdatedAtMs = payload.updatedAtMs) }
+        _sessionPersistEvents.tryEmit(payload)
+    }
+
+    fun setSessionUpdatedAtMs(updatedAtMs: Long) {
+        _playbackState.update { it.copy(sessionUpdatedAtMs = updatedAtMs) }
     }
 
     fun updatePlaybackStatus(

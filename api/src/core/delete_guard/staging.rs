@@ -28,6 +28,8 @@ pub(crate) enum StagedOutcome {
     Removed,
     /// It stayed pending past its profile's lifetime.
     Expired,
+    /// The user disabled seasonal mixes, clearing active seasonal packs without blacklisting.
+    SeasonalDisabled,
 }
 
 impl StagedOutcome {
@@ -35,6 +37,7 @@ impl StagedOutcome {
         match self {
             StagedOutcome::Removed => "removed",
             StagedOutcome::Expired => "expired",
+            StagedOutcome::SeasonalDisabled => "removed",
         }
     }
 }

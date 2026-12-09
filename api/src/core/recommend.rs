@@ -39,6 +39,7 @@ use crate::models::discovery_candidate::DiscoveryCandidateRow;
 use crate::models::discovery_playlist::DiscoveryTrackRow;
 use crate::models::engine_report::EngineReportRow;
 use crate::models::knowledge_cache::SqliteKnowledgeCache;
+use crate::models::playback::NegativeFeedbackPenalties;
 use crate::models::user::User;
 use crate::models::user_settings::UserSettings;
 
@@ -328,6 +329,9 @@ pub(crate) async fn generate_in(
     let rejected_keys = DiscoveryRejectionRow::keys_for_user_in(db, &user_id)
         .await
         .map_err(|e| database_failure(Stage::Input, e))?;
+    let penalties = NegativeFeedbackPenalties::load_in(db, &user_id)
+        .await
+        .map_err(|e| database_failure(Stage::Input, e))?;
 
     let RunSources {
         histories,
@@ -357,11 +361,8 @@ pub(crate) async fn generate_in(
             CANDIDATES_PER_PROFILE,
         )
         .await;
-        if !rejected_keys.is_empty() {
-            candidates
-                .retain(|c| !rejected_keys.contains(&CandidateSet::key(&c.artist, &c.track)));
-            report.final_count = candidates.len();
-        }
+        apply_negative_feedback_to_candidates(&mut candidates, &rejected_keys, &penalties);
+        report.final_count = candidates.len();
         // The setup's errors first, so a refused token is the message its source shows.
         let mut all = errors.clone();
         all.extend(report.source_errors.into());
@@ -377,6 +378,27 @@ pub(crate) async fn generate_in(
         return Err(no_seeds(build.errors.into_vec()));
     }
     Ok(total)
+}
+
+/// Filters rejected tracks and suppressed artists (`>= 1.5` negative weight), applies
+/// multiplicative artist and genre penalties to remaining candidates, and re-ranks by score.
+pub(crate) fn apply_negative_feedback_to_candidates(
+    candidates: &mut Vec<Candidate>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
+) {
+    if !rejected_keys.is_empty() || !penalties.is_empty() {
+        candidates.retain(|c| {
+            !rejected_keys.contains(&CandidateSet::key(&c.artist, &c.track))
+                && !penalties.is_artist_suppressed(&c.artist)
+        });
+    }
+    if !penalties.is_empty() {
+        for c in candidates.iter_mut() {
+            c.score *= penalties.score_multiplier(&c.artist, c.primary_genre.as_deref());
+        }
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
 }
 
 /// What a run reads: the user's histories, the generators their settings turn on, and the
@@ -1799,5 +1821,98 @@ mod tests {
         let lb_listens = lb_history.listens(10).await.unwrap();
         let lb_titles: Vec<&str> = lb_listens.iter().map(|l| l.track.as_str()).collect();
         assert_eq!(lb_titles, ["Reclaimed Song", "Kept Again"]);
+    }
+
+    #[tokio::test]
+    async fn negative_feedback_penalties_suppress_artists_and_downweight_genres_over_last_90_days() {
+        use crate::models::playback::PlaybackFeedbackRow;
+        use shared::client::FeedbackSignal;
+
+        let db = test_db::migrated().await;
+        crate::core::folder_of(&db, "alice").await;
+
+        // "Suppressed Act" accumulates 1.0 + 0.8 = 1.8 (>= 1.5) -> excluded.
+        PlaybackFeedbackRow::record_in(
+            &db,
+            "alice",
+            None,
+            "Suppressed Act",
+            "Track One",
+            Some("Techno"),
+            FeedbackSignal::Drop,
+        )
+        .await
+        .unwrap();
+        PlaybackFeedbackRow::record_in(
+            &db,
+            "alice",
+            None,
+            "Suppressed Act",
+            "Track Two",
+            Some("Techno"),
+            FeedbackSignal::LowRating,
+        )
+        .await
+        .unwrap();
+
+        // "Mild Act" has 1 quick_skip (0.4 < 1.5) -> penalized, not excluded.
+        PlaybackFeedbackRow::record_in(
+            &db,
+            "alice",
+            None,
+            "Mild Act",
+            "Skipped Track",
+            Some("Synthwave"),
+            FeedbackSignal::QuickSkip,
+        )
+        .await
+        .unwrap();
+
+        // "Expired Act" had heavy feedback 120 days ago -> outside 90-day window -> ignored.
+        sqlx::query(
+            "INSERT INTO playback_feedback \
+                (user_id, artist_key, track_key, genre, signal, weight, created_at) \
+             VALUES ('alice', 'expired act', 'old track', 'jazz', 'drop', 3.0, datetime('now', '-120 days'))",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let penalties = NegativeFeedbackPenalties::load_in(&db, "alice")
+            .await
+            .unwrap();
+        assert!(penalties.is_artist_suppressed("Suppressed Act"));
+        assert!(!penalties.is_artist_suppressed("Mild Act"));
+        assert!(!penalties.is_artist_suppressed("Expired Act"));
+        assert_eq!(penalties.artist_weight("Expired Act"), 0.0);
+
+        let make_cand = |artist: &str, track: &str, genre: &str, score: f64| Candidate {
+            artist: artist.into(),
+            track: track.into(),
+            album: None,
+            mbid: None,
+            score,
+            signals: vec![],
+            source: "test".into(),
+            artist_listener_count: None,
+            primary_genre: Some(genre.into()),
+            release_year: None,
+            artist_mbid: None,
+            reason: None,
+            culture_bucket: None,
+        };
+
+        let mut candidates = vec![
+            make_cand("Suppressed Act", "Track Three", "Techno", 1.0),
+            make_cand("Mild Act", "Other Track", "Ambient", 0.90),
+            make_cand("Genre Hit Act", "Pulse", "Techno", 0.88),
+            make_cand("Fresh Act", "Sunlight", "Ambient", 0.85),
+        ];
+
+        apply_negative_feedback_to_candidates(&mut candidates, &HashSet::new(), &penalties);
+        let artists: Vec<&str> = candidates.iter().map(|c| c.artist.as_str()).collect();
+        assert!(!artists.contains(&"Suppressed Act"));
+        // Fresh Act (0.85, unpenalized) outranks Mild Act (0.90 * artist_penalty) and Genre Hit Act (0.88 * genre_penalty).
+        assert_eq!(artists[0], "Fresh Act");
     }
 }

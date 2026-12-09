@@ -1,5 +1,7 @@
 package org.soulbeet.media
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -126,5 +128,62 @@ class PlaybackResumptionTest {
         assertEquals(0uL, saved.positionMs)
         assertEquals(listOf("a", "b"), saved.queueTrackIds)
         assertEquals("Starred", saved.sourceLabel)
+    }
+
+    @Test
+    fun restoreSessionHydratesFromFallbackMetadataWhenTracksMissingFromSqlite() = runTest {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val core = FakeCoreClient()
+        PlaybackSessionStore.clearSession(core, context)
+
+        val meta1 = PersistedTrackMetadata(
+            id = "remote-1",
+            title = "Remote Track 1",
+            artist = "Remote Artist A",
+            album = "Remote LP",
+            albumId = "al-r1",
+            coverArtId = "cov-r1",
+            durationSecs = 195L,
+            genre = "Synthwave",
+            userRating = 4,
+            starred = true,
+        )
+        val meta2 = PersistedTrackMetadata(
+            id = "remote-2",
+            title = "Remote Track 2",
+            artist = "Remote Artist B",
+            album = "Remote LP 2",
+            durationSecs = 220L,
+        )
+
+        PlaybackSessionStore.saveSession(
+            core = core,
+            queueTrackIds = listOf("remote-1", "remote-2"),
+            currentIndex = 1,
+            positionMs = 64_000L,
+            isPlaying = false,
+            sourceLabel = "Desktop Queue",
+            nowUnixMs = 1_733_764_754_123L,
+            context = context,
+            fallbackTracks = listOf(meta1, meta2),
+        )
+
+        val restored = PlaybackSessionStore.restoreSession(
+            core = core,
+            artAuthority = authority,
+            context = context,
+        )
+
+        assertNotNull(restored)
+        assertEquals(listOf("remote-1", "remote-2"), restored!!.items.map { it.mediaId })
+        assertEquals(1, restored.startIndex)
+        assertEquals(64_000L, restored.startPositionMs)
+        assertEquals("Desktop Queue", restored.sourceLabel)
+        assertEquals(1_733_764_754_123L, restored.updatedAtMs)
+        assertEquals("Remote Track 2", restored.items[1].mediaMetadata.title?.toString())
+        assertEquals("Remote Artist B", restored.items[1].mediaMetadata.artist?.toString())
+
+        PlaybackSessionStore.clearSession(core, context)
+        assertNull(PlaybackSessionStore.restoreSession(core, authority, context = context))
     }
 }

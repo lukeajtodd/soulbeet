@@ -531,7 +531,7 @@ fn DesktopShell() -> Element {
                                 duration_ms: 5000,
                                 key_id: Some(key_id.clone()),
                                 on_undo: move |_| studio.undo_active_drop(),
-                                on_dismiss: move |_| studio.expire_active_drop(key_id.clone()),
+                                on_dismiss: move |_| studio.expire_active_drop(key_id.clone(), player),
                             }
                         }
                     }

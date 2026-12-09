@@ -536,6 +536,15 @@ pub(crate) async fn overview_in(
             .map_err(|e| database_failure(Stage::Input, e))?,
         None => vec![],
     };
+    if !settings.discovery_seasonal_enabled {
+        pending.retain(|t| {
+            t.pack_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        });
+    }
     let lifetimes = settings.parse_lifetime_days();
     let seasonal = SeasonalExpiryLookup::load_for_tracks_in(db, &ctx.user_id, &pending).await;
     pending.sort_by_key(|t| {
@@ -1870,5 +1879,44 @@ mod tests {
         );
         assert_eq!(lib.track_status("t-extended").await, "Removed");
         assert!(!extended_path.exists());
+    }
+
+    #[tokio::test]
+    async fn overview_filters_out_seasonal_tracks_when_disabled() {
+        let lib = Library::new().await;
+        let folder_id = "alice-music";
+        sqlx::query(
+            "INSERT INTO discovery_tracks \
+                (id, title, artist, album, path, folder_id, profile, status, pack_slug) \
+             VALUES \
+                ('dt-seas', 'Snowfall', 'Winter Act', 'Xmas', '/music/alice/Discovery/Seasonal/winter_holiday/01.flac', ?, 'Seasonal:winter_holiday', 'Pending', 'winter_holiday'), \
+                ('dt-roll', 'Daylight', 'Sun Act', 'LP', '/music/alice/Discovery/Balanced/02.flac', ?, 'Balanced', 'Pending', NULL)",
+        )
+        .bind(&folder_id)
+        .bind(&folder_id)
+        .execute(&lib.db)
+        .await
+        .unwrap();
+
+        let effects = TestDiscovery::default();
+        let alice = test_ctx("alice");
+
+        let enabled_overview = overview_in(&lib.db, &effects, &alice).await.unwrap();
+        assert_eq!(enabled_overview.pending.len(), 2);
+
+        UserSettings::upsert_in(
+            &lib.db,
+            "alice",
+            UpdateUserSettings {
+                discovery_seasonal_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let disabled_overview = overview_in(&lib.db, &effects, &alice).await.unwrap();
+        assert_eq!(disabled_overview.pending.len(), 1);
+        assert_eq!(disabled_overview.pending[0].id, "dt-roll");
     }
 }

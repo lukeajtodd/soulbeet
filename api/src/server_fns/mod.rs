@@ -14,6 +14,7 @@ pub mod guard;
 pub mod jam;
 pub mod library_import;
 pub mod navidrome;
+pub mod playback;
 pub mod playlist_import;
 pub mod playlists;
 pub mod search;
@@ -37,6 +38,8 @@ pub use guard::*;
 pub use jam::*;
 pub use library_import::*;
 pub use navidrome::*;
+#[cfg(feature = "server")]
+pub use playback::*;
 pub use playlist_import::*;
 pub use playlists::*;
 pub use search::*;

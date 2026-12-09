@@ -81,7 +81,7 @@ pub fn SourceBadge(source: String) -> Element {
 }
 
 #[cfg(feature = "web")]
-async fn fetch_json<T: serde::de::DeserializeOwned>(
+pub(crate) async fn fetch_json<T: serde::de::DeserializeOwned>(
     method: &str,
     path: &str,
     body: Option<String>,

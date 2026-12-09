@@ -18,10 +18,17 @@ use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "web")]
 use shared::client::ConnectCommand;
+#[cfg(feature = "web")]
+use shared::client::{
+    GetPlaybackSessionResponse, PlaybackFeedbackRequest, PlaybackFeedbackResponse,
+    PutPlaybackSessionRequest, PutPlaybackSessionResponse, RecordPlayHistoryRequest,
+    RecordPlayHistoryResponse,
+};
 use shared::client::{
     AlbumDeleteGuardPreview, ClientBootstrap, ConnectClientMessage, ConnectDevice, CurationAction,
-    DeleteGuardPreview, DropAlbumRequest, DropTrackRequest, KeepTrackRequest,
-    NavidromeSessionInfo, PlaybackSnapshot, RateTrackRequest, StarTrackRequest, TrackLyrics,
+    DeleteGuardPreview, DropAlbumRequest, DropTrackRequest, FeedbackSignal, KeepTrackRequest,
+    NavidromeSessionInfo, PlaybackQueueTrack, PlaybackSessionPayload, PlaybackSnapshot,
+    RateTrackRequest, StarTrackRequest, TrackLyrics,
 };
 #[cfg(any(feature = "web", test))]
 use shared::download::{AcquireAndPlayEvent, AcquireAndPlayStage};
@@ -277,6 +284,23 @@ pub const WEB_PLAYER_SESSION_STORAGE_KEY: &str = "soulbeet.web_player.session.v1
 
 #[cfg(feature = "web")]
 const SESSION_TIMEUPDATE_SAVE_INTERVAL_MS: f64 = 2_000.0;
+#[cfg(feature = "web")]
+const SESSION_SERVER_SYNC_INTERVAL_MS: f64 = 15_000.0;
+#[cfg(feature = "web")]
+const SESSION_SERVER_DEBOUNCE_MS: u32 = 800;
+
+#[cfg(feature = "web")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSyncMode {
+    LocalOnly,
+    Debounced,
+    ThrottledPlayback,
+}
+
+#[cfg(feature = "web")]
+fn is_browser_online() -> bool {
+    web_sys::window().is_none_or(|w| w.navigator().on_line())
+}
 
 fn default_pref_volume() -> f32 {
     1.0
@@ -370,7 +394,7 @@ impl PersistedWebPrefs {
     }
 }
 
-/// Compact serializable track representation for `sessionStorage` reload persistence.
+/// Compact serializable track representation for `localStorage` reload persistence.
 /// Omits ephemeral or credentialed URLs and re-derives `cover_art_url` from `cover_art_id`
 /// (or `id`) on restore so artwork loads reliably after reload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,7 +479,7 @@ impl PersistedPlayerTrack {
     }
 }
 
-/// Per-tab playback session persisted in `sessionStorage` (`soulbeet.web_player.session.v1`).
+/// Persistent web playback session stored in `localStorage` (`soulbeet.web_player.session.v1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedWebSession {
     #[serde(default)]
@@ -470,6 +494,149 @@ pub struct PersistedWebSession {
     pub was_playing: bool,
     #[serde(default)]
     pub saved_at_ms: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl PersistedWebSession {
+    pub fn effective_updated_at(&self) -> i64 {
+        if self.updated_at > 0 {
+            self.updated_at
+        } else {
+            self.saved_at_ms
+        }
+    }
+}
+
+/// Converts a `ui::PlayerTrack` into a compact `PlaybackQueueTrack` for server session sync.
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn player_track_to_queue_track(t: &PlayerTrack) -> PlaybackQueueTrack {
+    PlaybackQueueTrack {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone().unwrap_or_default(),
+        album_id: None,
+        cover_art: t
+            .cover_art_id
+            .clone()
+            .or_else(|| (!t.id.trim().is_empty()).then(|| t.id.clone())),
+        duration: t.duration_secs.unwrap_or(0),
+        genre: None,
+        rating: (t.rating > 0).then_some(t.rating.min(5)),
+        starred: t.starred,
+    }
+}
+
+/// Converts a server `PlaybackQueueTrack` into a `ui::PlayerTrack`, deriving `cover_art_url`
+/// cleanly from `cover_art`, `album_id`, or `id`.
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn playback_queue_track_to_player_track(t: PlaybackQueueTrack) -> PlayerTrack {
+    let cover_art_id = t
+        .cover_art
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            t.album_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| (!t.id.trim().is_empty()).then(|| t.id.clone()));
+    let cover_art_url = cover_art_id
+        .as_deref()
+        .map(|cid| web_cover_art_url(cid, 256));
+    let album = (!t.album.trim().is_empty()).then_some(t.album);
+    PlayerTrack {
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        album,
+        cover_art_url,
+        cover_art_id,
+        duration_secs: (t.duration > 0).then_some(t.duration),
+        starred: t.starred,
+        rating: t.rating.unwrap_or(0).min(5),
+        ..Default::default()
+    }
+}
+
+/// Returns `true` when the server session should replace/hydrate the local player queue.
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn should_hydrate_server_session(
+    server: Option<&PlaybackSessionPayload>,
+    local_updated_at: i64,
+    local_queue_empty: bool,
+) -> bool {
+    let Some(srv) = server else {
+        return false;
+    };
+    !srv.queue.is_empty() && (local_queue_empty || srv.updated_at > local_updated_at)
+}
+
+/// Returns `true` when skipping to Next qualifies as a negative quick-skip signal
+/// (`1.0s <= current_time < 20.0s` on a track at least `30s` long).
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn is_quick_skip(current_time_secs: f64, duration_secs: f64) -> bool {
+    current_time_secs.is_finite()
+        && duration_secs.is_finite()
+        && (1.0..20.0).contains(&current_time_secs)
+        && duration_secs >= 30.0
+}
+
+/// Prunes any tracks in `queue[current_index + 1..]` matching `remove_song_ids` (never
+/// disturbing `queue[..=current_index]`) and appends deduplicated `replacements`.
+/// Returns `true` if `state.queue` was modified.
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
+pub fn apply_playback_feedback_refinement(
+    state: &mut PlayerState,
+    remove_song_ids: &[String],
+    replacements: Vec<PlayerTrack>,
+) -> bool {
+    let Some(cur_idx) = state.queue_index.filter(|&i| i < state.queue.len()) else {
+        return false;
+    };
+    let mut changed = false;
+
+    let remove_set: HashSet<&str> = remove_song_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if !remove_set.is_empty() {
+        let to_remove: Vec<usize> = ((cur_idx + 1)..state.queue.len())
+            .filter(|&idx| {
+                let id = state.queue[idx].id.as_str();
+                !id.is_empty() && remove_set.contains(id)
+            })
+            .collect();
+        for idx in to_remove.into_iter().rev() {
+            let (mut dummy_pos, mut dummy_dur) = (0.0, 0.0);
+            state.remove_queue_index_public(idx, &mut dummy_pos, &mut dummy_dur);
+            changed = true;
+        }
+    }
+
+    if !replacements.is_empty() {
+        let mut existing_ids: HashSet<String> = state
+            .queue
+            .iter()
+            .map(|t| t.id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .collect();
+        for pt in replacements {
+            if !pt.id.trim().is_empty() && existing_ids.insert(pt.id.clone()) {
+                let len = state.queue.len();
+                state.insert_track_at(len, pt);
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 /// Returns `true` only when `session.user_id` is non-empty and matches `current_user_id`.
@@ -548,6 +715,7 @@ pub fn build_persisted_web_session(
         position_secs: sanitize_position(position_secs, duration_secs),
         was_playing,
         saved_at_ms: now_ms,
+        updated_at: now_ms,
     })
 }
 
@@ -634,7 +802,7 @@ fn load_web_session() -> Option<PersistedWebSession> {
     #[cfg(feature = "web")]
     {
         let raw = web_sys::window()
-            .and_then(|w| w.session_storage().ok().flatten())
+            .and_then(|w| w.local_storage().ok().flatten())
             .and_then(|s| s.get_item(WEB_PLAYER_SESSION_STORAGE_KEY).ok().flatten())?;
         serde_json::from_str::<PersistedWebSession>(&raw).ok()
     }
@@ -646,7 +814,7 @@ fn load_web_session() -> Option<PersistedWebSession> {
 
 #[cfg(feature = "web")]
 fn save_web_session(session: Option<&PersistedWebSession>) {
-    let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) else {
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
         return;
     };
     match session {
@@ -661,14 +829,19 @@ fn save_web_session(session: Option<&PersistedWebSession>) {
     }
 }
 
-/// Clears the persisted per-tab web playback session from `sessionStorage`.
-/// Called on logout or session expiry so another user signing into the same tab
+/// Clears the persisted web playback session from `localStorage`.
+/// Called on logout or session expiry so another user signing into the browser
 /// never inherits the previous user's queue.
 pub fn clear_persisted_web_session() {
     #[cfg(feature = "web")]
     {
-        if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
-            let _ = storage.remove_item(WEB_PLAYER_SESSION_STORAGE_KEY);
+        if let Some(window) = web_sys::window() {
+            if let Some(storage) = window.local_storage().ok().flatten() {
+                let _ = storage.remove_item(WEB_PLAYER_SESSION_STORAGE_KEY);
+            }
+            if let Some(storage) = window.session_storage().ok().flatten() {
+                let _ = storage.remove_item(WEB_PLAYER_SESSION_STORAGE_KEY);
+            }
         }
     }
 }
@@ -788,6 +961,24 @@ pub struct WebStudioContext {
     pub offline_caching_progress: Signal<Option<(usize, usize)>>,
     pub offline_caching_ids: Signal<HashSet<String>>,
     pub offline_op_gen: Signal<u64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub player_state: Signal<PlayerState>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub position_secs: Signal<f64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub duration_secs: Signal<f64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) session_sync_gen: Signal<u64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) last_server_session_push_ms: Signal<f64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) session_sync_ready: Signal<bool>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) min_session_updated_at: Signal<i64>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) startup_user_interacted: Signal<bool>,
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    pub(crate) suppress_next_quick_skip: Signal<bool>,
 }
 
 pub fn use_studio() -> WebStudioContext {
@@ -832,6 +1023,228 @@ pub(crate) fn is_player_track_hidden_by_pending_drop(
 }
 
 impl WebStudioContext {
+    #[cfg(feature = "web")]
+    pub(crate) fn build_put_session_request(
+        &self,
+        live_pos_secs: Option<f64>,
+    ) -> Option<PutPlaybackSessionRequest> {
+        let state = self.player_state.peek().clone();
+        let dur = *self.duration_secs.peek();
+        let pos = live_pos_secs.unwrap_or_else(|| *self.position_secs.peek());
+        let remote_active = is_remote_connect_device_active(
+            &self.connect_devices.peek(),
+            &self.local_device_id.peek(),
+        );
+        let now_ms = js_sys::Date::now() as i64;
+        let min_ts = *self.min_session_updated_at.peek();
+        let updated_at = if min_ts > 0 {
+            now_ms.max(min_ts.saturating_add(1))
+        } else {
+            now_ms
+        };
+        Some(PutPlaybackSessionRequest {
+            queue: state.queue.iter().map(player_track_to_queue_track).collect(),
+            current_index: state.queue_index.unwrap_or(0),
+            position_ms: (sanitize_position(pos, dur) * 1000.0).round() as u64,
+            is_playing: !remote_active && state.status.is_active(),
+            source_label: None,
+            device_name: Some("Web".to_string()),
+            updated_at: Some(updated_at),
+            force: false,
+        })
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn save_local_session_now(&self, auth: Auth) {
+        let user_id = auth.peek_user_id().unwrap_or_default();
+        let state = self.player_state.peek().clone();
+        let pos = *self.position_secs.peek();
+        let dur = *self.duration_secs.peek();
+        let remote_active = is_remote_connect_device_active(
+            &self.connect_devices.peek(),
+            &self.local_device_id.peek(),
+        );
+        let now_ms = js_sys::Date::now() as i64;
+        let built = build_persisted_web_session(
+            &user_id,
+            &state,
+            pos,
+            dur,
+            remote_active,
+            false,
+            now_ms,
+        );
+        save_web_session(built.as_ref());
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn schedule_server_session_sync(
+        &self,
+        auth: Auth,
+        live_pos_secs: Option<f64>,
+        immediate: bool,
+    ) {
+        if !*self.session_sync_ready.peek()
+            || !auth.is_logged_in()
+            || auth.peek_user_id().is_none()
+            || self.player_state.peek().offline_only
+            || !is_browser_online()
+        {
+            return;
+        }
+
+        let mut gen_sig = self.session_sync_gen;
+        let next_gen = gen_sig.peek().wrapping_add(1);
+        gen_sig.set(next_gen);
+
+        let mut studio = *self;
+        if immediate {
+            let Some(req) = studio.build_put_session_request(live_pos_secs) else {
+                return;
+            };
+            studio
+                .last_server_session_push_ms
+                .set(js_sys::Date::now());
+            spawn(async move {
+                if let Ok(body) = serde_json::to_string(&req) {
+                    let _ = crate::mornye_web::fetch_json::<PutPlaybackSessionResponse>(
+                        "PUT",
+                        "/api/playback/session",
+                        Some(body),
+                        5_000,
+                    )
+                    .await;
+                }
+            });
+        } else {
+            spawn(async move {
+                ui::sleep_ms(SESSION_SERVER_DEBOUNCE_MS).await;
+                if *studio.session_sync_gen.peek() != next_gen
+                    || !*studio.session_sync_ready.peek()
+                    || !auth.is_logged_in()
+                    || auth.peek_user_id().is_none()
+                    || studio.player_state.peek().offline_only
+                    || !is_browser_online()
+                {
+                    return;
+                }
+                let Some(req) = studio.build_put_session_request(None) else {
+                    return;
+                };
+                studio
+                    .last_server_session_push_ms
+                    .set(js_sys::Date::now());
+                if let Ok(body) = serde_json::to_string(&req) {
+                    let _ = crate::mornye_web::fetch_json::<PutPlaybackSessionResponse>(
+                        "PUT",
+                        "/api/playback/session",
+                        Some(body),
+                        5_000,
+                    )
+                    .await;
+                }
+            });
+        }
+    }
+
+    /// Submits a negative playback feedback signal (`Drop`, `QuickSkip`, or `LowRating`) and
+    /// applies live queue refinement (pruning `queue[current_index + 1..]` and appending fresh
+    /// replacements without disturbing the currently playing track).
+    pub fn submit_playback_feedback(
+        &self,
+        auth: Auth,
+        track: &PlayerTrack,
+        signal: FeedbackSignal,
+    ) {
+        #[cfg(feature = "web")]
+        {
+            if !auth.is_logged_in()
+                || self.player_state.peek().offline_only
+                || !is_browser_online()
+            {
+                return;
+            }
+            if track.artist.trim().is_empty() || track.title.trim().is_empty() {
+                return;
+            }
+
+            let my_transfer_gen = *self.transfer_gen.peek();
+            let remaining_queue_ids = {
+                let st = self.player_state.peek();
+                st.queue_index.and_then(|cur_idx| {
+                    let ids: Vec<String> = st
+                        .queue
+                        .get(cur_idx + 1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .filter(|id| !id.trim().is_empty())
+                        .collect();
+                    (!ids.is_empty()).then_some(ids)
+                })
+            };
+
+            let req = PlaybackFeedbackRequest {
+                song_id: (!track.id.trim().is_empty()).then(|| track.id.clone()),
+                artist: track.artist.clone(),
+                track: track.title.clone(),
+                genre: None,
+                signal,
+                remaining_queue_ids,
+            };
+
+            let mut studio = *self;
+            spawn(async move {
+                let Ok(body) = serde_json::to_string(&req) else {
+                    return;
+                };
+                let Ok(resp) = crate::mornye_web::fetch_json::<PlaybackFeedbackResponse>(
+                    "POST",
+                    "/api/playback/feedback",
+                    Some(body),
+                    8_000,
+                )
+                .await
+                else {
+                    return;
+                };
+                if resp.remove_song_ids.is_empty() && resp.replacement_tracks.is_empty() {
+                    return;
+                }
+                if *studio.transfer_gen.peek() != my_transfer_gen {
+                    return;
+                }
+
+                let replacements: Vec<PlayerTrack> = resp
+                    .replacement_tracks
+                    .into_iter()
+                    .map(|qt| {
+                        let mut pt = playback_queue_track_to_player_track(qt);
+                        studio.normalize_pending_discovery_track(&mut pt);
+                        studio.apply_curation_overrides(&mut pt);
+                        pt
+                    })
+                    .collect();
+
+                let changed = apply_playback_feedback_refinement(
+                    &mut studio.player_state.write(),
+                    &resp.remove_song_ids,
+                    replacements,
+                );
+                if changed {
+                    let next = studio.transfer_gen.peek().wrapping_add(1);
+                    studio.transfer_gen.set(next);
+                    studio.save_local_session_now(auth);
+                    studio.schedule_server_session_sync(auth, None, false);
+                }
+            });
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = (auth, track, signal);
+        }
+    }
+
     pub fn navidrome_info(&self) -> Option<NavidromeSessionInfo> {
         self.bootstrap
             .read()
@@ -2195,6 +2608,9 @@ impl WebStudioContext {
                         }
                     }
                     studio.set_triage_rating(&effective_id, disc_id.as_deref(), final_rating);
+                    if (1..=2).contains(&final_rating) {
+                        studio.submit_playback_feedback(auth, &track, FeedbackSignal::LowRating);
+                    }
                 }
                 Err(e) => {
                     if !song_id.is_empty() {
@@ -2417,6 +2833,15 @@ impl WebStudioContext {
                         item.discovery_track_id.as_deref(),
                     );
                     studio.pending_drops.write().finish_committed(&item);
+                    let dropped_track = PlayerTrack {
+                        id: item.song_id.clone(),
+                        title: item.title.clone(),
+                        artist: item.artist.clone(),
+                        is_discovery: true,
+                        discovery_track_id: item.discovery_track_id.clone(),
+                        ..Default::default()
+                    };
+                    studio.submit_playback_feedback(auth, &dropped_track, FeedbackSignal::Drop);
                 }
                 Err(e) => {
                     studio.pending_drops.write().restore_failed(&item);
@@ -2488,6 +2913,7 @@ impl WebStudioContext {
                                 studio.record_curation_override(&track.id, Some(false), Some(1));
                                 studio.starred_tracks.write().retain(|t| t.id != track.id);
                                 if player.is_track_current(&track.id) {
+                                    studio.suppress_next_quick_skip.set(true);
                                     player.next();
                                 }
                             }
@@ -2495,6 +2921,7 @@ impl WebStudioContext {
                                 &track.id,
                                 track.discovery_track_id.as_deref(),
                             );
+                            studio.submit_playback_feedback(auth, &track, FeedbackSignal::Drop);
                             studio.show_toast(
                                 "File kept for other listeners: unstarred & hidden from your mixes",
                             );
@@ -2542,6 +2969,7 @@ impl WebStudioContext {
                                     &track.id,
                                     track.discovery_track_id.as_deref(),
                                 );
+                                studio.submit_playback_feedback(auth, &track, FeedbackSignal::Drop);
                                 studio.show_toast(res.message);
                             }
                             CurationAction::DeletedFromLibrary => {
@@ -2555,6 +2983,7 @@ impl WebStudioContext {
                                     &track.id,
                                     track.discovery_track_id.as_deref(),
                                 );
+                                studio.submit_playback_feedback(auth, &track, FeedbackSignal::Drop);
                                 studio.show_toast(res.message);
                             }
                             CurationAction::ProtectedAndUnstarred => {
@@ -2573,6 +3002,7 @@ impl WebStudioContext {
                                     );
                                     studio.starred_tracks.write().retain(|t| t.id != track.id);
                                     if player.is_track_current(&track.id) {
+                                        studio.suppress_next_quick_skip.set(true);
                                         player.next();
                                     }
                                 }
@@ -2580,6 +3010,7 @@ impl WebStudioContext {
                                     &track.id,
                                     track.discovery_track_id.as_deref(),
                                 );
+                                studio.submit_playback_feedback(auth, &track, FeedbackSignal::Drop);
                                 studio.show_toast(res.message);
                             }
                             _ => {
@@ -2730,6 +3161,7 @@ impl WebStudioContext {
                         studio.record_curation_override(sid, Some(false), Some(1));
                         studio.starred_tracks.write().retain(|t| t.id != *sid);
                         if player.is_track_current(sid) {
+                            studio.suppress_next_quick_skip.set(true);
                             player.next();
                         }
                         studio.notify_mix_drop_committed(sid, None);
@@ -3743,8 +4175,8 @@ fn persist_engine_session_now(
     player_state: Signal<PlayerState>,
     position_secs: Signal<f64>,
     duration_secs: Signal<f64>,
-    connect_devices: Signal<Vec<ConnectDevice>>,
-    local_device_id: Signal<String>,
+    studio: &WebStudioContext,
+    sync_mode: SessionSyncMode,
 ) {
     let user_id = auth.peek_user_id().unwrap_or_default();
     let state = player_state.peek().clone();
@@ -3762,8 +4194,10 @@ fn persist_engine_session_now(
         *position_secs.peek()
     };
     let dur = *duration_secs.peek();
-    let remote_active =
-        is_remote_connect_device_active(&connect_devices.peek(), &local_device_id.peek());
+    let remote_active = is_remote_connect_device_active(
+        &studio.connect_devices.peek(),
+        &studio.local_device_id.peek(),
+    );
     let restore_wants_autoplay = pending_restore
         .borrow()
         .as_ref()
@@ -3781,6 +4215,20 @@ fn persist_engine_session_now(
     );
     save_web_session(built.as_ref());
     last_session_save_ms.set(now_f64);
+
+    match sync_mode {
+        SessionSyncMode::LocalOnly => {}
+        SessionSyncMode::Debounced => {
+            studio.schedule_server_session_sync(auth, Some(live_pos), false);
+        }
+        SessionSyncMode::ThrottledPlayback => {
+            if now_f64 - *studio.last_server_session_push_ms.peek()
+                >= SESSION_SERVER_SYNC_INTERVAL_MS
+            {
+                studio.schedule_server_session_sync(auth, Some(live_pos), true);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "web")]
@@ -3790,8 +4238,8 @@ fn persist_from_engine(
     player_state: Signal<PlayerState>,
     position_secs: Signal<f64>,
     duration_secs: Signal<f64>,
-    connect_devices: Signal<Vec<ConnectDevice>>,
-    local_device_id: Signal<String>,
+    studio: &WebStudioContext,
+    sync_mode: SessionSyncMode,
 ) {
     persist_engine_session_now(
         auth,
@@ -3805,8 +4253,8 @@ fn persist_from_engine(
         player_state,
         position_secs,
         duration_secs,
-        connect_devices,
-        local_device_id,
+        studio,
+        sync_mode,
     );
 }
 
@@ -3832,7 +4280,7 @@ impl Drop for EndedListenerGuard {
 pub fn WebStudioProvider(children: Element) -> Element {
     let auth = use_auth();
 
-    // Hydrate persisted preferences (localStorage) and per-tab playback session (sessionStorage)
+    // Hydrate persisted preferences and playback session from localStorage
     // synchronously BEFORE Connect pushes its initial snapshot so other devices never see the
     // queue vanish across a page reload. Reject and clear any session owned by a different user.
     let initial_hydrated = use_hook(|| {
@@ -3848,23 +4296,25 @@ pub fn WebStudioProvider(children: Element) -> Element {
             }
             None => None,
         };
-        Rc::new(std::cell::RefCell::new(Some(hydrate_initial_player_state(
-            prefs,
-            session,
-            current_uid.as_deref(),
-        ))))
+        let local_updated_at = session
+            .as_ref()
+            .map_or(0, PersistedWebSession::effective_updated_at);
+        let hydrated = hydrate_initial_player_state(prefs, session, current_uid.as_deref());
+        Rc::new(std::cell::RefCell::new(Some((hydrated, local_updated_at))))
     });
     let mut init_taken = initial_hydrated.borrow_mut().take();
+    #[cfg(feature = "web")]
+    let local_session_updated_at = init_taken.as_ref().map(|b| b.1).unwrap_or(0);
     let mut player_state = use_signal(|| {
         init_taken
             .as_mut()
-            .map(|b| std::mem::take(&mut b.0))
+            .map(|b| std::mem::take(&mut b.0 .0))
             .unwrap_or_default()
     });
-    let mut position_secs = use_signal(|| init_taken.as_ref().map(|b| b.1).unwrap_or(0.0));
-    let mut duration_secs = use_signal(|| init_taken.as_ref().map(|b| b.2).unwrap_or(0.0));
+    let mut position_secs = use_signal(|| init_taken.as_ref().map(|b| b.0 .1).unwrap_or(0.0));
+    let mut duration_secs = use_signal(|| init_taken.as_ref().map(|b| b.0 .2).unwrap_or(0.0));
     #[cfg(feature = "web")]
-    let initial_pending_restore = init_taken.and_then(|b| b.3);
+    let initial_pending_restore = init_taken.and_then(|b| b.0 .3);
 
     let bootstrap = use_signal(|| None::<ClientBootstrap>);
     let connect_devices = use_signal(Vec::<ConnectDevice>::new);
@@ -3959,6 +4409,12 @@ pub fn WebStudioProvider(children: Element) -> Element {
     let offline_caching_progress = use_signal(|| None::<(usize, usize)>);
     let offline_caching_ids = use_signal(HashSet::<String>::new);
     let offline_op_gen = use_signal(|| 0u64);
+    let session_sync_gen = use_signal(|| 0u64);
+    let last_server_session_push_ms = use_signal(|| 0.0f64);
+    let session_sync_ready = use_signal(|| false);
+    let min_session_updated_at = use_signal(|| 0i64);
+    let startup_user_interacted = use_signal(|| false);
+    let suppress_next_quick_skip = use_signal(|| false);
 
     #[allow(unused_mut)]
     let mut auto_download_signal = use_signal(|| None::<shared::download::AutoDownloadEvent>);
@@ -4040,6 +4496,15 @@ pub fn WebStudioProvider(children: Element) -> Element {
         offline_caching_progress,
         offline_caching_ids,
         offline_op_gen,
+        player_state,
+        position_secs,
+        duration_secs,
+        session_sync_gen,
+        last_server_session_push_ms,
+        session_sync_ready,
+        min_session_updated_at,
+        startup_user_interacted,
+        suppress_next_quick_skip,
     });
 
     // Browser HTML5 <audio> engine
@@ -4067,6 +4532,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
         let pending_restore = Rc::new(RefCell::new(initial_pending_restore));
         let pending_restore_autoplay_gen = Rc::new(Cell::new(None::<u64>));
         let last_session_save_ms = Rc::new(Cell::new(0.0f64));
+        let history_recorded_load_gen = Rc::new(Cell::new(None::<u64>));
         let scrobble = Rc::new(RefCell::new(ScrobbleTracker::default()));
         let active_blob_url = Rc::new(RefCell::new(None::<String>));
         let mut listeners: Vec<AudioEventListener> = Vec::new();
@@ -4119,8 +4585,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             state_sig,
                             pos_sig,
                             dur_sig,
-                            studio_ref.connect_devices,
-                            studio_ref.local_device_id,
+                            &studio_ref,
+                            SessionSyncMode::ThrottledPlayback,
                         );
                     }
 
@@ -4222,8 +4688,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                 state_sig,
                                 pos_sig,
                                 dur_sig,
-                                studio_ref.connect_devices,
-                                studio_ref.local_device_id,
+                                &studio_ref,
+                                SessionSyncMode::LocalOnly,
                             );
                         } else {
                             match audio_ref.play() {
@@ -4260,8 +4726,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                                 st,
                                                 pos_sig,
                                                 dur_sig,
-                                                studio_ref.connect_devices,
-                                                studio_ref.local_device_id,
+                                                &studio_ref,
+                                                SessionSyncMode::Debounced,
                                             );
                                         }
                                     });
@@ -4284,8 +4750,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                         state_sig,
                                         pos_sig,
                                         dur_sig,
-                                        studio_ref.connect_devices,
-                                        studio_ref.local_device_id,
+                                        &studio_ref,
+                                        SessionSyncMode::Debounced,
                                     );
                                 }
                             }
@@ -4298,8 +4764,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
             listeners.push(("loadedmetadata", cb));
         }
 
-        // playing -> mark Playing, clear autoplay_blocked, persist session, and send
-        // OpenSubsonic now-playing scrobble ONCE per play (suppressed for discovery previews)
+        // playing -> mark Playing, clear autoplay_blocked, persist session, record play history,
+        // and send OpenSubsonic now-playing scrobble ONCE per play (suppressed for discovery previews)
         {
             let audio_ref = audio.clone();
             let loaded_ref = Rc::clone(&loaded_track_id);
@@ -4308,6 +4774,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
             let pending_autoplay_ref = Rc::clone(&pending_restore_autoplay_gen);
             let load_gen_ref = Rc::clone(&load_gen);
             let last_save_ref = Rc::clone(&last_session_save_ms);
+            let history_gen_ref = Rc::clone(&history_recorded_load_gen);
             let scrobble_ref = Rc::clone(&scrobble);
             let rt = Rc::clone(&runtime);
             let mut state_sig = player_state;
@@ -4322,8 +4789,10 @@ pub fn WebStudioProvider(children: Element) -> Element {
                 }
                 // Release RefMut immediately before touching any Dioxus signal or async task.
                 let now_playing_song_id = scrobble_ref.borrow_mut().on_playing();
+                let cur_load_gen = load_gen_ref.get();
+                let should_record_history = history_gen_ref.get() != Some(cur_load_gen);
 
-                let (suppressed_song, nav_for_scrobble) = rt.in_scope(scope_id, || {
+                let (suppressed_song, nav_for_scrobble, history_req) = rt.in_scope(scope_id, || {
                     {
                         let mut w = state_sig.write();
                         w.status = PlaybackStatus::Playing;
@@ -4356,9 +4825,39 @@ pub fn WebStudioProvider(children: Element) -> Element {
                         state_sig,
                         pos_sig,
                         dur_sig,
-                        studio_ref.connect_devices,
-                        studio_ref.local_device_id,
+                        &studio_ref,
+                        SessionSyncMode::Debounced,
                     );
+
+                    let history_req = if should_record_history
+                        && auth.is_logged_in()
+                        && !state_sig.peek().offline_only
+                        && is_browser_online()
+                    {
+                        state_sig
+                            .peek()
+                            .current_track
+                            .as_ref()
+                            .filter(|t| !t.id.trim().is_empty())
+                            .map(|track| RecordPlayHistoryRequest {
+                                song_id: track.id.clone(),
+                                title: track.title.clone(),
+                                artist: track.artist.clone(),
+                                album: track.album.clone().unwrap_or_default(),
+                                album_id: None,
+                                cover_art: track
+                                    .cover_art_id
+                                    .clone()
+                                    .or_else(|| Some(track.id.clone())),
+                                duration: track.duration_secs.unwrap_or(0),
+                                played_at: Some(js_sys::Date::now() as i64),
+                            })
+                    } else {
+                        None
+                    };
+                    if history_req.is_some() {
+                        history_gen_ref.set(Some(cur_load_gen));
+                    }
 
                     let active_is_discovery = state_sig
                         .peek()
@@ -4370,14 +4869,28 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             .then(|| sid.clone())
                     });
                     if suppressed.is_some() {
-                        (suppressed, None)
+                        (suppressed, None, history_req)
                     } else {
                         let nav = now_playing_song_id.as_ref().and_then(|_| {
                             boot_sig.peek().as_ref().and_then(|b| b.navidrome.clone())
                         });
-                        (None, nav)
+                        (None, nav, history_req)
                     }
                 });
+
+                if let Some(req) = history_req {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Ok(body) = serde_json::to_string(&req) {
+                            let _ = crate::mornye_web::fetch_json::<RecordPlayHistoryResponse>(
+                                "POST",
+                                "/api/playback/history",
+                                Some(body),
+                                5_000,
+                            )
+                            .await;
+                        }
+                    });
+                }
 
                 if let Some(suppressed_id) = suppressed_song {
                     scrobble_ref
@@ -4464,8 +4977,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             state_sig,
                             pos_sig,
                             dur_sig,
-                            studio_ref.connect_devices,
-                            studio_ref.local_device_id,
+                            &studio_ref,
+                            SessionSyncMode::Debounced,
                         );
                     }
                 });
@@ -4534,8 +5047,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             state_sig,
                             pos_sig,
                             dur_sig,
-                            studio_ref.connect_devices,
-                            studio_ref.local_device_id,
+                            &studio_ref,
+                            SessionSyncMode::LocalOnly,
                         );
                     });
                 });
@@ -4658,8 +5171,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     player_state,
                     position_secs,
                     duration_secs,
-                    studio.connect_devices,
-                    studio.local_device_id,
+                    &studio,
+                    SessionSyncMode::LocalOnly,
                 );
             }
         }
@@ -4786,12 +5299,55 @@ pub fn WebStudioProvider(children: Element) -> Element {
             _ => {}
         }
 
+        if matches!(
+            cmd,
+            PlayerCommand::PlayTrack(_)
+                | PlayerCommand::PlayQueue { .. }
+                | PlayerCommand::LoadQueue { .. }
+                | PlayerCommand::TogglePlayPause
+                | PlayerCommand::Next
+                | PlayerCommand::Previous
+                | PlayerCommand::Seek(_)
+                | PlayerCommand::ClearQueue
+                | PlayerCommand::RemoveFromQueue(_)
+                | PlayerCommand::MoveQueueItem { .. }
+                | PlayerCommand::RemoveTrackFromQueue(_)
+                | PlayerCommand::EnqueueNext(_)
+                | PlayerCommand::EnqueueLast(_)
+        ) {
+            studio_cmd.startup_user_interacted.set(true);
+        }
+
         #[cfg(feature = "web")]
-        let (prev_track_id, prev_queue_index) = {
+        let (prev_track_id, prev_queue_index, prev_track_for_skip, prev_time_for_skip) = {
             let st = player_state.peek();
+            let prev_track = if matches!(cmd, PlayerCommand::Next) {
+                st.current_track.clone()
+            } else {
+                None
+            };
+            let prev_time = if prev_track.is_some() {
+                if let Some(engine) = audio_for_cmd.as_ref() {
+                    let prev_id = prev_track.as_ref().map(|t| t.id.as_str());
+                    if engine.loaded_track_id.borrow().as_deref() == prev_id
+                        && engine.audio.ready_state() >= 1
+                        && engine.audio.current_time().is_finite()
+                    {
+                        engine.audio.current_time().max(0.0)
+                    } else {
+                        *position_secs.peek()
+                    }
+                } else {
+                    *position_secs.peek()
+                }
+            } else {
+                0.0
+            };
             (
                 st.current_track.as_ref().map(|t| t.id.clone()),
                 st.queue_index,
+                prev_track,
+                prev_time,
             )
         };
 
@@ -4802,6 +5358,27 @@ pub fn WebStudioProvider(children: Element) -> Element {
         player_state
             .write()
             .apply_local_command(&cmd, &mut pos, &mut dur);
+
+        #[cfg(feature = "web")]
+        if matches!(cmd, PlayerCommand::Next) {
+            let suppressed = *studio_cmd.suppress_next_quick_skip.peek();
+            if suppressed {
+                studio_cmd.suppress_next_quick_skip.set(false);
+            } else if let Some(skipped_track) = prev_track_for_skip {
+                let effective_dur = skipped_track
+                    .duration_secs
+                    .map(f64::from)
+                    .filter(|&d| d > 0.0)
+                    .unwrap_or(prev_dur);
+                if is_quick_skip(prev_time_for_skip, effective_dur) {
+                    studio_cmd.submit_playback_feedback(
+                        auth,
+                        &skipped_track,
+                        FeedbackSignal::QuickSkip,
+                    );
+                }
+            }
+        }
 
         if (pos - prev_pos).abs() > f64::EPSILON {
             position_secs.set(pos);
@@ -4892,8 +5469,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     player_state,
                     position_secs,
                     duration_secs,
-                    studio.connect_devices,
-                    studio.local_device_id,
+                    &studio,
+                    SessionSyncMode::Debounced,
                 );
                 return;
             }
@@ -5102,8 +5679,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     player_state,
                     position_secs,
                     duration_secs,
-                    studio.connect_devices,
-                    studio.local_device_id,
+                    &studio,
+                    SessionSyncMode::Debounced,
                 );
             }
 
@@ -5185,11 +5762,96 @@ pub fn WebStudioProvider(children: Element) -> Element {
                 Err(_) => None,
             };
 
-            // Initiate deferred reload audio restore as soon as Subsonic credentials arrive
-            // (do not wait for slow browse fetches like `getPlaylists`).
+            // Check server-side playback session after auth/Navidrome hydration; if non-empty
+            // and newer than local (or local queue is empty), hydrate paused so user can hit Play.
             #[cfg(feature = "web")]
             if let Some(engine) = audio_for_bootstrap.as_ref() {
-                if let Some(restore) = take_pending_restore(&engine.pending_restore) {
+                let local_restore = take_pending_restore(&engine.pending_restore);
+                let mut restore_to_run = local_restore;
+
+                if auth.is_logged_in()
+                    && !player_state.peek().offline_only
+                    && is_browser_online()
+                    && !*studio.startup_user_interacted.peek()
+                {
+                    if let Ok(resp) = crate::mornye_web::fetch_json::<GetPlaybackSessionResponse>(
+                        "GET",
+                        "/api/playback/session",
+                        None,
+                        5_000,
+                    )
+                    .await
+                    {
+                        let local_queue_empty = player_state.peek().queue.is_empty();
+                        if !*studio.startup_user_interacted.peek()
+                            && should_hydrate_server_session(
+                                resp.session.as_ref(),
+                                local_session_updated_at,
+                                local_queue_empty,
+                            )
+                        {
+                            if let Some(srv) = resp.session {
+                                let tracks: Vec<PlayerTrack> = srv
+                                    .queue
+                                    .into_iter()
+                                    .map(|qt| {
+                                        let mut pt = playback_queue_track_to_player_track(qt);
+                                        studio.normalize_pending_discovery_track(&mut pt);
+                                        studio.apply_curation_overrides(&mut pt);
+                                        pt
+                                    })
+                                    .collect();
+                                if !tracks.is_empty() {
+                                    let idx = srv.current_index.min(tracks.len() - 1);
+                                    let dur = tracks[idx]
+                                        .duration_secs
+                                        .map(f64::from)
+                                        .unwrap_or(0.0);
+                                    let pos = sanitize_position(
+                                        (srv.position_ms as f64) / 1000.0,
+                                        dur,
+                                    );
+                                    let current_id = tracks[idx].id.clone();
+
+                                    player_state.write().hydrate_restored_session(
+                                        tracks,
+                                        idx,
+                                        PlaybackStatus::Paused,
+                                    );
+                                    position_secs.set(pos);
+                                    duration_secs.set(dur);
+                                    studio.min_session_updated_at.set(srv.updated_at);
+
+                                    if let Some(uid) = auth.peek_user_id() {
+                                        let st_snap = player_state.peek().clone();
+                                        let persisted = build_persisted_web_session(
+                                            &uid,
+                                            &st_snap,
+                                            pos,
+                                            dur,
+                                            true,
+                                            false,
+                                            srv.updated_at,
+                                        );
+                                        save_web_session(persisted.as_ref());
+                                    }
+
+                                    restore_to_run = (!current_id.trim().is_empty()).then_some(
+                                        PendingRestore {
+                                            track_id: current_id,
+                                            position_secs: pos,
+                                            autoplay: false,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                studio.session_sync_ready.set(true);
+
+                if let Some(restore) = restore_to_run {
                     let mut st_sig = player_state;
                     start_web_audio_restore(
                         auth,
@@ -5559,8 +6221,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
                                                                         player_state,
                                                                         position_secs,
                                                                         duration_secs,
-                                                                        studio.connect_devices,
-                                                                        studio.local_device_id,
+                                                                        &studio,
+                                                                        SessionSyncMode::LocalOnly,
                                                                     );
                                                                 }
                                                             }
@@ -5765,8 +6427,8 @@ fn start_web_audio_restore(
                     st_sig,
                     position_secs,
                     duration_secs,
-                    studio_ref.connect_devices,
-                    studio_ref.local_device_id,
+                    &studio_ref,
+                    SessionSyncMode::LocalOnly,
                 );
             }
         });
@@ -5807,8 +6469,8 @@ fn start_web_audio_restore(
             *player_state,
             position_secs,
             duration_secs,
-            studio.connect_devices,
-            studio.local_device_id,
+            studio,
+            SessionSyncMode::LocalOnly,
         );
     }
 }
@@ -7234,5 +7896,144 @@ mod tests {
         assert!(queue.undo_active().is_some());
         assert!(!is_player_track_hidden_by_pending_drop(&queue, &track));
         assert!(!is_player_track_hidden_by_pending_drop(&queue, &disc_only));
+    }
+
+    #[test]
+    fn persisted_web_session_deserializes_without_updated_at_and_falls_back_to_saved_at_ms() {
+        let legacy_json = r#"{
+            "user_id": "alice",
+            "queue": [],
+            "queue_index": null,
+            "position_secs": 12.5,
+            "was_playing": false,
+            "saved_at_ms": 1700000123456
+        }"#;
+        let decoded: PersistedWebSession = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.updated_at, 0);
+        assert_eq!(decoded.effective_updated_at(), 1_700_000_123_456);
+
+        let modern = PersistedWebSession {
+            updated_at: 1_700_000_999_999,
+            ..decoded
+        };
+        assert_eq!(modern.effective_updated_at(), 1_700_000_999_999);
+    }
+
+    #[test]
+    fn playback_queue_track_conversions_roundtrip_core_fields() {
+        let pt = PlayerTrack {
+            id: "s-1".into(),
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            album: Some("Hurry Up, We're Dreaming".into()),
+            cover_art_id: Some("al-42".into()),
+            duration_secs: Some(243),
+            rating: 4,
+            starred: true,
+            ..Default::default()
+        };
+        let qt = player_track_to_queue_track(&pt);
+        assert_eq!(qt.id, "s-1");
+        assert_eq!(qt.album, "Hurry Up, We're Dreaming");
+        assert_eq!(qt.cover_art.as_deref(), Some("al-42"));
+        assert_eq!(qt.duration, 243);
+        assert_eq!(qt.rating, Some(4));
+        assert!(qt.starred);
+
+        let back = playback_queue_track_to_player_track(qt);
+        assert_eq!(back.id, "s-1");
+        assert_eq!(back.title, "Midnight City");
+        assert_eq!(back.artist, "M83");
+        assert_eq!(back.album.as_deref(), Some("Hurry Up, We're Dreaming"));
+        assert_eq!(back.cover_art_id.as_deref(), Some("al-42"));
+        assert_eq!(
+            back.cover_art_url.as_deref(),
+            Some("/api/cover-art/al-42?size=256")
+        );
+        assert_eq!(back.duration_secs, Some(243));
+        assert_eq!(back.rating, 4);
+        assert!(back.starred);
+    }
+
+    #[test]
+    fn should_hydrate_server_session_respects_non_empty_and_recency() {
+        let track = PlaybackQueueTrack {
+            id: "s-1".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            album_id: None,
+            cover_art: None,
+            duration: 180,
+            genre: None,
+            rating: None,
+            starred: false,
+        };
+        let empty_srv = PlaybackSessionPayload {
+            queue: Vec::new(),
+            current_index: 0,
+            position_ms: 0,
+            is_playing: false,
+            source_label: None,
+            device_name: None,
+            updated_at: 9_999,
+        };
+        assert!(!should_hydrate_server_session(None, 0, true));
+        assert!(!should_hydrate_server_session(Some(&empty_srv), 0, true));
+
+        let srv = PlaybackSessionPayload {
+            queue: vec![track],
+            current_index: 0,
+            position_ms: 45_000,
+            is_playing: true,
+            source_label: None,
+            device_name: Some("Desktop".into()),
+            updated_at: 2_000,
+        };
+        assert!(should_hydrate_server_session(Some(&srv), 5_000, true));
+        assert!(should_hydrate_server_session(Some(&srv), 1_000, false));
+        assert!(!should_hydrate_server_session(Some(&srv), 2_000, false));
+        assert!(!should_hydrate_server_session(Some(&srv), 3_000, false));
+    }
+
+    #[test]
+    fn is_quick_skip_checks_time_and_duration_bounds() {
+        assert!(!is_quick_skip(0.5, 180.0));
+        assert!(is_quick_skip(1.0, 30.0));
+        assert!(is_quick_skip(19.9, 180.0));
+        assert!(!is_quick_skip(20.0, 180.0));
+        assert!(!is_quick_skip(5.0, 29.9));
+        assert!(!is_quick_skip(f64::NAN, 180.0));
+    }
+
+    #[test]
+    fn apply_playback_feedback_refinement_preserves_history_and_current_and_dedupes() {
+        let mk = |id: &str| PlayerTrack {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: "Artist".into(),
+            duration_secs: Some(200),
+            ..Default::default()
+        };
+        let mut st = PlayerState::default();
+        st.shuffle = true;
+        st.hydrate_restored_session(
+            vec![mk("t0"), mk("t1"), mk("t2"), mk("t3"), mk("t4")],
+            1,
+            PlaybackStatus::Playing,
+        );
+
+        // Even if remove_song_ids mentions t0 (played) or t1 (current), neither may be removed.
+        // Only t2 and t4 (after current_index = 1) should be pruned; duplicates t1/t3 skipped.
+        let changed = apply_playback_feedback_refinement(
+            &mut st,
+            &["t0".into(), "t1".into(), "t2".into(), "t4".into()],
+            vec![mk("t1"), mk("t3"), mk("t5"), mk("t5"), mk("t6")],
+        );
+        assert!(changed);
+        let ids: Vec<&str> = st.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t0", "t1", "t3", "t5", "t6"]);
+        assert_eq!(st.queue_index, Some(1));
+        assert_eq!(st.current_track.as_ref().map(|t| t.id.as_str()), Some("t1"));
     }
 }

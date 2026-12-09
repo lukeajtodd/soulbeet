@@ -17,6 +17,8 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import org.soulbeet.app.BuildConfig
+import org.soulbeet.core.FfiTrack
+import org.soulbeet.media.PersistedTrackMetadata
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -359,6 +361,112 @@ data class MornyeAcquireBatchRequest(
 data class MornyeAcquireBatchResponse(
     val jobId: String,
     val queuedCount: Int,
+)
+
+enum class PlaybackFeedbackSignal(val wireValue: String) {
+    DROP("drop"),
+    QUICK_SKIP("quick_skip"),
+    LOW_RATING("low_rating"),
+}
+
+data class PlaybackQueueTrackDto(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val albumId: String? = null,
+    val coverArt: String? = null,
+    val duration: Long = 0L,
+    val genre: String? = null,
+    val rating: Int? = null,
+    val starred: Boolean = false,
+) {
+    fun toFfiTrack(): FfiTrack = FfiTrack(
+        id = id,
+        title = title.ifBlank { id },
+        artistId = null,
+        artistName = artist,
+        albumId = albumId,
+        albumName = album,
+        trackNumber = null,
+        discNumber = null,
+        durationSecs = duration.coerceAtLeast(0L),
+        year = null,
+        genre = genre,
+        bitRate = null,
+        suffix = null,
+        contentType = null,
+        sizeBytes = null,
+        coverArtId = coverArt ?: id.takeIf { it.isNotBlank() },
+        path = null,
+        starred = starred,
+        userRating = (rating ?: 0).toLong(),
+        playCount = 0L,
+        lastPlayedAt = null,
+        musicbrainzId = null,
+        isDiscovery = false,
+        updatedAt = 0L,
+    )
+
+    fun toPersistedTrackMetadata(): PersistedTrackMetadata = PersistedTrackMetadata(
+        id = id,
+        title = title.ifBlank { id },
+        artist = artist,
+        album = album,
+        albumId = albumId,
+        coverArtId = coverArt ?: id.takeIf { it.isNotBlank() },
+        durationSecs = duration.coerceAtLeast(0L),
+        genre = genre,
+        userRating = rating ?: 0,
+        starred = starred,
+        isDiscovery = false,
+    )
+
+    companion object {
+        fun fromPersistedMetadata(meta: PersistedTrackMetadata): PlaybackQueueTrackDto =
+            PlaybackQueueTrackDto(
+                id = meta.id,
+                title = meta.title,
+                artist = meta.artist,
+                album = meta.album,
+                albumId = meta.albumId,
+                coverArt = meta.coverArtId ?: meta.id.takeIf { it.isNotBlank() },
+                duration = meta.durationSecs.coerceAtLeast(0L),
+                genre = meta.genre,
+                rating = meta.userRating.takeIf { it > 0 },
+                starred = meta.starred,
+            )
+
+        fun fromFfiTrack(track: FfiTrack): PlaybackQueueTrackDto =
+            PlaybackQueueTrackDto(
+                id = track.id,
+                title = track.title,
+                artist = track.artistName,
+                album = track.albumName,
+                albumId = track.albumId,
+                coverArt = track.coverArtId ?: track.id.takeIf { it.isNotBlank() },
+                duration = track.durationSecs.coerceAtLeast(0L),
+                genre = track.genre,
+                rating = track.userRating.toInt().takeIf { it > 0 },
+                starred = track.starred,
+            )
+    }
+}
+
+data class ServerPlaybackSessionUi(
+    val queue: List<PlaybackQueueTrackDto>,
+    val currentIndex: Int,
+    val positionMs: Long,
+    val isPlaying: Boolean,
+    val sourceLabel: String?,
+    val deviceName: String?,
+    val updatedAt: Long,
+)
+
+data class PlaybackFeedbackResponseUi(
+    val ok: Boolean,
+    val removeSongIds: List<String>,
+    val replacementTracks: List<PlaybackQueueTrackDto>,
 )
 
 /**
@@ -1745,6 +1853,145 @@ class SoulbeetApiClient(
         }
     }
 
+    suspend fun getPlaybackSession(
+        config: PersistedAppConfig,
+    ): Result<ServerPlaybackSessionUi?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val request = Request.Builder()
+                .url("$base/api/playback/session")
+                .get()
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Playback session fetch failed (HTTP ${response.code})")
+                }
+                parsePlaybackSessionResponse(raw)
+            }
+        }
+    }
+
+    suspend fun putPlaybackSession(
+        config: PersistedAppConfig,
+        queue: List<PlaybackQueueTrackDto>,
+        currentIndex: Int,
+        positionMs: Long,
+        isPlaying: Boolean,
+        sourceLabel: String?,
+        deviceName: String? = "Android",
+        updatedAt: Long = System.currentTimeMillis(),
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val payload = serializePutPlaybackSessionRequest(
+                queue = queue,
+                currentIndex = currentIndex,
+                positionMs = positionMs,
+                isPlaying = isPlaying,
+                sourceLabel = sourceLabel,
+                deviceName = deviceName,
+                updatedAt = updatedAt,
+            ).toString()
+            val request = Request.Builder()
+                .url("$base/api/playback/session")
+                .put(payload.toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Playback session update failed (HTTP ${response.code})")
+                }
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                obj?.optBoolean("ok", true) ?: true
+            }
+        }
+    }
+
+    suspend fun postPlaybackHistory(
+        config: PersistedAppConfig,
+        songId: String,
+        title: String,
+        artist: String,
+        album: String,
+        albumId: String?,
+        coverArt: String?,
+        durationSecs: Long,
+        playedAt: Long = System.currentTimeMillis(),
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val body = JSONObject().apply {
+                put("song_id", songId)
+                put("title", title)
+                put("artist", artist)
+                put("album", album)
+                put("album_id", albumId?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+                put("cover_art", coverArt?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+                put("duration", durationSecs.coerceAtLeast(0L))
+                put("played_at", playedAt)
+            }
+            val request = Request.Builder()
+                .url("$base/api/playback/history")
+                .post(body.toString().toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Play history failed (HTTP ${response.code})")
+                }
+                true
+            }
+        }
+    }
+
+    suspend fun postPlaybackFeedback(
+        config: PersistedAppConfig,
+        songId: String?,
+        artist: String,
+        track: String,
+        genre: String?,
+        signal: PlaybackFeedbackSignal,
+        remainingQueueIds: List<String>?,
+    ): Result<PlaybackFeedbackResponseUi> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(config.serverUrl)
+            val body = JSONObject().apply {
+                if (!songId.isNullOrBlank()) {
+                    put("song_id", songId)
+                }
+                put("artist", artist)
+                put("track", track)
+                if (!genre.isNullOrBlank()) {
+                    put("genre", genre)
+                }
+                put("signal", signal.wireValue)
+                if (remainingQueueIds != null) {
+                    put("remaining_queue_ids", JSONArray(remainingQueueIds))
+                }
+            }
+            val request = Request.Builder()
+                .url("$base/api/playback/feedback")
+                .post(body.toString().toRequestBody(jsonMediaType))
+                .applyAuth(config)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException(extractErrorMessage(raw) ?: "Playback feedback failed (HTTP ${response.code})")
+                }
+                parsePlaybackFeedbackResponse(raw)
+            }
+        }
+    }
+
     private fun parseCandidateReasonLabel(reasonObj: JSONObject?): String? {
         if (reasonObj == null) return null
         return when (reasonObj.optNonNullString("kind")) {
@@ -2447,6 +2694,100 @@ class SoulbeetApiClient(
             return MornyeAcquireBatchResponse(
                 jobId = obj.optNonNullString("job_id").orEmpty(),
                 queuedCount = obj.optInt("queued_count", 0),
+            )
+        }
+
+        internal fun serializePlaybackQueueTrack(track: PlaybackQueueTrackDto): JSONObject =
+            JSONObject().apply {
+                put("id", track.id)
+                put("title", track.title)
+                put("artist", track.artist)
+                put("album", track.album)
+                put("album_id", track.albumId?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+                put("cover_art", track.coverArt?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+                put("duration", track.duration.coerceAtLeast(0L))
+                put("genre", track.genre?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+                put("rating", track.rating ?: JSONObject.NULL)
+                put("starred", track.starred)
+            }
+
+        internal fun parsePlaybackQueueTrack(obj: JSONObject): PlaybackQueueTrackDto? {
+            val id = obj.optNonNullString("id") ?: return null
+            return PlaybackQueueTrackDto(
+                id = id,
+                title = obj.optNonNullString("title") ?: id,
+                artist = obj.optNonNullString("artist").orEmpty(),
+                album = obj.optString("album", "").takeIf { !obj.isNull("album") }.orEmpty(),
+                albumId = obj.optNonNullString("album_id"),
+                coverArt = obj.optNonNullString("cover_art"),
+                duration = obj.optLong("duration", 0L).coerceAtLeast(0L),
+                genre = obj.optNonNullString("genre"),
+                rating = obj.optNullableInt("rating"),
+                starred = obj.optBoolean("starred", false),
+            )
+        }
+
+        internal fun serializePutPlaybackSessionRequest(
+            queue: List<PlaybackQueueTrackDto>,
+            currentIndex: Int,
+            positionMs: Long,
+            isPlaying: Boolean,
+            sourceLabel: String?,
+            deviceName: String?,
+            updatedAt: Long,
+        ): JSONObject = JSONObject().apply {
+            val queueArr = JSONArray()
+            for (t in queue) {
+                queueArr.put(serializePlaybackQueueTrack(t))
+            }
+            put("queue", queueArr)
+            put("current_index", currentIndex.coerceAtLeast(0))
+            put("position_ms", positionMs.coerceAtLeast(0L))
+            put("is_playing", isPlaying)
+            put("source_label", sourceLabel?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            put("device_name", deviceName?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            put("updated_at", updatedAt)
+        }
+
+        internal fun parsePlaybackSessionResponse(raw: String): ServerPlaybackSessionUi? {
+            val obj = JSONObject(raw)
+            if (!obj.has("session") || obj.isNull("session")) return null
+            val session = obj.optJSONObject("session") ?: return null
+            val queueArr = session.optJSONArray("queue") ?: JSONArray()
+            val queue = ArrayList<PlaybackQueueTrackDto>(queueArr.length())
+            for (i in 0 until queueArr.length()) {
+                val item = queueArr.optJSONObject(i) ?: continue
+                parsePlaybackQueueTrack(item)?.let(queue::add)
+            }
+            return ServerPlaybackSessionUi(
+                queue = queue,
+                currentIndex = session.optInt("current_index", 0).coerceAtLeast(0),
+                positionMs = session.optLong("position_ms", 0L).coerceAtLeast(0L),
+                isPlaying = session.optBoolean("is_playing", false),
+                sourceLabel = session.optNonNullString("source_label"),
+                deviceName = session.optNonNullString("device_name"),
+                updatedAt = session.optLong("updated_at", 0L),
+            )
+        }
+
+        internal fun parsePlaybackFeedbackResponse(raw: String): PlaybackFeedbackResponseUi {
+            val obj = JSONObject(raw)
+            val removeArr = obj.optJSONArray("remove_song_ids") ?: JSONArray()
+            val removeIds = ArrayList<String>(removeArr.length())
+            for (i in 0 until removeArr.length()) {
+                val id = removeArr.optString(i, "").trim()
+                if (id.isNotEmpty()) removeIds.add(id)
+            }
+            val repArr = obj.optJSONArray("replacement_tracks") ?: JSONArray()
+            val replacements = ArrayList<PlaybackQueueTrackDto>(repArr.length())
+            for (i in 0 until repArr.length()) {
+                val item = repArr.optJSONObject(i) ?: continue
+                parsePlaybackQueueTrack(item)?.let(replacements::add)
+            }
+            return PlaybackFeedbackResponseUi(
+                ok = obj.optBoolean("ok", true),
+                removeSongIds = removeIds,
+                replacementTracks = replacements,
             )
         }
     }

@@ -151,6 +151,7 @@ fn main() {
                     .merge(api::navidrome_proxy::router())
                     .merge(api::mornye::router())
                     .merge(api::jam_stream_router())
+                    .merge(api::playback_router())
                     .layer(CookieManagerLayer::new()),
             );
 

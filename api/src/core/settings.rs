@@ -284,10 +284,22 @@ async fn cleanup_stale_discovery_playlists(
         Vec::new()
     };
 
-    let should_cleanup_seasonal = !current.discovery_seasonal_enabled
+    let should_cleanup_seasonal_playlists = !current.discovery_seasonal_enabled
         && crate::core::contextual::has_stored_seasonal_playlist_ids_in(db, user_id)
             .await
             .unwrap_or(false);
+
+    let has_pending_seasonal = !current.discovery_seasonal_enabled
+        && DiscoveryTrackRow::pending_for_user_in(db, user_id)
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .any(|t| t.pack_slug.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            })
+            .unwrap_or(false);
+    let should_cleanup_seasonal_tracks = !current.discovery_seasonal_enabled
+        && (has_pending_seasonal
+            || (old.discovery_seasonal_enabled && update.discovery_seasonal_enabled == Some(false)));
 
     let should_reconcile_seasonal = update.discovery_seasonal_enabled == Some(true)
         && current.discovery_seasonal_enabled
@@ -296,86 +308,121 @@ async fn cleanup_stale_discovery_playlists(
             .map(|rows| rows.iter().any(|t| t.pack_slug.is_some()))
             .unwrap_or(false);
 
-    if profiles_to_delete.is_empty() && !should_cleanup_seasonal && !should_reconcile_seasonal {
+    if profiles_to_delete.is_empty()
+        && !should_cleanup_seasonal_playlists
+        && !should_cleanup_seasonal_tracks
+        && !should_reconcile_seasonal
+    {
         return;
     }
 
-    let navi = match navidrome.navidrome_of(&ctx.id()).await {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+    let navi_opt = navidrome.navidrome_of(&ctx.id()).await.ok();
 
     if !profiles_to_delete.is_empty() {
-        // An id is forgotten only once its playlist is gone, so a failed delete is tried again on
-        // the next change instead of leaving a playlist Soulful no longer knows.
-        let mut deleted = Vec::new();
-        for profile in &profiles_to_delete {
-            if let Some(playlist_id) = old_ids.get(profile) {
-                match navi.delete_smart_playlist(playlist_id).await {
-                    Ok(()) => {
-                        info!(
-                            "Deleted stale discovery playlist '{}' ({})",
-                            profile, playlist_id
-                        );
-                        deleted.push(profile);
+        if let Some(ref navi) = navi_opt {
+            // An id is forgotten only once its playlist is gone, so a failed delete is tried again on
+            // the next change instead of leaving a playlist Soulful no longer knows.
+            let mut deleted = Vec::new();
+            for profile in &profiles_to_delete {
+                if let Some(playlist_id) = old_ids.get(profile) {
+                    match navi.delete_smart_playlist(playlist_id).await {
+                        Ok(()) => {
+                            info!(
+                                "Deleted stale discovery playlist '{}' ({})",
+                                profile, playlist_id
+                            );
+                            deleted.push(profile);
+                        }
+                        // A non-admin's delete of an id Navidrome no longer has answers 500 "data not
+                        // found" (persistence/playlist_repository.go Delete), so a read tells.
+                        Err(e) => match navi.get_native_playlist(playlist_id).await {
+                            Ok(None) => deleted.push(profile),
+                            _ => warn!(
+                                "Failed to delete playlist '{}' ({}), its id is kept: {}",
+                                profile, playlist_id, e
+                            ),
+                        },
                     }
-                    // A non-admin's delete of an id Navidrome no longer has answers 500 "data not
-                    // found" (persistence/playlist_repository.go Delete), so a read tells.
-                    Err(e) => match navi.get_native_playlist(playlist_id).await {
-                        Ok(None) => deleted.push(profile),
-                        _ => warn!(
-                            "Failed to delete playlist '{}' ({}), its id is kept: {}",
-                            profile, playlist_id, e
-                        ),
-                    },
                 }
             }
-        }
 
-        let remaining: std::collections::HashMap<String, String> = old_ids
-            .into_iter()
-            .filter(|(k, _)| !deleted.contains(&k))
-            .collect();
-        let new_json = if remaining.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&remaining).unwrap_or_default())
-        };
-        if let Err(e) = sqlx::query(
-            "UPDATE user_settings SET discovery_navidrome_playlist_id = ? WHERE user_id = ?",
-        )
-        .bind(&new_json)
-        .bind(user_id)
-        .execute(db)
-        .await
-        {
-            warn!("Could not clear the discovery playlist ids of user {user_id}: {e}");
+            let remaining: std::collections::HashMap<String, String> = old_ids
+                .into_iter()
+                .filter(|(k, _)| !deleted.contains(&k))
+                .collect();
+            let new_json = if remaining.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&remaining).unwrap_or_default())
+            };
+            if let Err(e) = sqlx::query(
+                "UPDATE user_settings SET discovery_navidrome_playlist_id = ? WHERE user_id = ?",
+            )
+            .bind(&new_json)
+            .bind(user_id)
+            .execute(db)
+            .await
+            {
+                warn!("Could not clear the discovery playlist ids of user {user_id}: {e}");
+            }
         }
     }
 
-    if should_cleanup_seasonal {
-        if let Err(e) =
-            crate::core::contextual::cleanup_stale_seasonal_playlists_in(db, &navi, user_id).await
-        {
-            warn!("Could not clean up disabled seasonal playlists for user {user_id}: {e}");
-        }
-    } else if should_reconcile_seasonal {
-        if let Ok(Some(folder)) = Folder::get_for_user_in(db, user_id).await {
-            if let Ok(Some(discovery)) =
-                crate::core::discovery::discovery_place_in(db, &navi, music_path, &folder).await
+    if should_cleanup_seasonal_playlists {
+        if let Some(ref navi) = navi_opt {
+            if let Err(e) =
+                crate::core::contextual::cleanup_stale_seasonal_playlists_in(db, navi, user_id)
+                    .await
             {
-                if let Err(e) = crate::core::contextual::reconcile_seasonal_playlists_in(
+                warn!("Could not clean up disabled seasonal playlists for user {user_id}: {e}");
+            }
+        }
+    }
+
+    if should_cleanup_seasonal_tracks {
+        let removed_any = crate::core::contextual::cleanup_disabled_seasonal_tracks_in(
+            db,
+            &crate::import_queue::IMPORT_QUEUE,
+            user_id,
+        )
+        .await;
+        if removed_any {
+            crate::core::contextual::invalidate_library_snapshot_cache(user_id);
+            if let Some(ref navi) = navi_opt {
+                if let Err(e) = crate::core::scan::start_scan_for(
                     db,
-                    &navi,
-                    user_id,
-                    &discovery,
-                    chrono::Utc::now(),
+                    navidrome,
+                    &crate::core::scan::SCAN_ROLES,
+                    &ctx.id(),
+                    navi,
                 )
                 .await
                 {
                     warn!(
-                        "Could not restore seasonal playlists after re-enabling for user {user_id}: {e}"
+                        "Could not trigger Navidrome scan after seasonal cleanup for user {user_id}: {e}"
                     );
+                }
+            }
+        }
+    } else if should_reconcile_seasonal {
+        if let Some(ref navi) = navi_opt {
+            if let Ok(Some(folder)) = Folder::get_for_user_in(db, user_id).await {
+                if let Ok(Some(discovery)) =
+                    crate::core::discovery::discovery_place_in(db, navi, music_path, &folder).await
+                {
+                    if let Err(e) = crate::core::contextual::reconcile_seasonal_playlists_in(
+                        db,
+                        navi,
+                        user_id,
+                        &discovery,
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            "Could not restore seasonal playlists after re-enabling for user {user_id}: {e}"
+                        );
+                    }
                 }
             }
         }
@@ -783,5 +830,141 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.navidrome_playlist_id.as_deref(), Some("pl-active-1"));
+    }
+
+    #[tokio::test]
+    async fn turning_seasonal_mixes_off_cleans_pending_tracks_files_states_and_triggers_scan() {
+        let db = test_db::migrated().await;
+        let alice = test_ctx("alice");
+        let tmp = tempfile::tempdir().unwrap();
+        let music_dir = tmp.path().join("music/alice");
+        let seasonal_file = music_dir.join("Discovery/Seasonal/winter_holiday/Winter Act/01.flac");
+        let rolling_file = music_dir.join("Discovery/Balanced/Other Act/02.flac");
+        std::fs::create_dir_all(seasonal_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(rolling_file.parent().unwrap()).unwrap();
+        std::fs::write(&seasonal_file, b"audio-seasonal").unwrap();
+        std::fs::write(&rolling_file, b"audio-rolling").unwrap();
+
+        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES ('alice', 'alice', 'h', 'user')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let folder_id = "alice-music";
+        sqlx::query("INSERT INTO folders (id, user_id, name, path) VALUES (?, 'alice', 'Music', ?)")
+            .bind(folder_id)
+            .bind(music_dir.to_string_lossy().as_ref())
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO discovery_tracks \
+                (id, song_id, title, artist, album, path, folder_id, profile, status, pack_slug) \
+             VALUES \
+                ('dt-seas-1', 'nd-seas-1', 'Snowfall', 'Winter Act', 'Xmas', ?, ?, 'Seasonal:winter_holiday', 'Pending', 'winter_holiday'), \
+                ('dt-roll-1', 'nd-roll-1', 'Keep Rolling', 'Other Act', 'LP', ?, ?, 'Balanced', 'Pending', NULL)",
+        )
+        .bind(seasonal_file.to_string_lossy().as_ref())
+        .bind(folder_id)
+        .bind(rolling_file.to_string_lossy().as_ref())
+        .bind(folder_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        ContextualMixStateRow::upsert_playlist_id_in(
+            &db,
+            "alice",
+            "winter_holiday",
+            Some("pl-seasonal-1"),
+            Some("2027-01-05"),
+        )
+        .await
+        .unwrap();
+        ContextualMixStateRow::upsert_playlist_id_in(
+            &db,
+            "alice",
+            "drive",
+            Some("pl-moment-1"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let navi = NavidromeStub::start();
+        navi.answer(
+            "/rest/getUser",
+            &[r#"{"subsonic-response":{"status":"ok","user":{"username":"alice","adminRole":true}}}"#],
+        );
+        navi.answer(
+            "/rest/startScan",
+            &[r#"{"subsonic-response":{"status":"ok","scanStatus":{"scanning":true,"count":1}}}"#],
+        );
+        let of = NavidromeFor(Ok(navi.client()));
+
+        let saved = update_in(
+            &db,
+            &of,
+            None,
+            &alice,
+            UpdateUserSettings {
+                discovery_seasonal_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!saved.discovery_seasonal_enabled);
+
+        assert!(!seasonal_file.exists(), "seasonal audio file must be unlinked");
+        assert!(
+            !music_dir.join("Discovery/Seasonal").exists(),
+            "empty Discovery/Seasonal directory tree must be pruned"
+        );
+        assert!(rolling_file.exists(), "rolling discovery file must stay untouched");
+
+        let seas_status: String =
+            sqlx::query_scalar("SELECT status FROM discovery_tracks WHERE id = 'dt-seas-1'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(seas_status, "Removed");
+
+        let roll_status: String =
+            sqlx::query_scalar("SELECT status FROM discovery_tracks WHERE id = 'dt-roll-1'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(roll_status, "Pending");
+
+        assert!(
+            ContextualMixStateRow::get_in(&db, "alice", "winter_holiday")
+                .await
+                .unwrap()
+                .is_none(),
+            "cleaned seasonal contextual_mix_states row must be deleted"
+        );
+        assert!(
+            ContextualMixStateRow::get_in(&db, "alice", "drive")
+                .await
+                .unwrap()
+                .is_some(),
+            "moment contextual_mix_states row must remain"
+        );
+
+        let rejections: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM discovery_rejections WHERE user_id = 'alice'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            rejections, 0,
+            "disabling seasonal mixes must not permanently blacklist seasonal tracks"
+        );
+
+        assert!(
+            navi.asked().iter().any(|p| p.contains("startScan")),
+            "Navidrome scan should be triggered best-effort; asked={:?}",
+            navi.asked()
+        );
     }
 }

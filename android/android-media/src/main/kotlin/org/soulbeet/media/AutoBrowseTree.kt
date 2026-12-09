@@ -1,6 +1,7 @@
 package org.soulbeet.media
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
@@ -85,6 +86,8 @@ object AutoBrowseTree {
     const val EXTRA_PARENT_BROWSE_ID: String = "org.soulbeet.media.extra.PARENT_BROWSE_ID"
     const val EXTRA_SLEEVE_SLUG: String = "org.soulbeet.media.extra.SLEEVE_SLUG"
     const val EXTRA_RAW_ALBUM_NAME: String = "org.soulbeet.media.extra.RAW_ALBUM_NAME"
+    const val EXTRA_ALBUM_ID: String = "org.soulbeet.media.extra.ALBUM_ID"
+    const val EXTRA_GENRE: String = "org.soulbeet.media.extra.GENRE"
 
     const val EXTRAS_KEY_CONTENT_STYLE_SUPPORTED: String =
         "android.media.browse.CONTENT_STYLE_SUPPORTED"
@@ -341,6 +344,12 @@ object AutoBrowseTree {
             if (track.albumName.isNotBlank()) {
                 putString(EXTRA_RAW_ALBUM_NAME, track.albumName)
             }
+            if (!track.albumId.isNullOrBlank()) {
+                putString(EXTRA_ALBUM_ID, track.albumId)
+            }
+            if (!track.genre.isNullOrBlank()) {
+                putString(EXTRA_GENRE, track.genre)
+            }
             if (isOfflineCached) {
                 putLong(EXTRAS_KEY_DOWNLOAD_STATUS, EXTRAS_VALUE_DOWNLOAD_STATUS_DOWNLOADED)
             }
@@ -408,6 +417,7 @@ object AutoBrowseTree {
         artAuthority: String,
         offlineOnly: Boolean = core.isOfflineOnly(),
         packageName: String? = null,
+        context: Context? = null,
     ): PagedChildrenResult {
         if (parentId == ROOT_ID) {
             val rootTabs = mapRootTabs(core.autoRootTabs(), artAuthority, packageName)
@@ -415,7 +425,7 @@ object AutoBrowseTree {
         }
 
         if (parentId == RECENT_ROOT_ID) {
-            val restored = PlaybackSessionStore.restoreSession(core, artAuthority)
+            val restored = PlaybackSessionStore.restoreSession(core, artAuthority, context = context)
                 ?: return PagedChildrenResult(emptyList(), 0)
             val lastPlayed = restored.items.getOrNull(restored.startIndex)
                 ?: return PagedChildrenResult(emptyList(), 0)

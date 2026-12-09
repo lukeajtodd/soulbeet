@@ -36,14 +36,21 @@ use uuid::Uuid;
 
 use crate::auth::{UserCtx, UserId};
 use crate::core::database_failure;
-use crate::core::discovery::{expires_at_with_seasonal, parse_profiles, SeasonalExpiryLookup};
+use crate::core::delete_guard::staging::{remove_staged_in, StagedOutcome};
+use crate::core::discovery::{
+    expires_at_with_seasonal, is_not_pending, parse_profiles, staging_root, SeasonalExpiryLookup,
+};
 use crate::core::index::NavidromeOf;
 use crate::core::library::{navidrome_failure, navidrome_for, NavidromePlace};
+use crate::import_queue::ImportQueue;
 use crate::models::contextual::{
-    ContextualMixDefinitionRow, ContextualMixStateRow, UserCultureProfileRow,
+    ContextualMixDefinitionRow, ContextualMixStateRow, DiscoveryRejectionRow,
+    UserCultureProfileRow,
 };
 use crate::models::discovery_playlist::DiscoveryTrackRow;
+use crate::models::folder::Folder;
 use crate::models::navidrome_library::NavidromeLibraryRow;
+use crate::models::playback::NegativeFeedbackPenalties;
 use crate::models::user_settings::UserSettings;
 use crate::services::NavidromeLookupError;
 
@@ -350,14 +357,14 @@ fn canonical_slug(raw: &str) -> Result<String, Failure> {
 }
 
 /// Normalizes a Subsonic/DB rating into `1..=5` (`0` means unrated -> `None`).
-fn normalized_rating(raw: Option<u8>) -> Option<u8> {
+pub(crate) fn normalized_rating(raw: Option<u8>) -> Option<u8> {
     raw.filter(|&r| (1..=5).contains(&r))
 }
 
 /// True when `path` sits inside a staged `Discovery/` directory (delegates to the shared
 /// path classifier so owned albums titled `Discovery`, such as
 /// `Daft Punk/Discovery/01 One More Time.flac`, are never misclassified as staged).
-fn is_staged_discovery_path(path: &str) -> bool {
+pub(crate) fn is_staged_discovery_path(path: &str) -> bool {
     shared::recommendation::is_discovery_path(path)
 }
 
@@ -1650,10 +1657,13 @@ fn sort_owned_candidates<T>(
     user_id: &str,
     mix_slug: &str,
     date_key: &str,
+    penalties: &NegativeFeedbackPenalties,
 ) {
     match sort_order {
         MixSortOrder::RatingThenPlays => {
             items.sort_by_key(|(s, _)| {
+                let p_tier =
+                    penalties.penalty_tier_tags(s.artist.as_deref().unwrap_or(""), s.all_genres());
                 let plays = s.play_count.unwrap_or(0);
                 let tier: u8 = match normalized_rating(s.user_rating) {
                     Some(5) => 0,
@@ -1663,23 +1673,28 @@ fn sort_owned_candidates<T>(
                     _ if plays >= 1 => 3,
                     _ => 4,
                 };
-                (tier, daily_track_hash(user_id, mix_slug, date_key, &s.id))
+                (p_tier, tier, daily_track_hash(user_id, mix_slug, date_key, &s.id))
             });
         }
         MixSortOrder::OldestPlayedFirst => {
             items.sort_by_key(|(s, _)| {
+                let p_tier =
+                    penalties.penalty_tier_tags(s.artist.as_deref().unwrap_or(""), s.all_genres());
                 let window = parse_rfc3339_utc(s.played.as_deref())
                     .map(|dt| dt.timestamp().div_euclid(30 * 86_400))
                     .unwrap_or(i64::MAX);
-                (window, daily_track_hash(user_id, mix_slug, date_key, &s.id))
+                (p_tier, window, daily_track_hash(user_id, mix_slug, date_key, &s.id))
             });
         }
         MixSortOrder::NewestAddedFirst => {
             items.sort_by_key(|(s, _)| {
+                let p_tier =
+                    penalties.penalty_tier_tags(s.artist.as_deref().unwrap_or(""), s.all_genres());
                 let window = parse_rfc3339_utc(s.created.as_deref())
                     .map(|dt| dt.timestamp().div_euclid(7 * 86_400))
                     .unwrap_or(i64::MIN);
                 (
+                    p_tier,
                     std::cmp::Reverse(window),
                     daily_track_hash(user_id, mix_slug, date_key, &s.id),
                 )
@@ -1693,12 +1708,33 @@ fn sort_owned_candidates<T>(
 /// daily deterministic jitter, and `MAX_TRACKS_PER_ARTIST` cap. Shared by both
 /// `list_active_contextual_mixes_in` (for exact playable `track_count`) and
 /// `resolve_contextual_mix_playlist_in` so card counts always match the resolved playlist.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_contextual_mix_tracks(
     user_id: &str,
     def: &ContextualMixDefinition,
     library: Option<&[SubsonicSong]>,
     pending: &[DiscoveryTrack],
     now: chrono::DateTime<Utc>,
+) -> Vec<ContextualMixTrack> {
+    build_contextual_mix_tracks_with_feedback(
+        user_id,
+        def,
+        library,
+        pending,
+        now,
+        &HashSet::new(),
+        &NegativeFeedbackPenalties::default(),
+    )
+}
+
+fn build_contextual_mix_tracks_with_feedback(
+    user_id: &str,
+    def: &ContextualMixDefinition,
+    library: Option<&[SubsonicSong]>,
+    pending: &[DiscoveryTrack],
+    now: chrono::DateTime<Utc>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
 ) -> Vec<ContextualMixTrack> {
     let target = def.target_tracks as usize;
     let date_key = now.format("%Y-%m-%d").to_string();
@@ -1730,6 +1766,12 @@ fn build_contextual_mix_tracks(
                 continue;
             }
             let key = CandidateSet::key(&dt.artist, &dt.title);
+            if rejected_keys.contains(&key) || penalties.is_artist_suppressed(&dt.artist) {
+                continue;
+            }
+            if matches!(nav_song.and_then(|s| s.user_rating), Some(1..=2)) {
+                continue;
+            }
             if !seen_keys.insert(key) {
                 continue;
             }
@@ -1793,7 +1835,11 @@ fn build_contextual_mix_tracks(
                         continue;
                     }
                     let artist_ref = song.artist.as_deref().unwrap_or("");
-                    if pending_keys.contains(&CandidateSet::key(artist_ref, &song.title)) {
+                    let song_key = CandidateSet::key(artist_ref, &song.title);
+                    if pending_keys.contains(&song_key)
+                        || rejected_keys.contains(&song_key)
+                        || penalties.is_artist_suppressed(artist_ref)
+                    {
                         continue;
                     }
                     if song.path.as_deref().is_some_and(is_staged_discovery_path) {
@@ -1809,7 +1855,14 @@ fn build_contextual_mix_tracks(
                     .as_ref()
                     .map(|r| r.sort_order)
                     .unwrap_or_default();
-                sort_owned_candidates(&mut matched, sort_order, user_id, &def.slug, &date_key);
+                sort_owned_candidates(
+                    &mut matched,
+                    sort_order,
+                    user_id,
+                    &def.slug,
+                    &date_key,
+                    penalties,
+                );
 
                 for (song, matched_tag) in matched {
                     if owned_tracks.len() >= owned_cap {
@@ -1879,7 +1932,11 @@ fn build_contextual_mix_tracks(
                         continue;
                     }
                     let artist_ref = song.artist.as_deref().unwrap_or("");
-                    if pending_keys.contains(&CandidateSet::key(artist_ref, &song.title)) {
+                    let song_key = CandidateSet::key(artist_ref, &song.title);
+                    if pending_keys.contains(&song_key)
+                        || rejected_keys.contains(&song_key)
+                        || penalties.is_artist_suppressed(artist_ref)
+                    {
                         continue;
                     }
                     if song.path.as_deref().is_some_and(is_staged_discovery_path) {
@@ -1914,8 +1971,22 @@ fn build_contextual_mix_tracks(
                     .as_ref()
                     .map(|r| r.sort_order)
                     .unwrap_or_default();
-                sort_owned_candidates(&mut matched, sort_order, user_id, &def.slug, &date_key);
-                sort_owned_candidates(&mut fallback, sort_order, user_id, &def.slug, &date_key);
+                sort_owned_candidates(
+                    &mut matched,
+                    sort_order,
+                    user_id,
+                    &def.slug,
+                    &date_key,
+                    penalties,
+                );
+                sort_owned_candidates(
+                    &mut fallback,
+                    sort_order,
+                    user_id,
+                    &def.slug,
+                    &date_key,
+                    penalties,
+                );
 
                 let ordered = if strict_match {
                     matched
@@ -1983,6 +2054,12 @@ fn build_contextual_mix_tracks(
                 continue;
             }
             let key = CandidateSet::key(&dt.artist, &dt.title);
+            if rejected_keys.contains(&key) || penalties.is_artist_suppressed(&dt.artist) {
+                continue;
+            }
+            if matches!(nav_song.and_then(|s| s.user_rating), Some(1..=2)) {
+                continue;
+            }
             if !seen_keys.insert(key) {
                 continue;
             }
@@ -2056,6 +2133,8 @@ fn summarize_definition(
     now: chrono::DateTime<Utc>,
     precomputed_track_count: Option<u32>,
     weather: Option<&WeatherSnapshot>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
 ) -> ContextualMixSummary {
     let steering = state
         .map(|s| CultureSteering::parse(&s.steering))
@@ -2073,8 +2152,18 @@ fn summarize_definition(
         Some((from, until, exp)) => (Some(from), Some(until), Some(exp)),
         None => (None, None, state.and_then(|s| s.expires_at.clone())),
     };
-    let track_count = precomputed_track_count
-        .unwrap_or_else(|| build_contextual_mix_tracks(user_id, def, library, pending, now).len() as u32);
+    let track_count = precomputed_track_count.unwrap_or_else(|| {
+        build_contextual_mix_tracks_with_feedback(
+            user_id,
+            def,
+            library,
+            pending,
+            now,
+            rejected_keys,
+            penalties,
+        )
+        .len() as u32
+    });
     let weather_badge = if !def.weather_conditions.is_empty() {
         weather
             .filter(|w| def.weather_conditions.contains(&w.condition))
@@ -2120,6 +2209,8 @@ fn build_rolling_mix_tracks(
     profile: DiscoveryProfile,
     library: Option<&[SubsonicSong]>,
     pending: &[DiscoveryTrack],
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
 ) -> Vec<ContextualMixTrack> {
     let profile_name = profile.name();
     let song_by_id: HashMap<&str, &SubsonicSong> = library
@@ -2140,6 +2231,9 @@ fn build_rolling_mix_tracks(
             continue;
         }
         let key = CandidateSet::key(&dt.artist, &dt.title);
+        if rejected_keys.contains(&key) || penalties.is_artist_suppressed(&dt.artist) {
+            continue;
+        }
         if !seen_keys.insert(key) {
             continue;
         }
@@ -2383,6 +2477,13 @@ pub(crate) async fn list_active_contextual_mixes_in(
         }
     }
 
+    let rejected_keys = DiscoveryRejectionRow::keys_for_user_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+    let penalties = NegativeFeedbackPenalties::load_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+
     let mut seasonal: Vec<(u32, ContextualMixSummary)> = Vec::new();
     let mut moments: Vec<((u8, u16), ContextualMixSummary)> = Vec::new();
 
@@ -2397,6 +2498,8 @@ pub(crate) async fn list_active_contextual_mixes_in(
             now,
             None,
             weather.as_ref(),
+            &rejected_keys,
+            &penalties,
         );
         match def.kind {
             ContextualMixKind::Seasonal => {
@@ -2455,9 +2558,14 @@ pub(crate) async fn list_active_contextual_mixes_in(
 
     // Rolling Personal Mixes (count ONLY reconciled playable pending tracks matching resolve)
     for profile in parse_profiles(&settings.discovery_profiles) {
-        let playable_count =
-            build_rolling_mix_tracks(profile, library.as_deref().map(Vec::as_slice), &pending)
-                .len() as u32;
+        let playable_count = build_rolling_mix_tracks(
+            profile,
+            library.as_deref().map(Vec::as_slice),
+            &pending,
+            &rejected_keys,
+            &penalties,
+        )
+        .len() as u32;
         mixes.push(summarize_rolling_profile(profile, &settings, playable_count));
     }
 
@@ -2547,6 +2655,12 @@ pub(crate) async fn steer_seasonal_pack_in(
             reconcile_discovery_song_ids_in(db, songs, music_path, &mut pending).await;
         }
     }
+    let rejected_keys = DiscoveryRejectionRow::keys_for_user_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+    let penalties = NegativeFeedbackPenalties::load_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
     Ok(summarize_definition(
         &ctx.user_id,
         &def,
@@ -2557,6 +2671,8 @@ pub(crate) async fn steer_seasonal_pack_in(
         now,
         None,
         None,
+        &rejected_keys,
+        &penalties,
     ))
 }
 
@@ -2931,6 +3047,101 @@ pub(crate) async fn cleanup_stale_seasonal_playlists_in(
     Ok(())
 }
 
+/// Cleans up any `Pending` seasonal discovery tracks (`pack_slug IS NOT NULL`) when seasonal
+/// mixes are disabled: safely unlinks staged files under `Discovery/Seasonal`, prunes empty
+/// parent dirs, marks rows `Removed` in `discovery_tracks`, and deletes their
+/// `contextual_mix_states` rows. Returns `true` when at least one track file was removed.
+pub(crate) async fn cleanup_disabled_seasonal_tracks_in(
+    db: &SqlitePool,
+    queue: &ImportQueue,
+    user_id: &str,
+) -> bool {
+    let pending = match DiscoveryTrackRow::pending_for_user_in(db, user_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!("Could not load pending discovery tracks for seasonal cleanup ({user_id}): {e}");
+            return false;
+        }
+    };
+    let seasonal_tracks: Vec<DiscoveryTrack> = pending
+        .into_iter()
+        .filter(|t| t.pack_slug.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .collect();
+    if seasonal_tracks.is_empty() {
+        return false;
+    }
+
+    let folders = match Folder::get_all_by_user_in(db, user_id).await {
+        Ok(list) => list,
+        Err(e) => {
+            warn!("Could not load folders for seasonal cleanup ({user_id}): {e}");
+            Vec::new()
+        }
+    };
+    let folder_by_id: HashMap<&str, &Folder> =
+        folders.iter().map(|f| (f.id.as_str(), f)).collect();
+
+    let mut cleaned_slugs: HashSet<String> = HashSet::new();
+    let mut slug_dirs: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut seasonal_dirs: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut removed_any = false;
+
+    for track in &seasonal_tracks {
+        if let Some(slug) = track.pack_slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cleaned_slugs.insert(slug.to_string());
+        }
+        if let Some(folder) = folder_by_id.get(track.folder_id.as_str()).copied() {
+            let slug_root = staging_root(folder, track);
+            let seasonal_root = Path::new(&folder.discovery_path()).join("Seasonal");
+            match remove_staged_in(db, queue, track, folder, StagedOutcome::SeasonalDisabled).await {
+                Ok(()) => {
+                    removed_any = true;
+                    slug_dirs.insert(slug_root);
+                    seasonal_dirs.insert(seasonal_root);
+                }
+                Err(f) if is_not_pending(&f) => {}
+                Err(f) => {
+                    warn!(
+                        "Could not unlink disabled seasonal track '{}' ({}) for user {}: {}",
+                        track.title,
+                        track.path,
+                        user_id,
+                        crate::core::logged(&f)
+                    );
+                    if let Err(e) =
+                        DiscoveryTrackRow::update_status_in(db, &track.id, &DiscoveryStatus::Removed)
+                            .await
+                    {
+                        warn!("Could not mark disabled seasonal track '{}' removed: {e}", track.id);
+                    }
+                }
+            }
+        } else if let Err(e) =
+            DiscoveryTrackRow::update_status_in(db, &track.id, &DiscoveryStatus::Removed).await
+        {
+            warn!("Could not mark disabled seasonal track '{}' removed: {e}", track.id);
+        }
+    }
+
+    for dir in slug_dirs {
+        let _ = tokio::fs::remove_dir(&dir).await;
+    }
+    for dir in seasonal_dirs {
+        let _ = tokio::fs::remove_dir(&dir).await;
+    }
+
+    for slug in cleaned_slugs {
+        if let Err(e) = ContextualMixStateRow::delete_in(db, user_id, &slug).await {
+            warn!(
+                "Could not delete contextual_mix_states row '{}' for user {}: {}",
+                slug, user_id, e
+            );
+        }
+    }
+
+    removed_any
+}
+
 /// Resolves a playable blended playlist for any contextual mix slug:
 /// - For Moment/hybrid mixes (`owned_ratio > 0`): selects owned Navidrome songs matching the mix's
 ///   `theme_tags` (excluding disliked songs and staged `Discovery/` / pending discovery rows,
@@ -2993,10 +3204,18 @@ pub(crate) async fn resolve_contextual_mix_playlist_in(
                         reconcile_discovery_song_ids_in(db, songs, music_path, &mut pending).await;
                     }
                 }
+                let rejected_keys = DiscoveryRejectionRow::keys_for_user_in(db, &ctx.user_id)
+                    .await
+                    .unwrap_or_default();
+                let penalties = NegativeFeedbackPenalties::load_in(db, &ctx.user_id)
+                    .await
+                    .unwrap_or_default();
                 let tracks = build_rolling_mix_tracks(
                     profile,
                     library.as_deref().map(Vec::as_slice),
                     &pending,
+                    &rejected_keys,
+                    &penalties,
                 );
                 let summary = summarize_rolling_profile(profile, &settings, tracks.len() as u32);
                 return Ok(ContextualMixPlaylist {
@@ -3074,12 +3293,21 @@ pub(crate) async fn resolve_contextual_mix_playlist_in(
         }
     }
 
-    let tracks = build_contextual_mix_tracks(
+    let rejected_keys = DiscoveryRejectionRow::keys_for_user_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+    let penalties = NegativeFeedbackPenalties::load_in(db, &ctx.user_id)
+        .await
+        .unwrap_or_default();
+
+    let tracks = build_contextual_mix_tracks_with_feedback(
         &ctx.user_id,
         &def,
         library.as_deref().map(Vec::as_slice),
         &pending,
         now,
+        &rejected_keys,
+        &penalties,
     );
 
     // Optionally materialize as a real static Navidrome playlist (ONLY for Moment mixes and ONLY
@@ -3158,6 +3386,8 @@ pub(crate) async fn resolve_contextual_mix_playlist_in(
         now,
         Some(tracks.len() as u32),
         None,
+        &rejected_keys,
+        &penalties,
     );
 
     Ok(ContextualMixPlaylist {
@@ -3180,6 +3410,15 @@ pub(crate) async fn list_triage_queue_in(
     let mut pending = DiscoveryTrackRow::pending_for_user_in(db, user_id)
         .await
         .map_err(|e| database_failure(Stage::Input, e))?;
+    if !settings.discovery_seasonal_enabled {
+        pending.retain(|t| {
+            t.pack_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        });
+    }
     reconcile_and_hydrate_discovery_tracks_in(db, navidrome, music_path, user_id, &mut pending)
         .await;
     let lifetimes = settings.parse_lifetime_days();
@@ -3316,6 +3555,7 @@ fn make_seed_radio_candidate(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_owned_similar_artist_track(
     shuffled_songs: &[&SubsonicSong],
     artist_key: &str,
@@ -3323,6 +3563,8 @@ fn collect_owned_similar_artist_track(
     limit: usize,
     owned_tracks: &mut Vec<SeedRadioTrack>,
     owned_keys: &mut HashSet<String>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
 ) {
     for &song in shuffled_songs {
         if owned_tracks.len() >= limit {
@@ -3335,9 +3577,12 @@ fn collect_owned_similar_artist_track(
             continue;
         }
         let artist_name = song.artist.as_deref().unwrap_or("");
+        if penalties.is_artist_suppressed(artist_name) {
+            continue;
+        }
         if artist_matches_key(artist_name, artist_key, None) {
             let key = CandidateSet::key(artist_name, &song.title);
-            if owned_keys.insert(key) {
+            if !rejected_keys.contains(&key) && owned_keys.insert(key) {
                 owned_tracks.push(subsonic_to_seed_radio_track(
                     song,
                     CandidateReason::SimilarArtist {
@@ -3352,10 +3597,13 @@ fn collect_owned_similar_artist_track(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_unowned_candidate(
-    cand: Candidate,
+    mut cand: Candidate,
     library_keys: &HashSet<String>,
     owned_keys: &HashSet<String>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
     seen_prefetch: &mut HashSet<String>,
     prefetch_candidates: &mut Vec<Candidate>,
     overflow_prefetch: &mut Vec<Candidate>,
@@ -3363,9 +3611,14 @@ fn push_unowned_candidate(
     took_primary: &mut bool,
 ) {
     let key = CandidateSet::key(&cand.artist, &cand.track);
-    if library_keys.contains(&key) || owned_keys.contains(&key) {
+    if library_keys.contains(&key)
+        || owned_keys.contains(&key)
+        || rejected_keys.contains(&key)
+        || penalties.is_artist_suppressed(&cand.artist)
+    {
         return;
     }
+    cand.score *= penalties.score_multiplier(&cand.artist, cand.primary_genre.as_deref());
     if !*took_primary && prefetch_candidates.len() < prefetch_cap {
         if seen_prefetch.insert(key) {
             prefetch_candidates.push(cand);
@@ -3411,6 +3664,8 @@ async fn deezer_seed_radio_fallback(
     limit: usize,
     prefetch_cap: usize,
     library_keys: &HashSet<String>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
     owned_tracks: &mut Vec<SeedRadioTrack>,
     owned_keys: &mut HashSet<String>,
     similar_artist_keys: &mut HashSet<String>,
@@ -3497,16 +3752,19 @@ async fn deezer_seed_radio_fallback(
                     let key = CandidateSet::key(&tr.artist.name, &tr.title);
                     if !library_keys.contains(&key)
                         && !owned_keys.contains(&key)
+                        && !rejected_keys.contains(&key)
+                        && !penalties.is_artist_suppressed(&tr.artist.name)
                         && seen_prefetch.insert(key)
                     {
                         let album = (!tr.album.title.trim().is_empty()).then_some(tr.album.title);
+                        let score = 0.85 * penalties.score_multiplier(&tr.artist.name, None);
                         prefetch_candidates.push(make_seed_radio_candidate(
                             tr.artist.name,
                             tr.title,
                             album,
                             None,
                             None,
-                            0.85,
+                            score,
                             "seed_radio_deezer",
                             CandidateReason::MoreFromArtist {
                                 artist: seed_artist.to_string(),
@@ -3521,6 +3779,9 @@ async fn deezer_seed_radio_fallback(
 
     let total = related.len() as f64;
     for (idx, mut rel) in related.into_iter().enumerate() {
+        if penalties.is_artist_suppressed(&rel.name) {
+            continue;
+        }
         similar_artist_keys.insert(rel.key.clone());
         collect_owned_similar_artist_track(
             shuffled_songs,
@@ -3529,6 +3790,8 @@ async fn deezer_seed_radio_fallback(
             limit,
             owned_tracks,
             owned_keys,
+            rejected_keys,
+            penalties,
         );
 
         if prefetch_candidates.len() >= prefetch_cap {
@@ -3561,6 +3824,8 @@ async fn deezer_seed_radio_fallback(
                         cand,
                         library_keys,
                         owned_keys,
+                        rejected_keys,
+                        penalties,
                         seen_prefetch,
                         prefetch_candidates,
                         overflow_prefetch,
@@ -3590,6 +3855,8 @@ async fn deezer_seed_radio_fallback(
                 cand,
                 library_keys,
                 owned_keys,
+                rejected_keys,
+                penalties,
                 seen_prefetch,
                 prefetch_candidates,
                 overflow_prefetch,
@@ -3611,6 +3878,8 @@ async fn blend_sparse_pending_discovery_tracks(
     seed_genres: &HashSet<String>,
     all_songs: &[SubsonicSong],
     sparse_target: usize,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
     owned_tracks: &mut Vec<SeedRadioTrack>,
     owned_keys: &mut HashSet<String>,
 ) {
@@ -3666,7 +3935,14 @@ async fn blend_sparse_pending_discovery_tracks(
             return false;
         }
         let artist_name = song.artist.as_deref().unwrap_or(&dt.artist);
+        if penalties.is_artist_suppressed(artist_name) || penalties.is_artist_suppressed(&dt.artist) {
+            return false;
+        }
         let key = CandidateSet::key(artist_name, &song.title);
+        let dt_key = CandidateSet::key(&dt.artist, &dt.title);
+        if rejected_keys.contains(&key) || rejected_keys.contains(&dt_key) {
+            return false;
+        }
         if !owned_keys.insert(key) {
             return false;
         }
@@ -3886,8 +4162,25 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
         .map(|s| CandidateSet::key(s.artist.as_deref().unwrap_or(""), &s.title))
         .collect();
 
+    let (rejected_keys, penalties) = if let Some(pool) = db {
+        let rej = DiscoveryRejectionRow::keys_for_user_in(pool, &ctx.user_id)
+            .await
+            .unwrap_or_default();
+        let pen = NegativeFeedbackPenalties::load_in(pool, &ctx.user_id)
+            .await
+            .unwrap_or_default();
+        (rej, pen)
+    } else {
+        (HashSet::new(), NegativeFeedbackPenalties::default())
+    };
+
     let mut shuffled_songs: Vec<&SubsonicSong> = all_songs.iter().collect();
     shuffled_songs.shuffle(&mut rand::rng());
+    if !penalties.is_empty() {
+        shuffled_songs.sort_by_key(|s| {
+            penalties.penalty_tier_tags(s.artist.as_deref().unwrap_or(""), s.all_genres())
+        });
+    }
 
     // Prefer exact seed-artist owned tracks first, then primary-artist collab matches.
     for &match_primary in &[false, true] {
@@ -3905,6 +4198,9 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
                 continue;
             }
             let artist_name = song.artist.as_deref().unwrap_or("");
+            if penalties.is_artist_suppressed(artist_name) {
+                continue;
+            }
             let is_match = if match_primary {
                 artist_matches_key(
                     artist_name,
@@ -3916,7 +4212,7 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
             };
             if is_match {
                 let key = CandidateSet::key(artist_name, &song.title);
-                if owned_keys.insert(key) {
+                if !rejected_keys.contains(&key) && owned_keys.insert(key) {
                     owned_tracks.push(subsonic_to_seed_radio_track(
                         song,
                         CandidateReason::MoreFromArtist {
@@ -3951,6 +4247,9 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
 
     if !mb_neighbours.is_empty() {
         for neighbour in &mb_neighbours {
+            if penalties.is_artist_suppressed(&neighbour.artist.name) {
+                continue;
+            }
             let n_key = discovery_name(&neighbour.artist.name);
             if !n_key.is_empty()
                 && n_key != seed_artist_key
@@ -3965,6 +4264,8 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
                 limit,
                 &mut owned_tracks,
                 &mut owned_keys,
+                &rejected_keys,
+                &penalties,
             );
 
             if prefetch_candidates.len() < prefetch_cap {
@@ -3993,6 +4294,8 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
                                 cand,
                                 &library_keys,
                                 &owned_keys,
+                                &rejected_keys,
+                                &penalties,
                                 &mut seen_prefetch,
                                 &mut prefetch_candidates,
                                 &mut overflow_prefetch,
@@ -4015,6 +4318,8 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
             limit,
             prefetch_cap,
             &library_keys,
+            &rejected_keys,
+            &penalties,
             &mut owned_tracks,
             &mut owned_keys,
             &mut similar_artist_keys,
@@ -4025,12 +4330,21 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
         .await;
     }
 
+    if !penalties.is_empty() {
+        overflow_prefetch.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+
     for cand in overflow_prefetch {
         if prefetch_candidates.len() >= prefetch_cap {
             break;
         }
         let key = CandidateSet::key(&cand.artist, &cand.track);
-        if !library_keys.contains(&key) && !owned_keys.contains(&key) && seen_prefetch.insert(key) {
+        if !library_keys.contains(&key)
+            && !owned_keys.contains(&key)
+            && !rejected_keys.contains(&key)
+            && !penalties.is_artist_suppressed(&cand.artist)
+            && seen_prefetch.insert(key)
+        {
             prefetch_candidates.push(cand);
         }
     }
@@ -4054,10 +4368,13 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
             if matches!(normalized_rating(song.user_rating), Some(1..=2)) {
                 continue;
             }
+            let artist_name = song.artist.as_deref().unwrap_or("");
+            if penalties.is_artist_suppressed(artist_name) {
+                continue;
+            }
             let Some(matched_genre) = matching_song_genre(song, &seed_genres) else {
                 continue;
             };
-            let artist_name = song.artist.as_deref().unwrap_or("");
             let a_key = primary_artist_name(artist_name)
                 .map(|p| discovery_name(&p))
                 .unwrap_or_else(|| discovery_name(artist_name));
@@ -4065,7 +4382,7 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
                 continue;
             }
             let key = CandidateSet::key(artist_name, &song.title);
-            if !owned_keys.insert(key) {
+            if rejected_keys.contains(&key) || !owned_keys.insert(key) {
                 continue;
             }
             *artist_counts.entry(a_key).or_insert(0) += 1;
@@ -4093,6 +4410,8 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
                 &seed_genres,
                 &all_songs,
                 sparse_target,
+                &rejected_keys,
+                &penalties,
                 &mut owned_tracks,
                 &mut owned_keys,
             )
@@ -8599,5 +8918,278 @@ mod tests {
             assert_eq!(resp.owned_tracks.len(), 6);
             assert_eq!(resp.prefetch_candidates.len(), 5);
         }
+    }
+
+    #[tokio::test]
+    async fn list_triage_queue_filters_out_seasonal_tracks_when_disabled() {
+        let db = test_db::migrated().await;
+        let folder_id = folder_of(&db, "alice").await;
+        sqlx::query(
+            "INSERT INTO discovery_tracks \
+                (id, title, artist, album, path, folder_id, profile, status, pack_slug) \
+             VALUES \
+                ('dt-seas', 'Snowfall', 'Winter Act', 'Xmas', '/music/alice/Discovery/Seasonal/winter_holiday/01.flac', ?, 'Seasonal:winter_holiday', 'Pending', 'winter_holiday'), \
+                ('dt-roll', 'Daylight', 'Sun Act', 'LP', '/music/alice/Discovery/Balanced/02.flac', ?, 'Balanced', 'Pending', NULL)",
+        )
+        .bind(&folder_id)
+        .bind(&folder_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let queue_enabled = list_triage_queue_in(&db, &NoNavidrome, None, "alice")
+            .await
+            .unwrap();
+        assert_eq!(queue_enabled.len(), 2);
+
+        UserSettings::upsert_in(
+            &db,
+            "alice",
+            crate::models::user_settings::UpdateUserSettings {
+                discovery_seasonal_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let queue_disabled = list_triage_queue_in(&db, &NoNavidrome, None, "alice")
+            .await
+            .unwrap();
+        assert_eq!(queue_disabled.len(), 1);
+        assert_eq!(queue_disabled[0].id, "dt-roll");
+    }
+
+    #[tokio::test]
+    async fn moment_mixes_and_seed_radio_exclude_rejections_and_suppressed_artists() {
+        use crate::models::playback::PlaybackFeedbackRow;
+        use async_trait::async_trait;
+        use shared::client::FeedbackSignal;
+        use shared::recommendation::{ArtistRef, Neighbour, RecordingFacts, TrackRef, WeightedTag};
+        use soulbeet::knowledge::KnowledgeError;
+        use soulbeet::traits::TagOp;
+
+        struct RadioKnowledge;
+        #[async_trait]
+        impl MusicKnowledge for RadioKnowledge {
+            fn name(&self) -> &'static str {
+                "radio_test"
+            }
+            async fn resolve_artist(&self, _: &str) -> Result<Option<String>, KnowledgeError> {
+                Ok(Some("mbid-seed".into()))
+            }
+            async fn similar_artists(
+                &self,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<Neighbour>, KnowledgeError> {
+                Ok(vec![
+                    Neighbour {
+                        artist: ArtistRef {
+                            name: "Suppressed Sim".into(),
+                            mbid: Some("mbid-sup".into()),
+                        },
+                        score: 0.95,
+                    },
+                    Neighbour {
+                        artist: ArtistRef {
+                            name: "Good Sim".into(),
+                            mbid: Some("mbid-good".into()),
+                        },
+                        score: 0.90,
+                    },
+                ])
+            }
+            async fn artist_top_tracks(
+                &self,
+                artist_mbid: &str,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                if artist_mbid == "mbid-sup" {
+                    Ok(vec![TrackRef {
+                        artist: ArtistRef {
+                            name: "Suppressed Sim".into(),
+                            mbid: Some("mbid-sup".into()),
+                        },
+                        title: "Should Never Prefetch".into(),
+                        mbid: None,
+                    }])
+                } else {
+                    Ok(vec![
+                        TrackRef {
+                            artist: ArtistRef {
+                                name: "Good Sim".into(),
+                                mbid: Some("mbid-good".into()),
+                            },
+                            title: "Rejected Cut".into(),
+                            mbid: None,
+                        },
+                        TrackRef {
+                            artist: ArtistRef {
+                                name: "Good Sim".into(),
+                                mbid: Some("mbid-good".into()),
+                            },
+                            title: "Fresh Cut".into(),
+                            mbid: None,
+                        },
+                    ])
+                }
+            }
+            async fn artist_tags(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Vec<WeightedTag>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_areas(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, Option<String>>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn artist_popularity(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, u64>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+            async fn popularity_reference(&self) -> Result<u64, KnowledgeError> {
+                Ok(1)
+            }
+            async fn related_tags(&self, _: &str) -> Result<Vec<String>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn tag_tracks(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn multi_tag_tracks(
+                &self,
+                _: &[&str],
+                _: TagOp,
+                _: Option<(u8, u8)>,
+                _: usize,
+            ) -> Result<Vec<TrackRef>, KnowledgeError> {
+                Ok(vec![])
+            }
+            async fn recordings(
+                &self,
+                _: &[String],
+            ) -> Result<HashMap<String, RecordingFacts>, KnowledgeError> {
+                Ok(HashMap::new())
+            }
+        }
+
+        let db = test_db::migrated().await;
+        folder_of(&db, "alice").await;
+        let alice = test_ctx("alice");
+
+        DiscoveryRejectionRow::record_in(
+            &db,
+            "alice",
+            "Good Sim",
+            "Rejected Cut",
+            None,
+            "dropped",
+        )
+        .await
+        .unwrap();
+        DiscoveryRejectionRow::record_in(
+            &db,
+            "alice",
+            "Drive Act",
+            "Rejected Owned",
+            None,
+            "dropped",
+        )
+        .await
+        .unwrap();
+
+        // Accumulate >= 1.5 penalty for "Suppressed Sim" (1.0 + 0.8 = 1.8)
+        PlaybackFeedbackRow::record_in(
+            &db,
+            "alice",
+            None,
+            "Suppressed Sim",
+            "Song A",
+            Some("Electronic"),
+            FeedbackSignal::Drop,
+        )
+        .await
+        .unwrap();
+        PlaybackFeedbackRow::record_in(
+            &db,
+            "alice",
+            None,
+            "Suppressed Sim",
+            "Song B",
+            Some("Electronic"),
+            FeedbackSignal::LowRating,
+        )
+        .await
+        .unwrap();
+
+        let stub = NavidromeStub::start();
+        let seed_body = subsonic_ok(
+            r#""song":{"id":"s-seed","title":"Anchor","artist":"Seed Act","album":"LP","genre":"Electronic","duration":200}"#,
+        );
+        let library_body = subsonic_ok(
+            r#""searchResult3":{"song":[
+                {"id":"s-seed","title":"Anchor","artist":"Seed Act","album":"LP","genre":"Electronic","duration":200},
+                {"id":"s-sup-own","title":"Owned Suppressed","artist":"Suppressed Sim","album":"LP","genre":"Electronic","duration":200,"userRating":5},
+                {"id":"s-rej-own","title":"Rejected Owned","artist":"Drive Act","album":"LP","genre":"Electronic","duration":200,"userRating":5},
+                {"id":"s-good-own","title":"Good Owned","artist":"Drive Act","album":"LP","genre":"Electronic","duration":200,"userRating":5}
+            ]}"#,
+        );
+        stub.answer("/rest/getSong", &[&seed_body]);
+        stub.answer("/rest/search3", &[&library_body, &library_body]);
+
+        // 1. Moment mix excludes rejected owned track & suppressed artist.
+        let now = Utc.with_ymd_and_hms(2026, 7, 1, 14, 0, 0).unwrap();
+        let mix = resolve_contextual_mix_playlist_in(
+            &db,
+            &StubNavidrome(stub.client()),
+            None,
+            &alice,
+            "drive",
+            false,
+            now,
+        )
+        .await
+        .unwrap();
+        let mix_ids: Vec<&str> = mix.tracks.iter().map(|t| t.song_id.as_str()).collect();
+        assert!(!mix_ids.contains(&"s-sup-own"));
+        assert!(!mix_ids.contains(&"s-rej-own"));
+        assert!(mix_ids.contains(&"s-good-own"));
+
+        // 2. Seed Radio excludes suppressed artist and rejected candidates from owned & prefetch.
+        let radio = start_seed_radio_with_fallback_in(
+            Some(&db),
+            &StubNavidrome(stub.client()),
+            &RadioKnowledge,
+            None,
+            &alice,
+            &SeedRadioRequest {
+                seed_song_id: Some("s-seed".into()),
+                seed_artist: None,
+                seed_track: None,
+                seed_artist_mbid: None,
+                limit: Some(15),
+            },
+        )
+        .await
+        .unwrap();
+        let owned_ids: Vec<&str> = radio.owned_tracks.iter().map(|t| t.song_id.as_str()).collect();
+        assert!(!owned_ids.contains(&"s-sup-own"));
+        assert!(!owned_ids.contains(&"s-rej-own"));
+
+        let prefetch_titles: Vec<&str> = radio
+            .prefetch_candidates
+            .iter()
+            .map(|c| c.track.as_str())
+            .collect();
+        assert!(!prefetch_titles.contains(&"Should Never Prefetch"));
+        assert!(!prefetch_titles.contains(&"Rejected Cut"));
+        assert!(prefetch_titles.contains(&"Fresh Cut"));
     }
 }

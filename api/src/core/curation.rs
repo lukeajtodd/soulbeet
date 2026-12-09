@@ -6,8 +6,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use shared::client::{
     AlbumCurationResult, AlbumDeleteGuardPreview, AlbumTrackGuardSummary, CurationAction,
-    CurationResult, DeleteGuardPreview, DropAlbumRequest, DropTrackRequest, KeepTrackRequest,
-    ListenerProtection, ListenerProtectionKind, RateTrackRequest, StarTrackRequest,
+    CurationResult, DeleteGuardPreview, DropAlbumRequest, DropTrackRequest, FeedbackSignal,
+    KeepTrackRequest, ListenerProtection, ListenerProtectionKind, RateTrackRequest,
+    StarTrackRequest,
 };
 use shared::download::{ArchivalUpgradeOutcome, TriggerArchivalUpgradeRequest};
 use shared::failure::{Failure, FailureCode, RetryAdvice, Stage};
@@ -26,7 +27,9 @@ use crate::core::discovery::{
 use crate::core::index::ServerNavidrome;
 use crate::core::library::{album_not_found, navidrome_failure, navidrome_for};
 use crate::import_queue::ImportQueue;
+use crate::models::contextual::DiscoveryRejectionRow;
 use crate::models::discovery_playlist::DiscoveryTrackRow;
+use crate::models::playback::PlaybackFeedbackRow;
 use crate::models::user_settings::UserSettings;
 
 /// Navidrome annotation operations used by curation, abstracted for unit tests.
@@ -848,6 +851,10 @@ pub(crate) async fn drop_track_with_outcome_in(
             }
 
             let reason = req.reason.unwrap_or(DeletionReason::Cleanup);
+            let dropped_song_id = checked.song.id.clone();
+            let dropped_artist = checked.song.artist.clone();
+            let dropped_title = checked.song.title.clone();
+            let dropped_mbid = checked.song.mbz_recording_id.clone();
             guard
                 .carry_out(
                     &user,
@@ -858,6 +865,37 @@ pub(crate) async fn drop_track_with_outcome_in(
                 )
                 .await
                 .map_err(|e| e.into_failure())?;
+            if let Err(e) = DiscoveryRejectionRow::record_in(
+                guard.db,
+                &ctx.user_id,
+                &dropped_artist,
+                &dropped_title,
+                dropped_mbid.as_deref(),
+                "dropped",
+            )
+            .await
+            {
+                warn!(
+                    "Failed to record rejection for dropped library track '{}': {e}",
+                    dropped_title
+                );
+            }
+            if let Err(e) = PlaybackFeedbackRow::record_in(
+                guard.db,
+                &ctx.user_id,
+                Some(&dropped_song_id),
+                &dropped_artist,
+                &dropped_title,
+                None,
+                FeedbackSignal::Drop,
+            )
+            .await
+            {
+                warn!(
+                    "Failed to record playback feedback for dropped library track '{}': {e}",
+                    dropped_title
+                );
+            }
             crate::core::contextual::invalidate_library_snapshot_cache(&ctx.user_id);
 
             Ok(DropOutcome {
@@ -918,6 +956,40 @@ pub(crate) async fn drop_track_with_outcome_in(
                     None
                 }
             };
+            if let Ok(Some(song)) = navi.get_song(ctx, &req.song_id).await {
+                let artist = song.artist.as_deref().unwrap_or("");
+                if let Err(e) = DiscoveryRejectionRow::record_in(
+                    guard.db,
+                    &ctx.user_id,
+                    artist,
+                    &song.title,
+                    song.music_brainz_id.as_deref(),
+                    "dropped",
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to record rejection for protected dropped song {}: {e}",
+                        req.song_id
+                    );
+                }
+                if let Err(e) = PlaybackFeedbackRow::record_in(
+                    guard.db,
+                    &ctx.user_id,
+                    Some(&req.song_id),
+                    artist,
+                    &song.title,
+                    song.genre.as_deref(),
+                    FeedbackSignal::Drop,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to record playback feedback for protected dropped song {}: {e}",
+                        req.song_id
+                    );
+                }
+            }
             crate::core::contextual::invalidate_library_snapshot_cache(&ctx.user_id);
 
             Ok(DropOutcome {
@@ -984,6 +1056,23 @@ async fn drop_pending_discovery(
     } else {
         None
     };
+
+    if let Err(e) = PlaybackFeedbackRow::record_in(
+        guard.db,
+        &ctx.user_id,
+        (!song_id.is_empty()).then_some(song_id),
+        &track.artist,
+        &track.title,
+        None,
+        FeedbackSignal::Drop,
+    )
+    .await
+    {
+        warn!(
+            "Failed to record playback feedback for dropped discovery track '{}': {e}",
+            track.title
+        );
+    }
 
     crate::core::contextual::invalidate_library_snapshot_cache(&ctx.user_id);
     let dropped_seasonal_pack_slug = track
@@ -2649,5 +2738,87 @@ mod tests {
         assert_eq!(outcome.result.protected_song_ids.len(), 2);
         assert!(file1.exists(), "protect_only must never delete file1");
         assert!(file2.exists(), "protect_only must never delete file2");
+    }
+
+    #[tokio::test]
+    async fn pending_discovery_and_library_drops_record_rejections_and_playback_feedback() {
+        let lib = Library::new().await;
+        // Permanent library song s1 (from Library::new)
+        let music_root = lib.root.join("music");
+        let guard = Guard::new(&lib.db, &*lib.fake, Some(&music_root));
+        let navi = FakeCurationNavi::new(lib.fake.clone());
+        let queue = test_queue();
+        let alice = test_ctx("alice");
+
+        // 1. Permanent library drop (sole owner)
+        let lib_drop = drop_track_with_outcome_in(
+            &guard,
+            &navi,
+            &queue,
+            &alice,
+            &DropTrackRequest {
+                song_id: "s1".into(),
+                discovery_track_id: None,
+                confirm_delete: true,
+                reason: Some(DeletionReason::Cleanup),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(lib_drop.result.action, CurationAction::DeletedFromLibrary);
+
+        // 2. Pending discovery drop
+        let folder_id = "alice-music";
+        let staged = lib
+            .root
+            .join("music/alice/Discovery/Balanced/Winter Act/01.flac");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"audio").unwrap();
+        sqlx::query(
+            "INSERT INTO discovery_tracks \
+                (id, song_id, title, artist, album, path, folder_id, profile, status) \
+             VALUES ('dt-drop-1', 'nd-drop-1', 'Skip Snow', 'Winter Act', 'Xmas', ?, ?, 'Balanced', 'Pending')",
+        )
+        .bind(staged.to_string_lossy().as_ref())
+        .bind(folder_id)
+        .execute(&lib.db)
+        .await
+        .unwrap();
+
+        let disc_drop = drop_track_with_outcome_in(
+            &guard,
+            &navi,
+            &queue,
+            &alice,
+            &DropTrackRequest {
+                song_id: "nd-drop-1".into(),
+                discovery_track_id: Some("dt-drop-1".into()),
+                confirm_delete: true,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(disc_drop.result.action, CurationAction::DroppedDiscovery);
+
+        let rej_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM discovery_rejections WHERE user_id = 'alice'")
+                .fetch_one(&lib.db)
+                .await
+                .unwrap();
+        assert_eq!(rej_count, 2);
+
+        let fb_rows: Vec<(String, String, f64)> = sqlx::query_as(
+            "SELECT track_key, signal, weight FROM playback_feedback WHERE user_id = 'alice' ORDER BY id ASC",
+        )
+        .fetch_all(&lib.db)
+        .await
+        .unwrap();
+        assert_eq!(fb_rows.len(), 2);
+        assert_eq!(fb_rows[0].1, "drop");
+        assert!((fb_rows[0].2 - 1.0).abs() < f64::EPSILON);
+        assert_eq!(fb_rows[1].0, "skip snow");
+        assert_eq!(fb_rows[1].1, "drop");
+        assert!((fb_rows[1].2 - 1.0).abs() < f64::EPSILON);
     }
 }

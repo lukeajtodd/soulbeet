@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -40,7 +41,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -309,6 +312,7 @@ internal object MediaLibraryResolver {
         startIndex: Int,
         startPositionMs: Long,
         artAuthority: String,
+        context: Context? = null,
     ): HydratedQueueResult {
         if (requestedItems.isEmpty()) {
             return HydratedQueueResult(emptyList(), C.INDEX_UNSET, C.TIME_UNSET)
@@ -330,7 +334,7 @@ internal object MediaLibraryResolver {
 
             // 2. Generic "Hey Google, play music" (blank mediaId + blank searchQuery)
             if (single.mediaId.isBlank()) {
-                return resolveGenericPlayMusic(core, artAuthority)
+                return resolveGenericPlayMusic(core, artAuthority, context = context)
             }
 
             // 3. Contextual track tap inside a container (`ctx:<parentId>|track:<trackId>`)
@@ -686,8 +690,9 @@ internal object MediaLibraryResolver {
     private suspend fun resolveGenericPlayMusic(
         core: CoreClient,
         artAuthority: String,
+        context: Context? = null,
     ): HydratedQueueResult {
-        val restored = PlaybackSessionStore.restoreSession(core, artAuthority)
+        val restored = PlaybackSessionStore.restoreSession(core, artAuthority, context = context)
         if (restored != null && restored.items.isNotEmpty()) {
             return HydratedQueueResult(
                 items = restored.items,
@@ -760,8 +765,17 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibrarySession? = null
     private var progressPollingJob: Job? = null
     private var trackRefreshJob: Job? = null
+    private var startupRestoreJob: Job? = null
     private var currentTrackContext: TrackActionContext? = null
     private var trackContextGeneration: Long = 0L
+    private val persistMutex = Mutex()
+    @Volatile
+    private var hasExplicitMediaCommand: Boolean = false
+    @Volatile
+    private var isApplyingRestoredSession: Boolean = false
+    @Volatile
+    private var hadNonEmptyQueue: Boolean = false
+    private var lastPeriodicSaveElapsedMs: Long = 0L
     private val activePrefetchParents = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val lastNotifyChangedByParentMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
@@ -810,6 +824,10 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                     )
                 }
         }
+
+        startupRestoreJob = serviceScope.launch {
+            restoreSessionOnStartup()
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
@@ -817,13 +835,28 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val currentPlayer = player
-        persistSessionDetached(coreOrNull(), captureSessionSnapshot(currentPlayer))
+        val snapshot = captureSessionSnapshot(currentPlayer)
+        if (snapshot != null) {
+            PlaybackSessionStore.saveLocalFallbackSync(
+                context = applicationContext,
+                queueTrackIds = snapshot.queueTrackIds,
+                currentIndex = snapshot.currentIndex,
+                positionMs = snapshot.positionMs,
+                isPlaying = snapshot.isPlaying,
+                sourceLabel = snapshot.sourceLabel,
+                nowUnixMs = snapshot.updatedAtMs,
+                fallbackTracks = snapshot.fallbackTracks,
+            )
+            persistSessionDetached(coreOrNull(), applicationContext, snapshot)
+        }
         if (currentPlayer == null || !currentPlayer.playWhenReady || currentPlayer.mediaItemCount == 0) {
             stopSelf()
         }
     }
 
     override fun onDestroy() {
+        startupRestoreJob?.cancel()
+        startupRestoreJob = null
         progressPollingJob?.cancel()
         progressPollingJob = null
         trackRefreshJob?.cancel()
@@ -831,7 +864,19 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
 
         val currentPlayer = player
         val snapshot = captureSessionSnapshot(currentPlayer)?.copy(isPlaying = false)
-        persistSessionDetached(coreOrNull(), snapshot)
+        if (snapshot != null) {
+            PlaybackSessionStore.saveLocalFallbackSync(
+                context = applicationContext,
+                queueTrackIds = snapshot.queueTrackIds,
+                currentIndex = snapshot.currentIndex,
+                positionMs = snapshot.positionMs,
+                isPlaying = snapshot.isPlaying,
+                sourceLabel = snapshot.sourceLabel,
+                nowUnixMs = snapshot.updatedAtMs,
+                fallbackTracks = snapshot.fallbackTracks,
+            )
+            persistSessionDetached(coreOrNull(), applicationContext, snapshot)
+        }
 
         // Release MediaLibrarySession BEFORE releasing ExoPlayer per Media3 lifecycle contract.
         mediaLibrarySession?.release()
@@ -860,6 +905,9 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                         add(cmd)
                     }
                     add(COMMAND_SET_PREFERRED_AUDIO_DEVICE)
+                    add(COMMAND_PERSIST_SESSION)
+                    add(COMMAND_APPLY_RESTORED_SESSION)
+                    add(COMMAND_CLEAR_PERSISTED_SESSION)
                 }
                 .build()
 
@@ -927,6 +975,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                         artAuthority = artAuthority,
                         offlineOnly = offlineOnly,
                         packageName = applicationContext.packageName,
+                        context = applicationContext,
                     )
                 } catch (e: CancellationException) {
                     throw e
@@ -979,6 +1028,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             mediaItems: MutableList<MediaItem>,
         ): ListenableFuture<MutableList<MediaItem>> =
             serviceScope.future(Dispatchers.IO) {
+                hasExplicitMediaCommand = true
                 val core = awaitCore() ?: return@future mutableListOf()
                 MediaLibraryResolver.hydrateMediaItems(core, mediaItems, artAuthority).toMutableList()
             }
@@ -991,6 +1041,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
             serviceScope.future(Dispatchers.IO) {
+                hasExplicitMediaCommand = true
                 val core = awaitCore()
                     ?: return@future MediaSession.MediaItemsWithStartPosition(
                         emptyList(),
@@ -1003,6 +1054,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                     startIndex = startIndex,
                     startPositionMs = startPositionMs,
                     artAuthority = artAuthority,
+                    context = applicationContext,
                 )
                 MediaSession.MediaItemsWithStartPosition(
                     resolved.items,
@@ -1056,11 +1108,13 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
             serviceScope.future(Dispatchers.IO) {
+                hasExplicitMediaCommand = true
                 val core = awaitCore()
                     ?: throw UnsupportedOperationException("SoulbeetCore is not initialized for resumption")
                 val restored = PlaybackSessionStore.restoreSession(
                     core = core,
                     artAuthority = artAuthority,
+                    context = applicationContext,
                 ) ?: throw UnsupportedOperationException("No persisted playback session to resume")
                 MediaSession.MediaItemsWithStartPosition(
                     restored.items,
@@ -1090,6 +1144,45 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                 return@future SessionResult(
                     if (applied) SessionResult.RESULT_SUCCESS else SessionError.ERROR_UNKNOWN,
                 )
+            }
+
+            if (customCommand.customAction == ACTION_PERSIST_SESSION) {
+                val snapshot = captureSessionSnapshot(player)
+                if (snapshot != null) {
+                    withContext(Dispatchers.IO) {
+                        persistSessionSnapshot(coreOrNull(), snapshot, notifySync = true)
+                    }
+                }
+                return@future SessionResult(SessionResult.RESULT_SUCCESS)
+            }
+
+            if (customCommand.customAction == ACTION_CLEAR_PERSISTED_SESSION) {
+                hadNonEmptyQueue = false
+                withContext(Dispatchers.IO) {
+                    PlaybackSessionStore.clearSession(coreOrNull(), applicationContext)
+                }
+                return@future SessionResult(SessionResult.RESULT_SUCCESS)
+            }
+
+            if (customCommand.customAction == ACTION_APPLY_RESTORED_SESSION) {
+                val force = args.getBoolean(EXTRA_FORCE_RESTORE, false)
+                val core = withContext(Dispatchers.IO) { awaitCore() }
+                    ?: return@future SessionResult(SessionError.ERROR_INVALID_STATE)
+                val restored = withContext(Dispatchers.IO) {
+                    PlaybackSessionStore.restoreSession(
+                        core = core,
+                        artAuthority = artAuthority,
+                        context = applicationContext,
+                    )
+                } ?: return@future SessionResult(SessionResult.RESULT_SUCCESS)
+                val currentPlayer = player ?: return@future SessionResult(SessionError.ERROR_INVALID_STATE)
+                if (restored.items.isNotEmpty() && (force || currentPlayer.mediaItemCount == 0) && !currentPlayer.isPlaying) {
+                    applyRestoredSessionToPlayer(
+                        currentPlayer = currentPlayer,
+                        restored = restored,
+                    )
+                }
+                return@future SessionResult(SessionResult.RESULT_SUCCESS)
             }
 
             val core = withContext(Dispatchers.IO) { awaitCore() }
@@ -1149,6 +1242,44 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             val queueIds = extractQueueTrackIds(currentPlayer)
             val currentIdx = currentPlayer.currentMediaItemIndex.coerceAtLeast(0)
             repository.updateQueue(queueIds, currentIdx)
+            if (queueIds.isNotEmpty()) {
+                hadNonEmptyQueue = true
+            }
+            if (!isApplyingRestoredSession && reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                if (queueIds.isNotEmpty()) {
+                    persistSessionAsync(currentPlayer)
+                } else if (hadNonEmptyQueue) {
+                    hadNonEmptyQueue = false
+                    serviceScope.launch(Dispatchers.IO) {
+                        persistMutex.withLock {
+                            PlaybackSessionStore.clearSession(coreOrNull(), applicationContext)
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            val currentPlayer = player ?: return
+            val posMs = newPosition.positionMs.coerceAtLeast(0L)
+            val durMs = currentPlayer.duration.takeIf { it > 0L }
+                ?: repository.playbackState.value.durationMs
+            repository.updatePlaybackStatus(
+                isPlaying = currentPlayer.isPlaying,
+                isBuffering = currentPlayer.playbackState == Player.STATE_BUFFERING,
+                positionMs = posMs,
+                durationMs = durMs,
+            )
+            if (!isApplyingRestoredSession &&
+                (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+            ) {
+                persistSessionAsync(currentPlayer)
+            }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -1167,11 +1298,14 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             }
 
             if (isPlaying) {
+                lastPeriodicSaveElapsedMs = SystemClock.elapsedRealtime()
                 startProgressPolling()
             } else {
                 progressPollingJob?.cancel()
                 progressPollingJob = null
-                persistSessionDetached(coreOrNull(), captureSessionSnapshot(currentPlayer))
+                if (!isApplyingRestoredSession) {
+                    persistSessionAsync(currentPlayer)
+                }
             }
         }
 
@@ -1222,6 +1356,8 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             ?: currentPlayer.duration.takeIf { it > 0L }
             ?: 0L
 
+        val positionMs = currentPlayer.currentPosition.coerceAtLeast(0L)
+
         scrobbleTracker.onTrackStarted(
             trackId = baseContext.trackId,
             durationMs = durationMs,
@@ -1244,13 +1380,11 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             userRating = baseContext.userRating,
             isOfflineCached = extras?.getBoolean(AutoBrowseTree.EXTRA_IS_OFFLINE_CACHED, false) ?: false,
             sourceLabel = extras?.getString(AutoBrowseTree.EXTRA_SOURCE_LABEL),
+            positionMs = positionMs,
+            incrementPlaySeq = !isApplyingRestoredSession,
         )
 
         val core = coreOrNull() ?: return
-        val sourceLabel = extras?.getString(AutoBrowseTree.EXTRA_SOURCE_LABEL)
-            ?: repository.playbackState.value.sourceLabel
-        val positionMs = currentPlayer.currentPosition.coerceAtLeast(0L)
-        val isPlaying = currentPlayer.isPlaying
         val qualityProfile = repository.playbackState.value.audioQualityProfile
 
         // Collect cover art IDs for current + next 2 tracks for headless Android Auto art prefetch.
@@ -1265,10 +1399,12 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
             }
         }
 
-        val isJamStream = mediaItem.localConfiguration?.uri?.let { uri ->
-            uri.scheme == SoulbeetDataSourceFactory.SCHEME_SOULBEET &&
-                uri.authority == SoulbeetDataSourceFactory.HOST_JAM
-        } ?: false
+        val isJamStream = isJamMediaItem(mediaItem)
+        val transitionSnapshot = if (!isJamStream && !isApplyingRestoredSession) {
+            captureSessionSnapshot(currentPlayer)
+        } else {
+            null
+        }
 
         trackRefreshJob = serviceScope.launch(Dispatchers.IO) {
             val freshTrack = if (isJamStream) null else runCatching { core.getTrack(baseContext.trackId) }.getOrNull()
@@ -1297,17 +1433,8 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                 }
             }
 
-            if (!isJamStream) {
-                runCatching {
-                    PlaybackSessionStore.saveSession(
-                        core = core,
-                        queueTrackIds = queueIds,
-                        currentIndex = currentIdx,
-                        positionMs = positionMs,
-                        isPlaying = isPlaying,
-                        sourceLabel = sourceLabel,
-                    )
-                }
+            if (transitionSnapshot != null) {
+                persistSessionSnapshot(core, transitionSnapshot, notifySync = true)
             }
 
             if (!core.isOfflineOnly() && !isJamStream) {
@@ -1350,6 +1477,14 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                     durationMs = durMs,
                 )?.let { event ->
                     dispatchScrobbleEvent(event)
+                }
+
+                if (currentPlayer.isPlaying && !isApplyingRestoredSession) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (nowElapsed - lastPeriodicSaveElapsedMs >= PERIODIC_SAVE_INTERVAL_MS) {
+                        lastPeriodicSaveElapsedMs = nowElapsed
+                        persistSessionAsync(currentPlayer)
+                    }
                 }
 
                 delay(PROGRESS_POLL_INTERVAL_MS)
@@ -1555,22 +1690,135 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
 
     private data class SessionSnapshot(
         val queueTrackIds: List<String>,
+        val fallbackTracks: List<PersistedTrackMetadata>,
         val currentIndex: Int,
         val positionMs: Long,
         val isPlaying: Boolean,
         val sourceLabel: String?,
+        val updatedAtMs: Long,
     )
+
+    private suspend fun restoreSessionOnStartup() {
+        val core = withContext(Dispatchers.IO) { awaitCore() } ?: return
+        val restored = withContext(Dispatchers.IO) {
+            PlaybackSessionStore.restoreSession(
+                core = core,
+                artAuthority = artAuthority,
+                context = applicationContext,
+            )
+        } ?: return
+        if (restored.items.isEmpty()) return
+
+        withContext(Dispatchers.Main.immediate) {
+            val currentPlayer = player ?: return@withContext
+            if (hasExplicitMediaCommand || currentPlayer.mediaItemCount > 0) return@withContext
+            applyRestoredSessionToPlayer(
+                currentPlayer = currentPlayer,
+                restored = restored,
+            )
+        }
+    }
+
+    private fun applyRestoredSessionToPlayer(
+        currentPlayer: ExoPlayer,
+        restored: RestoredPlaybackSession,
+    ) {
+        if (restored.items.isEmpty()) return
+        isApplyingRestoredSession = true
+        try {
+            currentPlayer.playWhenReady = false
+            currentPlayer.setMediaItems(restored.items, restored.startIndex, restored.startPositionMs)
+            currentPlayer.prepare()
+            hadNonEmptyQueue = true
+            val targetItem = restored.items.getOrNull(restored.startIndex)
+            val durMs = targetItem?.mediaMetadata?.durationMs
+                ?: currentPlayer.duration.takeIf { it > 0L }
+                ?: 0L
+            repository.updatePlaybackStatus(
+                isPlaying = false,
+                isBuffering = false,
+                positionMs = restored.startPositionMs,
+                durationMs = durMs,
+            )
+            repository.setSessionUpdatedAtMs(restored.updatedAtMs)
+        } finally {
+            isApplyingRestoredSession = false
+        }
+    }
+
+    private fun persistSessionAsync(currentPlayer: ExoPlayer?) {
+        val snapshot = captureSessionSnapshot(currentPlayer) ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            persistSessionSnapshot(coreOrNull(), snapshot, notifySync = true)
+        }
+    }
+
+    private suspend fun persistSessionSnapshot(
+        core: CoreClient?,
+        snapshot: SessionSnapshot,
+        notifySync: Boolean,
+    ) {
+        persistMutex.withLock {
+            runCatching {
+                PlaybackSessionStore.saveSession(
+                    core = core,
+                    queueTrackIds = snapshot.queueTrackIds,
+                    currentIndex = snapshot.currentIndex,
+                    positionMs = snapshot.positionMs,
+                    isPlaying = snapshot.isPlaying,
+                    sourceLabel = snapshot.sourceLabel,
+                    nowUnixSec = snapshot.updatedAtMs / 1_000L,
+                    nowUnixMs = snapshot.updatedAtMs,
+                    context = applicationContext,
+                    fallbackTracks = snapshot.fallbackTracks,
+                )
+            }
+        }
+        if (notifySync) {
+            repository.notifySessionPersisted(
+                PersistedSessionSyncPayload(
+                    queue = snapshot.fallbackTracks,
+                    currentIndex = snapshot.currentIndex,
+                    positionMs = snapshot.positionMs,
+                    isPlaying = snapshot.isPlaying,
+                    sourceLabel = snapshot.sourceLabel,
+                    updatedAtMs = snapshot.updatedAtMs,
+                ),
+            )
+        }
+    }
+
+    private fun isJamMediaItem(item: MediaItem?): Boolean {
+        val uri = item?.localConfiguration?.uri ?: item?.requestMetadata?.mediaUri ?: return false
+        return uri.scheme == SoulbeetDataSourceFactory.SCHEME_SOULBEET &&
+            uri.authority == SoulbeetDataSourceFactory.HOST_JAM
+    }
 
     private fun captureSessionSnapshot(currentPlayer: ExoPlayer?): SessionSnapshot? {
         if (currentPlayer == null) return null
-        val queueIds = extractQueueTrackIds(currentPlayer)
+        val count = currentPlayer.mediaItemCount
+        if (count <= 0) return null
+        val queueIds = ArrayList<String>(count)
+        val fallbackTracks = ArrayList<PersistedTrackMetadata>(count)
+        for (i in 0 until count) {
+            val item = currentPlayer.getMediaItemAt(i)
+            if (isJamMediaItem(item)) return null
+            val meta = PersistedTrackMetadata.fromMediaItem(item) ?: continue
+            queueIds.add(meta.id)
+            fallbackTracks.add(meta)
+        }
         if (queueIds.isEmpty()) return null
+        val currentIdx = currentPlayer.currentMediaItemIndex.coerceIn(0, queueIds.lastIndex)
+        val currentItemSourceLabel = currentPlayer.getMediaItemAt(currentIdx)
+            .mediaMetadata.extras?.getString(AutoBrowseTree.EXTRA_SOURCE_LABEL)
         return SessionSnapshot(
             queueTrackIds = queueIds,
-            currentIndex = currentPlayer.currentMediaItemIndex.coerceAtLeast(0),
+            fallbackTracks = fallbackTracks,
+            currentIndex = currentIdx,
             positionMs = currentPlayer.currentPosition.coerceAtLeast(0L),
             isPlaying = currentPlayer.isPlaying,
-            sourceLabel = repository.playbackState.value.sourceLabel,
+            sourceLabel = currentItemSourceLabel ?: repository.playbackState.value.sourceLabel,
+            updatedAtMs = System.currentTimeMillis(),
         )
     }
 
@@ -1590,11 +1838,25 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
     companion object {
         const val ACTION_SET_PREFERRED_AUDIO_DEVICE: String =
             "org.soulbeet.media.SET_PREFERRED_AUDIO_DEVICE"
+        const val ACTION_PERSIST_SESSION: String =
+            "org.soulbeet.media.PERSIST_SESSION"
+        const val ACTION_APPLY_RESTORED_SESSION: String =
+            "org.soulbeet.media.APPLY_RESTORED_SESSION"
+        const val ACTION_CLEAR_PERSISTED_SESSION: String =
+            "org.soulbeet.media.CLEAR_PERSISTED_SESSION"
         const val EXTRA_AUDIO_DEVICE_ID: String = "audio_device_id"
+        const val EXTRA_FORCE_RESTORE: String = "force_restore"
         private val COMMAND_SET_PREFERRED_AUDIO_DEVICE: SessionCommand =
             SessionCommand(ACTION_SET_PREFERRED_AUDIO_DEVICE, Bundle.EMPTY)
+        private val COMMAND_PERSIST_SESSION: SessionCommand =
+            SessionCommand(ACTION_PERSIST_SESSION, Bundle.EMPTY)
+        private val COMMAND_APPLY_RESTORED_SESSION: SessionCommand =
+            SessionCommand(ACTION_APPLY_RESTORED_SESSION, Bundle.EMPTY)
+        private val COMMAND_CLEAR_PERSISTED_SESSION: SessionCommand =
+            SessionCommand(ACTION_CLEAR_PERSISTED_SESSION, Bundle.EMPTY)
 
         private const val PROGRESS_POLL_INTERVAL_MS: Long = 1_000L
+        private const val PERIODIC_SAVE_INTERVAL_MS: Long = 15_000L
         private const val DETACHED_SAVE_TIMEOUT_MS: Long = 2_000L
         private const val MAX_COVER_ART_PREFETCH_BATCH: Int = 24
         private const val COVER_ART_PREFETCH_CONCURRENCY: Int = 2
@@ -1606,8 +1868,12 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
          * `onDestroy()` / `onTaskRemoved()` cancellation never aborts the final SQLite write and
          * neither the Service nor ExoPlayer is retained by the coroutine.
          */
-        private fun persistSessionDetached(core: CoreClient?, snapshot: SessionSnapshot?) {
-            if (core == null || snapshot == null) return
+        private fun persistSessionDetached(
+            core: CoreClient?,
+            context: Context,
+            snapshot: SessionSnapshot?,
+        ) {
+            if (snapshot == null) return
             val detachedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             detachedScope.launch {
                 try {
@@ -1619,6 +1885,10 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                             positionMs = snapshot.positionMs,
                             isPlaying = snapshot.isPlaying,
                             sourceLabel = snapshot.sourceLabel,
+                            nowUnixSec = snapshot.updatedAtMs / 1_000L,
+                            nowUnixMs = snapshot.updatedAtMs,
+                            context = context,
+                            fallbackTracks = snapshot.fallbackTracks,
                         )
                     }
                 } catch (_: Exception) {

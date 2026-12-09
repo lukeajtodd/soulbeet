@@ -389,3 +389,170 @@ pub enum ConnectServerEvent {
         snapshot: PlaybackSnapshot,
     },
 }
+
+// --- Negative Playback Feedback & Live Queue Refinement ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackSignal {
+    Drop,
+    QuickSkip,
+    LowRating,
+}
+
+impl FeedbackSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::QuickSkip => "quick_skip",
+            Self::LowRating => "low_rating",
+        }
+    }
+
+    pub fn default_weight(self) -> f64 {
+        match self {
+            Self::Drop => 1.0,
+            Self::LowRating => 0.8,
+            Self::QuickSkip => 0.4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackFeedbackRequest {
+    #[serde(default)]
+    pub song_id: Option<String>,
+    pub artist: String,
+    pub track: String,
+    #[serde(default)]
+    pub genre: Option<String>,
+    pub signal: FeedbackSignal,
+    #[serde(default)]
+    pub remaining_queue_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackQueueTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub cover_art: Option<String>,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub rating: Option<u8>,
+    #[serde(default)]
+    pub starred: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackFeedbackResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub remove_song_ids: Vec<String>,
+    #[serde(default)]
+    pub replacement_tracks: Vec<PlaybackQueueTrack>,
+}
+
+// --- Server-Side Playback Session & Play History ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackSessionPayload {
+    #[serde(default)]
+    pub queue: Vec<PlaybackQueueTrack>,
+    #[serde(default)]
+    pub current_index: usize,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub source_label: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPlaybackSessionResponse {
+    pub session: Option<PlaybackSessionPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutPlaybackSessionRequest {
+    #[serde(default)]
+    pub queue: Vec<PlaybackQueueTrack>,
+    #[serde(default)]
+    pub current_index: usize,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub source_label: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutPlaybackSessionResponse {
+    pub ok: bool,
+    pub ignored: bool,
+    pub session: PlaybackSessionPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayHistoryEntry {
+    pub id: i64,
+    pub song_id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub cover_art: Option<String>,
+    #[serde(default)]
+    pub duration: u32,
+    pub played_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPlayHistoryResponse {
+    pub entries: Vec<PlayHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordPlayHistoryRequest {
+    pub song_id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub cover_art: Option<String>,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub played_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordPlayHistoryResponse {
+    pub ok: bool,
+    pub entry: PlayHistoryEntry,
+}

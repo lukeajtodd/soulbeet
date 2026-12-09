@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -76,6 +77,8 @@ import org.soulbeet.app.data.PendingDropAction
 import org.soulbeet.app.data.PendingDropMode
 import org.soulbeet.app.data.PendingDropUndoController
 import org.soulbeet.app.data.PersistedAppConfig
+import org.soulbeet.app.data.PlaybackFeedbackSignal
+import org.soulbeet.app.data.PlaybackQueueTrackDto
 import org.soulbeet.app.data.SeedRadioTrackUi
 import org.soulbeet.app.data.ShareController
 import org.soulbeet.app.data.SoulbeetApiClient
@@ -127,6 +130,8 @@ import org.soulbeet.media.CoverArtContentProvider
 import org.soulbeet.media.LibrarySecondaryAction
 import org.soulbeet.media.MediaPlaybackUiState
 import org.soulbeet.media.OfflineSyncWorker
+import org.soulbeet.media.PersistedSessionSyncPayload
+import org.soulbeet.media.PlaybackSessionStore
 import org.soulbeet.media.SoulbeetMediaRepository
 import org.soulbeet.media.SoulbeetWorkScheduler
 import java.io.File
@@ -699,6 +704,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var jamSuppressHostSyncUntilMs: Long = 0L
     private var jamHostPlayingActive: Boolean = false
     private var jamWsGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var serverSessionPushJob: Job? = null
+    private var serverSessionFetchJob: Job? = null
+    private val serverSessionSyncGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var pendingServerSyncPayload: PersistedSessionSyncPayload? = null
+    private var lastServerSessionFetchAtMs: Long = 0L
+    private var lastRecordedHistoryPlaySeq: Long = -1L
 
     private val shareController = ShareController(
         scope = viewModelScope,
@@ -773,6 +784,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         livePositionMs = if (!pb.isPlaying) pb.positionMs else state.livePositionMs,
                     )
                 }
+                if (pb.isPlaying) {
+                    serverSessionSyncGen.incrementAndGet()
+                    if (!pb.currentTrackId.isNullOrBlank() &&
+                        pb.trackPlaySeq > 0L &&
+                        pb.trackPlaySeq != lastRecordedHistoryPlaySeq
+                    ) {
+                        lastRecordedHistoryPlaySeq = pb.trackPlaySeq
+                        recordTrackPlayHistory(pb)
+                    }
+                }
                 if (errorChanged) {
                     showNotice(pb.lastError!!, isError = true)
                 }
@@ -783,6 +804,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pushConnectPlaybackSnapshot(pb)
                     pushJamHostStateIfActive(pb)
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            SoulbeetMediaRepository.shared.sessionPersistEvents.collect { payload ->
+                scheduleServerSessionPush(payload)
             }
         }
 
@@ -829,12 +856,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshLibrarySnapshot()
                 refreshRemoteDiscoveryData(snapshotCfg)
                 connectWsIfOnline(core, snapshotCfg)
+                fetchAndRestoreServerSessionIfNewer(snapshotCfg, forceCheck = true)
             }
         }
     }
 
     override fun onCleared() {
         // Flush any in-flight 5-second Undo drop on application scope using identical PendingDropMode logic.
+        serverSessionPushJob?.cancel()
+        serverSessionFetchJob?.cancel()
+        flushServerSessionPush(useAppScope = true)
         radioPrefetchJob?.cancel()
         closeAcquireUpdatesSocket()
         closeJamWebSocket(userInitiated = true)
@@ -1104,6 +1135,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshLibrarySnapshot()
             refreshRemoteDiscoveryData()
             connectWsIfOnline(core)
+            fetchAndRestoreServerSessionIfNewer(
+                candidateConfig.copy(username = resolvedUser, navidrome = bootstrap.navidrome),
+                forceCheck = true,
+            )
             if (!baseSnapshot.offlineOnly) {
                 checkForAppUpdate(serverUrl)
             }
@@ -1197,7 +1232,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { File(dbDir, name).delete() }
                 }
 
-                // 5. Clear stored session credentials
+                // 5. Clear stored session credentials and local playback session fallback
+                PlaybackSessionStore.clearLocalFallback(appContext)
                 prefsStore.clearSession()
             }
 
@@ -1825,6 +1861,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showNotice("Not cached offline")
             return
         }
+        serverSessionSyncGen.incrementAndGet()
         jamHostPlayingActive = false
         jamLoadedQueueSignature = null
         jamLoadedIndex = -1
@@ -1852,6 +1889,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             0
         }
+        serverSessionSyncGen.incrementAndGet()
         jamHostPlayingActive = false
         jamLoadedQueueSignature = null
         jamLoadedIndex = -1
@@ -1913,6 +1951,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playContainer(mediaId: String, title: String? = null) {
+        serverSessionSyncGen.incrementAndGet()
         jamHostPlayingActive = false
         jamLoadedQueueSignature = null
         jamLoadedIndex = -1
@@ -1927,7 +1966,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun playContextualMix(mix: ContextualMixUi) {
         val syncedId = mix.navidromePlaylistId
         if (!syncedId.isNullOrBlank()) {
-            mediaBridge.playContainer("${AutoBrowseTree.PREFIX_PLAYLIST}$syncedId", mix.title)
+            playContainer("${AutoBrowseTree.PREFIX_PLAYLIST}$syncedId", mix.title)
             return
         }
         val cfg = _uiState.value.config
@@ -1937,7 +1976,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pl.slug.equals(mix.slug, ignoreCase = true) || pl.name.equals(mix.title, ignoreCase = true)
             }
             if (localMatch != null) {
-                mediaBridge.playContainer("${AutoBrowseTree.PREFIX_PLAYLIST}${localMatch.id}", mix.title)
+                playContainer("${AutoBrowseTree.PREFIX_PLAYLIST}${localMatch.id}", mix.title)
             } else {
                 showNotice("Go online or pin ${mix.title} to play offline")
             }
@@ -2002,19 +2041,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun togglePlayPause() = mediaBridge.togglePlayPause()
-    fun skipNext() = mediaBridge.skipNext()
+    fun skipNext() {
+        val pb = _uiState.value.playback
+        val posMs = mediaBridge.currentPositionMs.takeIf { it > 0L } ?: _uiState.value.livePositionMs
+        val durMs = pb.durationMs
+        val songId = pb.currentTrackId?.takeIf { it.isNotBlank() }
+        val genre = _uiState.value.currentTrackDetails?.genre
+        val shouldSendQuickSkip = songId != null &&
+            pb.title.isNotBlank() &&
+            pb.artist.isNotBlank() &&
+            posMs in 1_000L..19_999L &&
+            durMs >= 30_000L
+        mediaBridge.skipNext()
+        if (shouldSendQuickSkip) {
+            submitPlaybackFeedback(
+                songId = songId,
+                artist = pb.artist,
+                track = pb.title,
+                genre = genre,
+                signal = PlaybackFeedbackSignal.QUICK_SKIP,
+            )
+        }
+    }
     fun skipPrevious() = mediaBridge.skipPrevious()
     fun seekTo(positionMs: Long) = mediaBridge.seekTo(positionMs)
     fun playQueueIndex(index: Int) = mediaBridge.playQueueIndex(index)
     fun removeQueueItemAt(index: Int) = mediaBridge.removeQueueItemAt(index)
     fun moveQueueItem(fromIndex: Int, toIndex: Int) = mediaBridge.moveQueueItem(fromIndex, toIndex)
     fun clearQueue() {
+        serverSessionSyncGen.incrementAndGet()
+        serverSessionPushJob?.cancel()
+        serverSessionPushJob = null
+        pendingServerSyncPayload = null
         mediaBridge.clearQueue()
         _uiState.update {
             it.copy(
                 showQueueSheet = false,
                 showNowPlayingSheet = false,
             )
+        }
+        val cfg = _uiState.value.config
+        if (cfg.isConfigured && !cfg.offlineOnly) {
+            viewModelScope.launch {
+                runCatching {
+                    apiClient.putPlaybackSession(
+                        config = cfg,
+                        queue = emptyList(),
+                        currentIndex = 0,
+                        positionMs = 0L,
+                        isPlaying = false,
+                        sourceLabel = null,
+                        deviceName = "Android",
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
         }
         showNotice("Queue cleared")
     }
@@ -3486,6 +3567,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+            if (clamped in 1..2) {
+                val state = _uiState.value
+                val knownTrack = state.currentTrackDetails?.takeIf { it.id == trackId }
+                    ?: state.queueTracks.firstOrNull { it.id == trackId }
+                    ?: state.libraryTracks.firstOrNull { it.id == trackId }
+                    ?: withContext(Dispatchers.IO) {
+                        runCatching { core.getTrack(trackId) }.getOrNull()
+                            ?: PlaybackSessionStore.getFallbackTracks(appContext, listOf(trackId))[trackId]
+                    }
+                val title = knownTrack?.title
+                    ?: if (state.playback.currentTrackId == trackId) state.playback.title else ""
+                val artist = knownTrack?.artistName
+                    ?: if (state.playback.currentTrackId == trackId) state.playback.artist else ""
+                if (artist.isNotBlank() && title.isNotBlank()) {
+                    submitPlaybackFeedback(
+                        songId = trackId,
+                        artist = artist,
+                        track = title,
+                        genre = knownTrack?.genre,
+                        signal = PlaybackFeedbackSignal.LOW_RATING,
+                    )
+                }
+            }
             refreshLibrarySnapshot()
         }
     }
@@ -3822,6 +3926,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshLibrarySnapshot()
         if (enqueued && keysToRelease.isNotEmpty()) {
             hiddenTriageIds.update { it - keysToRelease }
+        }
+        if (enqueued && action.artist.isNotBlank() && action.title.isNotBlank()) {
+            val genre = withContext(Dispatchers.IO) {
+                action.trackId.takeIf { it.isNotBlank() }?.let { id ->
+                    runCatching { core.getTrack(id)?.genre }.getOrNull()
+                        ?: PlaybackSessionStore.getFallbackTracks(appContext, listOf(id))[id]?.genre
+                }
+            }
+            submitPlaybackFeedback(
+                songId = action.trackId.takeIf { it.isNotBlank() },
+                artist = action.artist,
+                track = action.title,
+                genre = genre,
+                signal = PlaybackFeedbackSignal.DROP,
+            )
         }
     }
 
@@ -5253,9 +5372,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppResumed() {
+        mediaBridge.ensureConnected()
         checkForAppUpdateIfStale()
         val cfg = _uiState.value.config
         if (!cfg.isConfigured || cfg.offlineOnly) return
+        fetchAndRestoreServerSessionIfNewer(cfg, forceCheck = false)
         val hasQueued = _uiState.value.acquireStates.values.any { it is RemoteAcquireUiState.Queued }
         if (hasQueued || activeAcquireEntries.isNotEmpty()) {
             viewModelScope.launch {
@@ -5263,6 +5384,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             refreshTransferSnapshotAsync()
             reconcilePendingAcquires()
+        }
+    }
+
+    fun onAppStopped() {
+        serverSessionPushJob?.cancel()
+        serverSessionPushJob = null
+        appScope.launch {
+            mediaBridge.persistSessionNowAndAwait()
+            flushServerSessionPush(useAppScope = true)
         }
     }
 
@@ -5348,7 +5478,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (track != null) {
             playTrack(track, sourceLabel = "Library")
         } else {
-            mediaBridge.playContainer("${AutoBrowseTree.PREFIX_TRACK}$songId", fallbackTitle)
+            playContainer("${AutoBrowseTree.PREFIX_TRACK}$songId", fallbackTitle)
         }
     }
 
@@ -6494,6 +6624,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         if (tracks.isEmpty()) return
+        serverSessionSyncGen.incrementAndGet()
         withContext(Dispatchers.Main) {
             mediaBridge.playQueueAtPosition(
                 tracks = tracks,
@@ -6997,7 +7128,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             val core = SoulbeetCoreProvider.getOrNull() ?: return@launch
-            val details = runCatching { core.getTrack(trackId) }.getOrNull()
+            val fallbackById = PlaybackSessionStore.getFallbackTracks(
+                appContext,
+                (queueIds + trackId).distinct(),
+            )
+            val details = runCatching { core.getTrack(trackId) }.getOrNull() ?: fallbackById[trackId]
             val discovery = runCatching { core.listDiscoveryTriage(pendingOnly = true) }
                 .getOrDefault(emptyList())
                 .firstOrNull { it.songId == trackId }
@@ -7005,7 +7140,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val byId = runCatching { core.getTracksByIds(queueIds) }
                     .getOrDefault(emptyList())
                     .associateBy { it.id }
-                queueIds.mapNotNull { byId[it] }
+                queueIds.mapNotNull { id -> byId[id] ?: fallbackById[id] }
             } else {
                 emptyList()
             }
@@ -7014,6 +7149,186 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     currentTrackDetails = details,
                     currentDiscoveryInfo = discovery,
                     queueTracks = queue,
+                )
+            }
+        }
+    }
+
+    private fun fetchAndRestoreServerSessionIfNewer(
+        cfg: PersistedAppConfig = _uiState.value.config,
+        forceCheck: Boolean = false,
+    ) {
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+        if (_uiState.value.playback.isPlaying || jamHostPlayingActive || _uiState.value.jamRoom != null) {
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        if (!forceCheck && nowMs - lastServerSessionFetchAtMs < SERVER_SESSION_FETCH_COOLDOWN_MS) {
+            return
+        }
+        lastServerSessionFetchAtMs = nowMs
+        val gen = serverSessionSyncGen.incrementAndGet()
+        serverSessionFetchJob?.cancel()
+        serverSessionFetchJob = viewModelScope.launch {
+            val serverSession = apiClient.getPlaybackSession(cfg).getOrNull() ?: return@launch
+            if (serverSession.queue.isEmpty()) return@launch
+            if (serverSessionSyncGen.get() != gen) return@launch
+            if (_uiState.value.playback.isPlaying || jamHostPlayingActive || _uiState.value.jamRoom != null) {
+                return@launch
+            }
+
+            val core = SoulbeetCoreProvider.getOrNull()
+            val localUpdatedAtMs = withContext(Dispatchers.IO) {
+                PlaybackSessionStore.getLocalUpdatedAtMs(appContext, core)
+            }
+            val localQueueEmpty = _uiState.value.playback.queueTrackIds.isEmpty() && mediaBridge.mediaItemCount == 0
+            if (!localQueueEmpty && serverSession.updatedAt <= localUpdatedAtMs) {
+                return@launch
+            }
+
+            withContext(Dispatchers.IO) {
+                PlaybackSessionStore.saveSession(
+                    core = core,
+                    queueTrackIds = serverSession.queue.map { it.id },
+                    currentIndex = serverSession.currentIndex,
+                    positionMs = serverSession.positionMs,
+                    isPlaying = false,
+                    sourceLabel = serverSession.sourceLabel,
+                    nowUnixSec = serverSession.updatedAt / 1_000L,
+                    nowUnixMs = serverSession.updatedAt,
+                    context = appContext,
+                    fallbackTracks = serverSession.queue.map { it.toPersistedTrackMetadata() },
+                )
+            }
+
+            if (serverSessionSyncGen.get() != gen || _uiState.value.playback.isPlaying) return@launch
+            mediaBridge.ensureConnected()
+            withTimeoutOrNull(5_000L) {
+                mediaBridge.isConnected.first { it }
+            }
+            if (serverSessionSyncGen.get() != gen || _uiState.value.playback.isPlaying) return@launch
+            mediaBridge.applyRestoredSession(force = true)
+        }
+    }
+
+    private fun scheduleServerSessionPush(payload: PersistedSessionSyncPayload) {
+        pendingServerSyncPayload = payload
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+        serverSessionPushJob?.cancel()
+        serverSessionPushJob = viewModelScope.launch {
+            delay(SERVER_SESSION_PUSH_DEBOUNCE_MS)
+            flushServerSessionPush(useAppScope = false)
+        }
+    }
+
+    private fun flushServerSessionPush(useAppScope: Boolean = false) {
+        val payload = pendingServerSyncPayload ?: return
+        pendingServerSyncPayload = null
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+
+        val scope = if (useAppScope) appScope else viewModelScope
+        scope.launch(Dispatchers.IO) {
+            val core = SoulbeetCoreProvider.getOrNull()
+            val ids = payload.queue.map { it.id }
+            val byId = if (core != null && ids.isNotEmpty()) {
+                runCatching { core.getTracksByIds(ids) }
+                    .getOrDefault(emptyList())
+                    .associateBy { it.id }
+            } else {
+                emptyMap()
+            }
+            val queueDto = payload.queue.map { meta ->
+                byId[meta.id]?.let { PlaybackQueueTrackDto.fromFfiTrack(it) }
+                    ?: PlaybackQueueTrackDto.fromPersistedMetadata(meta)
+            }
+            runCatching {
+                apiClient.putPlaybackSession(
+                    config = cfg,
+                    queue = queueDto,
+                    currentIndex = payload.currentIndex,
+                    positionMs = payload.positionMs,
+                    isPlaying = payload.isPlaying,
+                    sourceLabel = payload.sourceLabel,
+                    deviceName = "Android",
+                    updatedAt = payload.updatedAtMs,
+                )
+            }
+        }
+    }
+
+    private fun recordTrackPlayHistory(pb: MediaPlaybackUiState) {
+        val songId = pb.currentTrackId?.takeIf { it.isNotBlank() } ?: return
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+        val playedAtMs = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            val core = SoulbeetCoreProvider.getOrNull()
+            val track = runCatching { core?.getTrack(songId) }.getOrNull()
+                ?: PlaybackSessionStore.getFallbackTracks(appContext, listOf(songId))[songId]
+            val title = track?.title?.takeIf { it.isNotBlank() } ?: pb.title.ifBlank { songId }
+            val artist = track?.artistName?.takeIf { it.isNotBlank() } ?: pb.artist
+            val album = track?.albumName?.takeIf { it.isNotBlank() } ?: pb.album
+            val albumId = track?.albumId
+            val coverArt = track?.coverArtId?.takeIf { it.isNotBlank() }
+                ?: pb.coverArtId?.takeIf { it.isNotBlank() }
+                ?: songId
+            val durationSecs = (track?.durationSecs ?: (pb.durationMs / 1_000L)).coerceAtLeast(0L)
+            runCatching {
+                apiClient.postPlaybackHistory(
+                    config = cfg,
+                    songId = songId,
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    albumId = albumId,
+                    coverArt = coverArt,
+                    durationSecs = durationSecs,
+                    playedAt = playedAtMs,
+                )
+            }
+        }
+    }
+
+    private fun submitPlaybackFeedback(
+        songId: String?,
+        artist: String,
+        track: String,
+        genre: String?,
+        signal: PlaybackFeedbackSignal,
+    ) {
+        val cfg = _uiState.value.config
+        if (!cfg.isConfigured || cfg.offlineOnly) return
+        if (artist.isBlank() || track.isBlank()) return
+        val remainingIds = mediaBridge.getRemainingQueueTrackIds()
+        val sourceLabel = _uiState.value.playback.sourceLabel
+        viewModelScope.launch {
+            val effectiveGenre = genre?.takeIf { it.isNotBlank() } ?: songId?.let { id ->
+                withContext(Dispatchers.IO) {
+                    val core = SoulbeetCoreProvider.getOrNull()
+                    runCatching { core?.getTrack(id)?.genre }.getOrNull()
+                        ?: PlaybackSessionStore.getFallbackTracks(appContext, listOf(id))[id]?.genre
+                }
+            }
+            val resp = apiClient.postPlaybackFeedback(
+                config = cfg,
+                songId = songId,
+                artist = artist,
+                track = track,
+                genre = effectiveGenre,
+                signal = signal,
+                remainingQueueIds = remainingIds,
+            ).getOrNull() ?: return@launch
+
+            if (resp.removeSongIds.isNotEmpty() || resp.replacementTracks.isNotEmpty()) {
+                val removeSet = resp.removeSongIds.toSet()
+                val replacements = resp.replacementTracks.map { it.toFfiTrack() }
+                mediaBridge.refineUpcomingQueue(
+                    removeSongIds = removeSet,
+                    replacementTracks = replacements,
+                    offlineIds = _uiState.value.offlineTrackIds,
+                    sourceLabel = sourceLabel,
                 )
             }
         }
@@ -7137,6 +7452,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val LOCAL_SEARCH_DEBOUNCE_MS = 60L
         private const val REMOTE_SEARCH_DEBOUNCE_MS = 250L
         private const val UPDATE_CHECK_STALE_MS = 15L * 60L * 1000L
+        private const val SERVER_SESSION_PUSH_DEBOUNCE_MS = 1_500L
+        private const val SERVER_SESSION_FETCH_COOLDOWN_MS = 8_000L
         internal const val STALE_ACQUIRE_SYNC_THRESHOLD_MS = 25_000L
         internal const val STALE_ACQUIRE_CLEAR_THRESHOLD_MS = 60_000L
         internal const val STALE_ACQUIRE_SYNC_COOLDOWN_MS = 10_000L
