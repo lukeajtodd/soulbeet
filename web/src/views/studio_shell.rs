@@ -84,6 +84,49 @@ fn StudioShellContent() -> Element {
         }
     }
 
+    // Persist last visited authenticated route in localStorage and restore it on root `/` startup.
+    let mut route_sig = use_signal(|| route.clone());
+    if *route_sig.peek() != route {
+        route_sig.set(route.clone());
+    }
+    #[cfg_attr(not(feature = "web"), allow(unused_mut))]
+    let mut restored_initial_route = use_signal(|| false);
+    use_effect(move || {
+        let current_route = route_sig();
+        #[cfg(feature = "web")]
+        {
+            let is_first = !*restored_initial_route.peek();
+            if is_first {
+                restored_initial_route.set(true);
+                if matches!(current_route, Route::HomePage {}) {
+                    if let Some(cur_path) = current_browser_route_path() {
+                        if cur_path == "/" {
+                            if let Some(saved) = load_last_route_path() {
+                                if parse_restorable_route(&saved).is_some() {
+                                    nav.replace(saved);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !matches!(
+                current_route,
+                Route::LoginPage {}
+                    | Route::LoginReturnPage { .. }
+                    | Route::LoginErrorPage { .. }
+                    | Route::LoginErrorReturnPage { .. }
+            ) {
+                if let Some(cur_path) = current_browser_route_path() {
+                    save_last_route_path(&cur_path);
+                }
+            }
+        }
+        #[cfg(not(feature = "web"))]
+        let _ = (&current_route, &restored_initial_route);
+    });
+
     // Shell-scoped 3.5s auto-dismiss for status toasts so route transitions never orphan a toast.
     use_effect(move || {
         let gen = (studio.toast_gen)();
@@ -732,6 +775,75 @@ fn StudioShellContent() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "web")]
+const LAST_ROUTE_STORAGE_KEY: &str = "soulbeet.web.last_route.v1";
+
+#[cfg(any(feature = "web", test))]
+fn is_excluded_route_path(path: &str) -> bool {
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    path_only == "/login"
+        || path_only.starts_with("/login/")
+        || path_only == "/auth"
+        || path_only.starts_with("/auth/")
+}
+
+#[cfg(any(feature = "web", test))]
+fn should_persist_route_path(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//") && !is_excluded_route_path(path)
+}
+
+#[cfg(any(feature = "web", test))]
+fn parse_restorable_route(path: &str) -> Option<Route> {
+    if !should_persist_route_path(path) {
+        return None;
+    }
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    if path_only == "/" {
+        return None;
+    }
+    let parsed = path.parse::<Route>().ok()?;
+    if matches!(
+        parsed,
+        Route::HomePage {}
+            | Route::LoginPage {}
+            | Route::LoginReturnPage { .. }
+            | Route::LoginErrorPage { .. }
+            | Route::LoginErrorReturnPage { .. }
+    ) {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[cfg(feature = "web")]
+fn current_browser_route_path() -> Option<String> {
+    let loc = web_sys::window()?.location();
+    let pathname = loc.pathname().ok()?;
+    let search = loc.search().ok().unwrap_or_default();
+    Some(format!("{pathname}{search}"))
+}
+
+#[cfg(feature = "web")]
+fn load_last_route_path() -> Option<String> {
+    web_sys::window()?
+        .local_storage()
+        .ok()
+        .flatten()?
+        .get_item(LAST_ROUTE_STORAGE_KEY)
+        .ok()
+        .flatten()
+}
+
+#[cfg(feature = "web")]
+fn save_last_route_path(path: &str) {
+    if !should_persist_route_path(path) {
+        return;
+    }
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(LAST_ROUTE_STORAGE_KEY, path);
     }
 }
 
@@ -1397,5 +1509,34 @@ mod tests {
         assert_eq!(shell_count, 4);
         // Shell (TopBar/Sidebar/MobileNav), Activity, and Downloads Drawer all agree
         assert_eq!(shell_count, dl_count + extra_count);
+    }
+
+    #[test]
+    fn route_persistence_filters_auth_and_root_cleanly() {
+        assert!(should_persist_route_path("/"));
+        assert!(should_persist_route_path("/library"));
+        assert!(should_persist_route_path("/album/alb-42?tab=tracks"));
+        assert!(!should_persist_route_path(""));
+        assert!(!should_persist_route_path("library"));
+        assert!(!should_persist_route_path("//evil.example/library"));
+        assert!(!should_persist_route_path("/login"));
+        assert!(!should_persist_route_path("/login/return?return_to=%2F"));
+        assert!(!should_persist_route_path("/auth"));
+        assert!(!should_persist_route_path("/auth/callback?code=abc"));
+
+        assert_eq!(parse_restorable_route("/"), None);
+        assert_eq!(parse_restorable_route("/login"), None);
+        assert_eq!(parse_restorable_route("/auth/callback"), None);
+        assert_eq!(parse_restorable_route("/does-not-exist"), None);
+        assert_eq!(
+            parse_restorable_route("/library"),
+            Some(Route::LibraryPage {})
+        );
+        assert_eq!(
+            parse_restorable_route("/album/alb-42?view=full"),
+            Some(Route::AlbumDetailPage {
+                id: "alb-42".to_string()
+            })
+        );
     }
 }

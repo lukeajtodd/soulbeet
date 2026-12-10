@@ -8,8 +8,8 @@ use ui::settings::{
     FolderAdminPanel, FolderManager, RemoteAccessPanel, SecurityStatusPanel, UserManager,
 };
 use ui::{
-    use_player, use_system_health, IconCloudCheck, IconLibrary, IconRadio, IconSlidersHorizontal,
-    IconTrash2, OfflineTogglePill,
+    use_player, use_system_health, IconCloudCheck, IconInfinity, IconLibrary,
+    IconSlidersHorizontal, IconTrash2, OfflineTogglePill,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
@@ -270,7 +270,7 @@ fn IconUsers(#[props(default = 15)] size: u32) -> Element {
     }
 }
 
-/// Browser-side playback preferences including Auto-Continue Queue (Infinite Radio).
+/// Browser-side playback preferences including Infinity Queue.
 #[component]
 fn PlaybackPrefsPanel() -> Element {
     let auth = crate::auth::use_auth();
@@ -301,18 +301,10 @@ fn PlaybackPrefsPanel() -> Element {
             }
             div { class: "p-4 rounded-[12px] bg-beet-surface border border-beet-border-subtle",
                 div { class: "flex flex-wrap items-center justify-between gap-3",
-                    div { class: "space-y-1 min-w-0 flex-1",
-                        div { class: "flex items-center gap-2",
-                            IconRadio { size: 16, class: "text-beet-leaf-text shrink-0".to_string() }
-                            span { class: "text-[15px] font-semibold text-beet-text-primary",
-                                "Auto-Continue Queue"
-                            }
-                            span { class: "tabular-nums-mono text-[11px] font-semibold px-2 py-0.5 rounded-full bg-beet-surface-high border border-beet-border-subtle text-beet-text-secondary",
-                                "Infinite Radio"
-                            }
-                        }
-                        p { class: "text-[13px] text-beet-text-secondary leading-[1.4]",
-                            "Automatically append similar library tracks when your queue nears the end and Repeat is Off."
+                    div { class: "flex items-center gap-2 min-w-0 flex-1",
+                        IconInfinity { size: 16, class: "text-beet-leaf-text shrink-0".to_string() }
+                        span { class: "text-[15px] font-semibold text-beet-text-primary",
+                            "Infinity Queue"
                         }
                     }
 
@@ -320,7 +312,7 @@ fn PlaybackPrefsPanel() -> Element {
                         r#type: "button",
                         role: "switch",
                         aria_checked: if auto_continue { "true" } else { "false" },
-                        aria_label: "Toggle Auto-Continue Queue",
+                        aria_label: "Toggle Infinity Queue",
                         class: "inline-flex items-center gap-2.5 min-h-[36px] py-1.5 px-3.5 rounded-full border text-[13px] font-medium transition-colors cursor-pointer shrink-0 {pill_class}",
                         onclick: move |_| {
                             let next = !auto_continue;

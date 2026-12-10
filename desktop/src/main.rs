@@ -36,7 +36,7 @@ use ui::{
 use crate::assets::StudioAssets;
 use crate::audio_mpv::ensure_c_numeric_locale;
 use crate::desktop_state::{
-    fail_closed_guard_preview, use_desktop_studio, DesktopStudioProvider,
+    encode_desktop_route, fail_closed_guard_preview, use_desktop_studio, DesktopStudioProvider,
 };
 use crate::views::{
     ActivityView, DiscoverView, HomeView, LibraryView, SearchView, SettingsView, SetupView,
@@ -127,6 +127,16 @@ fn DesktopShell() -> Element {
     let jam_member_count = jam_room_snap.as_ref().map(|r| r.members.len());
     let in_jam = jam_room_snap.is_some();
     let mut save_queue_ids = use_signal(|| None::<Vec<String>>);
+
+    // Persist the active desktop route whenever navigation changes (DesktopShell only mounts once authenticated).
+    use_effect(move || {
+        let section = (studio.active_section)();
+        let pid = studio.selected_playlist_id.read().clone();
+        let aid = studio.selected_album_id.read().clone();
+        let arid = studio.selected_artist_id.read().clone();
+        let route = encode_desktop_route(section, pid.as_deref(), aid.as_deref(), arid.as_deref());
+        studio.set_last_route(route);
+    });
 
     let palette_commands = build_palette_commands(offline_only, mini_open, cfg.replaygain);
 

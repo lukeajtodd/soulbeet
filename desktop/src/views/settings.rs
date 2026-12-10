@@ -11,9 +11,9 @@ use client_core::{
 use dioxus::prelude::*;
 use shared::download::{ImportChoice, MatchCandidate, MatchChoices};
 use ui::{
-    use_player, IconActivity, IconCheck, IconChevronDown, IconChevronUp, IconDownload, IconLoader,
-    IconLogOut, IconPictureInPicture2, IconRefreshCw, IconShare2, IconShieldAlert, IconTrash2,
-    IconX,
+    use_player, IconActivity, IconCheck, IconChevronDown, IconChevronUp, IconDownload,
+    IconInfinity, IconLoader, IconLogOut, IconPictureInPicture2, IconRefreshCw, IconShare2,
+    IconShieldAlert, IconTrash2, IconX,
 };
 
 use crate::audio_mpv::ReplayGainMode;
@@ -1082,21 +1082,19 @@ pub fn SettingsView() -> Element {
                     }
                 }
 
-                // Auto-Continue Queue (Infinite Radio) Toggle
+                // Infinity Queue Toggle
                 div { class: "flex items-center justify-between gap-4 pt-3 border-t border-beet-border-subtle",
-                    div { class: "min-w-0",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        IconInfinity { size: 16, class: "text-beet-leaf-text shrink-0".to_string() }
                         p { class: "text-[14px] font-medium text-beet-text-primary",
-                            "Auto-Continue Queue (Infinite Radio)"
-                        }
-                        p { class: "text-[12px] text-beet-text-tertiary mt-0.5 leading-relaxed",
-                            "Automatically appends similar library tracks when reaching the end of your queue with Repeat Off."
+                            "Infinity Queue"
                         }
                     }
                     button {
                         r#type: "button",
                         role: "switch",
                         aria_checked: if cfg.auto_continue { "true" } else { "false" },
-                        aria_label: "Auto-Continue Queue",
+                        aria_label: "Infinity Queue",
                         class: format!(
                             "relative w-11 h-6 rounded-full cursor-pointer transition-colors shrink-0 {}",
                             if cfg.auto_continue {

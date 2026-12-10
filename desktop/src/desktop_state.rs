@@ -324,6 +324,8 @@ pub struct DesktopConfig {
     pub mornye_providers: Option<Vec<String>>,
     #[serde(default = "default_auto_continue")]
     pub auto_continue: bool,
+    #[serde(default)]
+    pub last_route: Option<String>,
 }
 
 fn default_auto_continue() -> bool {
@@ -371,7 +373,92 @@ impl Default for DesktopConfig {
             cover_art_dir: None,
             mornye_providers: None,
             auto_continue: default_auto_continue(),
+            last_route: None,
         }
+    }
+}
+
+/// Returns true for login or onboarding routes that should never be persisted as `last_route`.
+pub fn is_ignored_desktop_route(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    matches!(trimmed.as_str(), "/login" | "/setup" | "/onboarding")
+        || trimmed.starts_with("/login/")
+        || trimmed.starts_with("/setup/")
+        || trimmed.starts_with("/onboarding/")
+}
+
+/// Encodes the active desktop navigation section and optional detail selection into a route key.
+pub fn encode_desktop_route(
+    section: StudioNavSection,
+    playlist_id: Option<&str>,
+    album_id: Option<&str>,
+    artist_id: Option<&str>,
+) -> String {
+    match section {
+        StudioNavSection::Home => "/".to_string(),
+        StudioNavSection::Discover => "/discover".to_string(),
+        StudioNavSection::Search => "/search".to_string(),
+        StudioNavSection::Activity => "/activity".to_string(),
+        StudioNavSection::Settings => "/settings".to_string(),
+        StudioNavSection::Library => {
+            if let Some(pid) = playlist_id.map(str::trim).filter(|s| !s.is_empty()) {
+                format!("/library/playlist/{pid}")
+            } else if let Some(aid) = album_id.map(str::trim).filter(|s| !s.is_empty()) {
+                format!("/library/album/{aid}")
+            } else if let Some(arid) = artist_id.map(str::trim).filter(|s| !s.is_empty()) {
+                format!("/library/artist/{arid}")
+            } else {
+                "/library".to_string()
+            }
+        }
+    }
+}
+
+/// Decodes a persisted `last_route` string back into `(section, playlist_id, album_id, artist_id)`.
+pub fn decode_desktop_route(
+    raw: &str,
+) -> Option<(
+    StudioNavSection,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_ignored_desktop_route(trimmed) {
+        return None;
+    }
+    if let Some(pid) = trimmed.strip_prefix("/library/playlist/").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((
+            StudioNavSection::Library,
+            Some(pid.to_string()),
+            None,
+            None,
+        ));
+    }
+    if let Some(aid) = trimmed.strip_prefix("/library/album/").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((
+            StudioNavSection::Library,
+            None,
+            Some(aid.to_string()),
+            None,
+        ));
+    }
+    if let Some(arid) = trimmed.strip_prefix("/library/artist/").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((
+            StudioNavSection::Library,
+            None,
+            None,
+            Some(arid.to_string()),
+        ));
+    }
+    match trimmed {
+        "/" | "/home" => Some((StudioNavSection::Home, None, None, None)),
+        "/discover" => Some((StudioNavSection::Discover, None, None, None)),
+        "/search" => Some((StudioNavSection::Search, None, None, None)),
+        "/library" => Some((StudioNavSection::Library, None, None, None)),
+        "/activity" => Some((StudioNavSection::Activity, None, None, None)),
+        "/settings" => Some((StudioNavSection::Settings, None, None, None)),
+        _ => None,
     }
 }
 
@@ -2447,6 +2534,41 @@ impl DesktopStudio {
 
     pub fn open_add_to_playlist(&mut self, track: PlayerTrack) {
         self.add_to_playlist_track.set(Some(track));
+    }
+
+    pub fn play_track_next(&mut self, player: PlayerContext, track: PlayerTrack) {
+        let title = track.title.clone();
+        player.enqueue_next(track);
+        self.status_toast.set(Some(format!("Playing \"{title}\" next")));
+    }
+
+    pub fn add_track_to_queue(&mut self, player: PlayerContext, track: PlayerTrack) {
+        let title = track.title.clone();
+        player.enqueue_last(track);
+        self.status_toast.set(Some(format!("Added \"{title}\" to queue")));
+    }
+
+    pub fn set_last_route(&mut self, route: String) {
+        let trimmed = route.trim();
+        if trimmed.is_empty() || is_ignored_desktop_route(trimmed) {
+            return;
+        }
+        if self.config.peek().last_route.as_deref() == Some(trimmed) {
+            return;
+        }
+        self.config.write().last_route = Some(trimmed.to_string());
+        let _ = self.config.peek().save_to_disk();
+    }
+
+    pub fn restore_last_route(&mut self, raw: &str) -> bool {
+        let Some((section, playlist_id, album_id, artist_id)) = decode_desktop_route(raw) else {
+            return false;
+        };
+        self.selected_playlist_id.set(playlist_id);
+        self.selected_album_id.set(album_id);
+        self.selected_artist_id.set(artist_id);
+        self.active_section.set(section);
+        true
     }
 
     pub fn show_notice(&mut self, message: impl Into<String>) {
@@ -6647,6 +6769,9 @@ impl DesktopStudio {
             return;
         }
         self.config.set(next_config.clone());
+        if let Some(ref saved_route) = next_config.last_route {
+            self.restore_last_route(saved_route);
+        }
         if initial_bootstrap.is_some() {
             self.bootstrap.set(initial_bootstrap);
         }
@@ -6913,6 +7038,7 @@ impl DesktopStudio {
         cfg.soulbeet_base_url = None;
         cfg.auth_token = None;
         cfg.navidrome = None;
+        cfg.last_route = None;
         let _ = cfg.save_to_disk();
         self.config.set(cfg);
         self.bootstrap.set(None);
@@ -7904,6 +8030,12 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
     let initial_offline = initial_config.offline_only;
     let initial_volume = initial_config.volume;
     let initial_replaygain = initial_config.replaygain;
+    let (init_section, init_playlist, init_album, init_artist) = initial_config
+        .is_configured()
+        .then(|| initial_config.last_route.as_deref())
+        .flatten()
+        .and_then(decode_desktop_route)
+        .unwrap_or((StudioNavSection::Home, None, None, None));
 
     let mut player_state = use_signal(move || {
         let mut st = PlayerState::default();
@@ -7919,10 +8051,10 @@ pub fn DesktopStudioProvider(children: Element) -> Element {
     let core = use_signal(|| None::<Arc<SoulbeetCore>>);
     let core_error = use_signal(|| None::<String>);
     let http_client = use_signal(build_desktop_http_client);
-    let active_section = use_signal(|| StudioNavSection::Home);
-    let selected_playlist_id = use_signal(|| None::<String>);
-    let selected_album_id = use_signal(|| None::<String>);
-    let selected_artist_id = use_signal(|| None::<String>);
+    let active_section = use_signal(move || init_section);
+    let selected_playlist_id = use_signal(move || init_playlist);
+    let selected_album_id = use_signal(move || init_album);
+    let selected_artist_id = use_signal(move || init_artist);
     let add_to_playlist_track = use_signal(|| None::<PlayerTrack>);
     let share_modal = use_signal(|| None::<ShareModalTarget>);
     let share_submitting = use_signal(|| false);
@@ -9510,5 +9642,76 @@ mod tests {
         assert_eq!(ids, vec!["s1", "s2", "s3", "s4"]);
         assert_eq!(st.queue_index, Some(1));
         assert_eq!(st.current_track.as_ref().map(|t| t.id.as_str()), Some("s2"));
+    }
+
+    #[test]
+    fn desktop_config_last_route_roundtrips_and_ignores_auth_routes() {
+        let def = DesktopConfig::default();
+        assert_eq!(def.last_route, None);
+
+        let parsed_legacy: DesktopConfig = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(parsed_legacy.last_route, None);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let cfg = DesktopConfig {
+            last_route: Some("/library/album/alb-42".to_string()),
+            ..Default::default()
+        };
+        cfg.save_to_path(&cfg_path).expect("save config");
+        let loaded = DesktopConfig::load_from_path(&cfg_path).expect("load config");
+        assert_eq!(loaded.last_route.as_deref(), Some("/library/album/alb-42"));
+
+        assert!(is_ignored_desktop_route("/login"));
+        assert!(is_ignored_desktop_route("/setup"));
+        assert!(is_ignored_desktop_route("/onboarding/step-1"));
+        assert!(!is_ignored_desktop_route("/library/album/alb-42"));
+
+        assert_eq!(decode_desktop_route("/login"), None);
+        assert_eq!(decode_desktop_route("/setup"), None);
+        assert_eq!(decode_desktop_route("/onboarding"), None);
+
+        let encoded = encode_desktop_route(
+            StudioNavSection::Library,
+            None,
+            Some("alb-42"),
+            None,
+        );
+        assert_eq!(encoded, "/library/album/alb-42");
+        assert_eq!(
+            decode_desktop_route(&encoded),
+            Some((
+                StudioNavSection::Library,
+                None,
+                Some("alb-42".to_string()),
+                None
+            ))
+        );
+
+        let pl_encoded = encode_desktop_route(
+            StudioNavSection::Library,
+            Some("pl-9"),
+            None,
+            None,
+        );
+        assert_eq!(pl_encoded, "/library/playlist/pl-9");
+        assert_eq!(
+            decode_desktop_route(&pl_encoded),
+            Some((
+                StudioNavSection::Library,
+                Some("pl-9".to_string()),
+                None,
+                None
+            ))
+        );
+
+        assert_eq!(
+            encode_desktop_route(StudioNavSection::Discover, Some("pl-9"), None, None),
+            "/discover"
+        );
+        assert_eq!(
+            decode_desktop_route("/discover"),
+            Some((StudioNavSection::Discover, None, None, None))
+        );
     }
 }

@@ -89,6 +89,10 @@ internal fun MixDetailSheet(
     onShareTrack: (FfiTrack) -> Unit,
     onStartTrackRadio: (FfiTrack) -> Unit = {},
     onAddToJam: (FfiTrack) -> Unit = {},
+    onPlayNext: ((FfiTrack) -> Unit)? = null,
+    onAddToQueue: ((FfiTrack) -> Unit)? = null,
+    onGoToAlbum: ((FfiTrack) -> Unit)? = null,
+    onGoToArtist: ((FfiTrack) -> Unit)? = null,
     notice: UiNotice? = state.notice,
     onDismissNotice: () -> Unit = {},
 ) {
@@ -355,6 +359,7 @@ internal fun MixDetailSheet(
                     ) {
                         itemsIndexed(detail.tracks, key = { idx, t -> "md_${idx}_${t.id}" }) { idx, track ->
                             val isCached = state.offlineTrackIds.contains(track.id)
+                            val unavailableOffline = state.config.offlineOnly && !isCached
                             TrackRow(
                                 title = track.title,
                                 artist = track.artistName,
@@ -363,13 +368,17 @@ internal fun MixDetailSheet(
                                 artAuthority = artAuthority,
                                 isPlaying = state.playback.currentTrackId == track.id,
                                 isOfflineCached = isCached,
-                                isUnavailableOffline = state.config.offlineOnly && !isCached,
+                                isUnavailableOffline = unavailableOffline,
                                 isPendingDiscovery = track.isDiscovery,
                                 isStarred = track.starred,
                                 userRating = track.userRating.toInt(),
                                 onClick = { onPlayIndex(idx) },
                                 onStarClick = { onStarTrack(track) },
                                 onAddToPlaylistClick = { onAddToPlaylist(track) },
+                                onPlayNextClick = if (!unavailableOffline && onPlayNext != null) ({ onPlayNext(track) }) else null,
+                                onAddToQueueClick = if (!unavailableOffline && onAddToQueue != null) ({ onAddToQueue(track) }) else null,
+                                onGoToAlbumClick = if (onGoToAlbum != null && !track.albumId.isNullOrBlank()) ({ onGoToAlbum(track) }) else null,
+                                onGoToArtistClick = if (onGoToArtist != null && (!track.artistId.isNullOrBlank() || track.artistName.isNotBlank())) ({ onGoToArtist(track) }) else null,
                                 onStartRadioClick = { onStartTrackRadio(track) },
                                 onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                                 onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,

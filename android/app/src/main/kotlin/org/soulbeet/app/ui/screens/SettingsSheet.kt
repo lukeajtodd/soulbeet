@@ -28,7 +28,6 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nightlight
 import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speaker
@@ -36,6 +35,7 @@ import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -209,7 +209,7 @@ fun SettingsSheet(
 
             HorizontalDivider(color = colors.borderSubtle)
 
-            // 2b. Auto-Continue Queue (Infinite Radio)
+            // 2b. Infinity Queue
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -222,15 +222,8 @@ fun SettingsSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(Icons.Filled.Radio, contentDescription = null, tint = colors.leafText)
-                    Column {
-                        Text("Auto-Continue Queue", style = type.body, color = colors.textPrimary)
-                        Text(
-                            "Queue similar tracks automatically when playback reaches the end",
-                            style = type.bodySm,
-                            color = colors.textSecondary,
-                        )
-                    }
+                    Icon(Icons.Rounded.AllInclusive, contentDescription = null, tint = colors.leafText)
+                    Text("Infinity Queue", style = type.body, color = colors.textPrimary)
                 }
                 Switch(
                     checked = state.autoContinueEnabled,
@@ -609,9 +602,17 @@ fun SettingsSheet(
                         }
                     }
 
+                    if (state.updateDownloading && !state.updateDownloadStatus.isNullOrBlank()) {
+                        Text(
+                            text = state.updateDownloadStatus,
+                            style = type.monoXs,
+                            color = colors.leafText,
+                        )
+                    }
+
                     OutlinedButton(
                         onClick = onCheckForUpdates,
-                        enabled = !state.updateChecking && !state.config.offlineOnly,
+                        enabled = !state.updateChecking && !state.updateDownloading && !state.config.offlineOnly,
                         shape = SoulbeetShapes.full,
                         border = BorderStroke(1.dp, colors.borderDefault),
                         modifier = Modifier
@@ -629,7 +630,7 @@ fun SettingsSheet(
                         Text(
                             text = if (state.updateChecking) "Checking…" else "Check for Updates",
                             style = type.bodySm,
-                            color = if (!state.updateChecking && !state.config.offlineOnly) {
+                            color = if (!state.updateChecking && !state.updateDownloading && !state.config.offlineOnly) {
                                 colors.textPrimary
                             } else {
                                 colors.textMuted

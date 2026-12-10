@@ -47,6 +47,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -108,6 +109,7 @@ import org.soulbeet.app.ui.screens.ShareBottomSheet
 import org.soulbeet.app.ui.screens.ShareHistorySheet
 import org.soulbeet.app.ui.screens.TransfersSheet
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun SoulbeetApp(viewModel: MainViewModel) {
@@ -219,6 +221,8 @@ private fun MainStudioShell(
                     AppUpdateBanner(
                         update = update,
                         isDownloading = state.updateDownloading,
+                        downloadProgress = state.updateDownloadProgress,
+                        downloadStatus = state.updateDownloadStatus,
                         errorMessage = state.updateError,
                         onInstall = viewModel::installAvailableUpdate,
                         onDismiss = viewModel::dismissAvailableUpdate,
@@ -344,6 +348,10 @@ private fun MainStudioShell(
                     onShareTrack = viewModel::openShareTrack,
                     onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
                     onAddToJam = viewModel::addTrackToJam,
+                    onPlayNext = viewModel::playTrackNext,
+                    onAddToQueue = viewModel::addTrackToQueue,
+                    onGoToAlbum = viewModel::openAlbumForTrack,
+                    onGoToArtist = viewModel::openArtistForTrack,
                     onTriggerSync = { viewModel.triggerManualSync() },
                 )
 
@@ -396,6 +404,10 @@ private fun MainStudioShell(
                     onShareTrack = viewModel::openShareTrack,
                     onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
                     onAddToJam = viewModel::addTrackToJam,
+                    onPlayNext = viewModel::playTrackNext,
+                    onAddToQueue = viewModel::addTrackToQueue,
+                    onGoToAlbum = viewModel::openAlbumForTrack,
+                    onGoToArtist = viewModel::openArtistForTrack,
                     onOpenAlbum = viewModel::openAlbumDetail,
                     onOpenArtist = viewModel::openArtistDetail,
                     onOpenPlaylist = viewModel::openPlaylistDetail,
@@ -431,6 +443,10 @@ private fun MainStudioShell(
                     onShareTrack = viewModel::openShareTrack,
                     onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
                     onAddToJam = viewModel::addTrackToJam,
+                    onPlayNext = viewModel::playTrackNext,
+                    onAddToQueue = viewModel::addTrackToQueue,
+                    onGoToAlbum = viewModel::openAlbumForTrack,
+                    onGoToArtist = viewModel::openArtistForTrack,
                     onCreatePlaylist = { name, comment -> viewModel.createPlaylist(name, comment) },
                     onKeepDiscovery = { disc ->
                         val songId = disc.songId ?: return@LibraryScreen
@@ -624,6 +640,10 @@ private fun MainStudioShell(
             onShareTrack = viewModel::openShareTrack,
             onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
             onAddToJam = viewModel::addTrackToJam,
+            onPlayNext = viewModel::playTrackNext,
+            onAddToQueue = viewModel::addTrackToQueue,
+            onGoToAlbum = viewModel::openAlbumForTrack,
+            onGoToArtist = viewModel::openArtistForTrack,
         )
     }
 
@@ -637,7 +657,8 @@ private fun MainStudioShell(
             deletingPlaylistId = state.deletingPlaylistId,
             artAuthority = viewModel.artAuthority,
             onDismiss = viewModel::closeContainerDetail,
-            onPlayAll = { viewModel.playQueue(detail.tracks, 0, detail.title) },
+            onPlayAll = { tracks -> viewModel.playQueue(tracks, 0, detail.title) },
+            onShuffleAll = { tracks -> viewModel.playQueue(tracks.shuffled(), 0, "${detail.title} (Shuffled)") },
             onStartRadio = {
                 val seedType = when (detail.kind) {
                     ContainerKind.ALBUM -> "album"
@@ -651,12 +672,16 @@ private fun MainStudioShell(
                     label = detail.title,
                 )
             },
-            onPlayIndex = { idx -> viewModel.playQueue(detail.tracks, idx, detail.title) },
+            onPlayIndex = { tracks, idx -> viewModel.playQueue(tracks, idx, detail.title) },
             onTogglePin = {
                 detail.pinTarget?.let { target -> viewModel.togglePin(target, detail.title) }
             },
             onStarTrack = { track -> viewModel.toggleStarTrack(track.id, track.starred) },
             onAddToPlaylist = viewModel::openAddToPlaylist,
+            onPlayNext = viewModel::playTrackNext,
+            onAddToQueue = viewModel::addTrackToQueue,
+            onGoToAlbum = viewModel::openAlbumForTrack,
+            onGoToArtist = viewModel::openArtistForTrack,
             onShareTrack = viewModel::openShareTrack,
             onStartTrackRadio = { track -> viewModel.startTrackRadio(track) },
             onAddToJam = viewModel::addTrackToJam,
@@ -1167,6 +1192,8 @@ private fun FloatingMiniPlayer(
 private fun AppUpdateBanner(
     update: AppUpdateInfo,
     isDownloading: Boolean,
+    downloadProgress: Float?,
+    downloadStatus: String?,
     errorMessage: String?,
     onInstall: () -> Unit,
     onDismiss: () -> Unit,
@@ -1191,81 +1218,128 @@ private fun AppUpdateBanner(
             border = BorderStroke(1.dp, colors.leafSolid.copy(alpha = 0.45f)),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "Update available ($versionLabel)",
-                        style = type.body,
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!errorMessage.isNullOrBlank()) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         Text(
-                            text = errorMessage,
-                            style = type.bodySm,
-                            color = colors.crimsonText,
-                            maxLines = 2,
+                            text = "Update available ($versionLabel)",
+                            style = type.body,
+                            color = colors.textPrimary,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (isDownloading && !downloadStatus.isNullOrBlank()) {
+                            Text(
+                                text = downloadStatus,
+                                style = type.monoXs,
+                                color = colors.leafText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else if (!errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = errorMessage,
+                                style = type.bodySm,
+                                color = colors.crimsonText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = onInstall,
+                        enabled = !isDownloading,
+                        shape = SoulbeetShapes.full,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.leafSolid,
+                            contentColor = colors.leafInk,
+                            disabledContainerColor = colors.leafSurface,
+                            disabledContentColor = colors.leafText,
+                        ),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        if (isDownloading) {
+                            if (downloadProgress != null) {
+                                CircularProgressIndicator(
+                                    progress = { downloadProgress },
+                                    color = colors.leafText,
+                                    trackColor = colors.surface,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "${(downloadProgress * 100f).roundToInt()}%",
+                                    style = type.monoXs,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            } else {
+                                CircularProgressIndicator(
+                                    color = colors.leafText,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Downloading…",
+                                    style = type.monoXs,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Install",
+                                style = type.monoXs,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Dismiss update",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
-
-                Button(
-                    onClick = onInstall,
-                    enabled = !isDownloading,
-                    shape = SoulbeetShapes.full,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.leafSolid,
-                        contentColor = colors.leafInk,
-                        disabledContainerColor = colors.leafSurface,
-                        disabledContentColor = colors.leafText,
-                    ),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    if (isDownloading) {
-                        CircularProgressIndicator(
-                            color = colors.leafText,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Downloading…",
-                            style = type.monoXs,
-                            maxLines = 1,
-                            softWrap = false,
+                if (isDownloading) {
+                    if (downloadProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress },
+                            color = colors.leafSolid,
+                            trackColor = colors.surface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp),
                         )
                     } else {
-                        Text(
-                            text = "Install",
-                            style = type.monoXs,
-                            maxLines = 1,
-                            softWrap = false,
+                        LinearProgressIndicator(
+                            color = colors.leafSolid,
+                            trackColor = colors.surface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp),
                         )
                     }
-                }
-
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = "Dismiss update",
-                        tint = colors.textMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
                 }
             }
         }

@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDownload
@@ -489,6 +490,10 @@ fun TrackRow(
     removeLabel: String = "Remove from library",
     removeIcon: ImageVector = Icons.Filled.DeleteOutline,
     onAddToPlaylistClick: (() -> Unit)? = null,
+    onPlayNextClick: (() -> Unit)? = null,
+    onAddToQueueClick: (() -> Unit)? = null,
+    onGoToAlbumClick: (() -> Unit)? = null,
+    onGoToArtistClick: (() -> Unit)? = null,
     onStartRadioClick: (() -> Unit)? = null,
     onAddToJamClick: (() -> Unit)? = null,
     onShareClick: (() -> Unit)? = null,
@@ -707,7 +712,15 @@ fun TrackRow(
                             }
                         }
                         val canShare = onShareClick != null && !isPendingDiscovery && !isUnownedCatalog
-                        if (onAddToPlaylistClick != null || onStartRadioClick != null || onAddToJamClick != null || canShare) {
+                        val hasOverflowActions = onPlayNextClick != null ||
+                            onAddToQueueClick != null ||
+                            onAddToPlaylistClick != null ||
+                            onStartRadioClick != null ||
+                            onGoToAlbumClick != null ||
+                            onGoToArtistClick != null ||
+                            onAddToJamClick != null ||
+                            canShare
+                        if (hasOverflowActions) {
                             var menuExpanded by remember { mutableStateOf(false) }
                             Box {
                                 IconButton(
@@ -726,6 +739,50 @@ fun TrackRow(
                                     onDismissRequest = { menuExpanded = false },
                                     containerColor = colors.surfaceHigh,
                                 ) {
+                                    if (onPlayNextClick != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Play Next",
+                                                    style = type.bodySm,
+                                                    color = colors.textPrimary,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Filled.PlaylistPlay,
+                                                    contentDescription = null,
+                                                    tint = colors.leafText,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onPlayNextClick()
+                                            },
+                                        )
+                                    }
+                                    if (onAddToQueueClick != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Add to Queue",
+                                                    style = type.bodySm,
+                                                    color = colors.textPrimary,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                                                    contentDescription = null,
+                                                    tint = colors.leafText,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onAddToQueueClick()
+                                            },
+                                        )
+                                    }
                                     if (onAddToPlaylistClick != null) {
                                         DropdownMenuItem(
                                             text = {
@@ -767,6 +824,50 @@ fun TrackRow(
                                             onClick = {
                                                 menuExpanded = false
                                                 onStartRadioClick()
+                                            },
+                                        )
+                                    }
+                                    if (onGoToAlbumClick != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Go to Album",
+                                                    style = type.bodySm,
+                                                    color = colors.textPrimary,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Album,
+                                                    contentDescription = null,
+                                                    tint = colors.textSecondary,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onGoToAlbumClick()
+                                            },
+                                        )
+                                    }
+                                    if (onGoToArtistClick != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Go to Artist",
+                                                    style = type.bodySm,
+                                                    color = colors.textPrimary,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Person,
+                                                    contentDescription = null,
+                                                    tint = colors.textSecondary,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onGoToArtistClick()
                                             },
                                         )
                                     }

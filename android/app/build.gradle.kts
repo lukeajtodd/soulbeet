@@ -57,6 +57,12 @@ val hasReleaseSigning = if (signingVars.values.any { it != null }) {
     false
 }
 
+val enableAbiSplits = providers.gradleProperty("splitApks")
+    .map { it.toBoolean() }
+    .getOrElse(
+        gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) },
+    )
+
 android {
     namespace = "org.soulbeet.app"
     compileSdk = 36
@@ -71,8 +77,10 @@ android {
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"${escapeBuildConfigString(defaultServerUrl)}\"")
         buildConfigField("String", "OTA_MANIFEST_URL", "\"${escapeBuildConfigString(otaManifestUrl)}\"")
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        if (!enableAbiSplits) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            }
         }
 
         vectorDrawables {
@@ -91,9 +99,19 @@ android {
         }
     }
 
+    splits {
+        abi {
+            isEnable = enableAbiSplits
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }

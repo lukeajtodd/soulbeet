@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -954,7 +955,7 @@ private fun UpNextQueueSheet(
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Radio,
+                            imageVector = Icons.Rounded.AllInclusive,
                             contentDescription = null,
                             tint = if (state.autoContinueEnabled && !state.config.offlineOnly) {
                                 colors.leafText
@@ -963,22 +964,11 @@ private fun UpNextQueueSheet(
                             },
                             modifier = Modifier.size(18.dp),
                         )
-                        Column {
-                            Text(
-                                text = "Auto-Continue Queue",
-                                style = type.bodySm,
-                                color = colors.textPrimary,
-                            )
-                            Text(
-                                text = if (state.config.offlineOnly) {
-                                    "Unavailable in offline mode"
-                                } else {
-                                    "Infinite Radio keeps similar tracks playing"
-                                },
-                                style = type.monoXs,
-                                color = colors.textSecondary,
-                            )
-                        }
+                        Text(
+                            text = "Infinity Queue",
+                            style = type.bodySm,
+                            color = colors.textPrimary,
+                        )
                     }
                     Switch(
                         checked = state.autoContinueEnabled,

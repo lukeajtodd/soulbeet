@@ -2,6 +2,7 @@ package org.soulbeet.app.data
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -597,6 +598,7 @@ class SoulbeetApiClient(
         url: String,
         expectedSha256: String,
         destFile: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): Unit = withContext(Dispatchers.IO) {
         if (!url.startsWith("https://")) {
             throw IOException("Refusing insecure update URL")
@@ -620,19 +622,31 @@ class SoulbeetApiClient(
                     throw IOException("Update download failed (HTTP ${response.code})")
                 }
                 val body = response.body ?: throw IOException("Empty update response body")
+                val totalBytes = body.contentLength()
                 val digest = MessageDigest.getInstance("SHA-256")
                 val buffer = ByteArray(8192)
+                var downloadedBytes = 0L
+                var lastProgressEmitMs = 0L
+                onProgress(0L, totalBytes)
                 body.byteStream().use { input ->
                     FileOutputStream(destFile).use { output ->
                         while (true) {
+                            coroutineContext.ensureActive()
                             val read = input.read(buffer)
                             if (read == -1) break
                             digest.update(buffer, 0, read)
                             output.write(buffer, 0, read)
+                            downloadedBytes += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressEmitMs >= 150L) {
+                                lastProgressEmitMs = now
+                                onProgress(downloadedBytes, totalBytes)
+                            }
                         }
                         output.flush()
                     }
                 }
+                onProgress(downloadedBytes, totalBytes)
                 val actualSha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                 if (!MessageDigest.isEqual(
                         actualSha256.toByteArray(Charsets.US_ASCII),

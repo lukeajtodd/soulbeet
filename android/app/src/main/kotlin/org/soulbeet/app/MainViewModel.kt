@@ -142,6 +142,8 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.LocalTime
 import java.util.Base64
+import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class AppTab(val label: String) {
     HOME("Home"),
@@ -503,6 +505,8 @@ data class AppUiState(
     val availableUpdate: AppUpdateInfo? = null,
     val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
+    val updateDownloadProgress: Float? = null,
+    val updateDownloadStatus: String? = null,
     val updateError: String? = null,
     val notice: UiNotice? = null,
 ) {
@@ -633,10 +637,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val apiClient = SoulbeetApiClient()
     private val mediaBridge = MediaControllerBridge(appContext)
     private val playbackPrefs = appContext.getSharedPreferences(PLAYBACK_PREFS_NAME, Context.MODE_PRIVATE)
+    private val navPrefs = appContext.getSharedPreferences(NAV_PREFS_NAME, Context.MODE_PRIVATE)
+    private val initialSavedContainerId: String? =
+        navPrefs.getString(KEY_NAV_CONTAINER_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+    private val initialSavedContainerKind: ContainerKind? =
+        parseSavedContainerKind(navPrefs.getString(KEY_NAV_CONTAINER_KIND, null))
     val artAuthority: String = CoverArtContentProvider.authorityFor(appContext)
 
     private val _uiState = MutableStateFlow(
         AppUiState(
+            selectedTab = parseSavedTab(navPrefs.getString(KEY_NAV_TAB, null)),
+            libraryCategory = parseSavedLibraryCategory(navPrefs.getString(KEY_NAV_LIBRARY_CATEGORY, null)),
             autoContinueEnabled = playbackPrefs.getBoolean(KEY_AUTO_CONTINUE_ENABLED, true),
         ),
     )
@@ -879,6 +890,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (core != null) {
                 attachCoreListener(core)
                 refreshLibrarySnapshot()
+                if (snapshotCfg.isConfigured &&
+                    _uiState.value.selectedContainer == null &&
+                    initialSavedContainerId != null &&
+                    initialSavedContainerKind != null
+                ) {
+                    restoreSavedContainerDetail(core, initialSavedContainerId, initialSavedContainerKind)
+                }
                 refreshRemoteDiscoveryData(snapshotCfg)
                 connectWsIfOnline(core, snapshotCfg)
                 fetchAndRestoreServerSessionIfNewer(snapshotCfg, forceCheck = true)
@@ -1260,6 +1278,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 5. Clear stored session credentials and local playback session fallback
                 PlaybackSessionStore.clearLocalFallback(appContext)
                 prefsStore.clearSession()
+                navPrefs.edit().clear().apply()
             }
 
             transferSyncJob?.cancel()
@@ -1293,6 +1312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // =========================================================================
 
     fun selectTab(tab: AppTab) {
+        navPrefs.edit().putString(KEY_NAV_TAB, tab.name).apply()
         _uiState.update { it.copy(selectedTab = tab) }
         if (tab == AppTab.DISCOVER && _uiState.value.contextualMixes.isEmpty()) {
             viewModelScope.launch { refreshRemoteDiscoveryData() }
@@ -1895,6 +1915,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isOfflineCached = offlineIds.contains(track.id),
             sourceLabel = sourceLabel,
         )
+    }
+
+    fun playTrackNext(track: FfiTrack) {
+        val state = _uiState.value
+        val isCached = state.offlineTrackIds.contains(track.id)
+        if (state.config.offlineOnly && !isCached) {
+            showNotice("Track is not cached for offline playback")
+            return
+        }
+        if (mediaBridge.mediaItemCount == 0) {
+            playTrack(track, sourceLabel = track.albumName.takeIf { it.isNotBlank() } ?: track.title)
+            showNotice("Playing \"${track.title}\" next")
+            return
+        }
+        val insertIndex = (mediaBridge.currentMediaItemIndex + 1).coerceIn(0, mediaBridge.mediaItemCount)
+        mediaBridge.insertTrackIntoQueue(
+            index = insertIndex,
+            track = track,
+            isOfflineCached = isCached,
+            sourceLabel = state.playback.sourceLabel,
+        )
+        showNotice("Playing \"${track.title}\" next")
+    }
+
+    fun addTrackToQueue(track: FfiTrack) {
+        val state = _uiState.value
+        val isCached = state.offlineTrackIds.contains(track.id)
+        if (state.config.offlineOnly && !isCached) {
+            showNotice("Track is not cached for offline playback")
+            return
+        }
+        if (mediaBridge.mediaItemCount == 0) {
+            playTrack(track, sourceLabel = track.albumName.takeIf { it.isNotBlank() } ?: track.title)
+            showNotice("Added \"${track.title}\" to queue")
+            return
+        }
+        mediaBridge.insertTrackIntoQueue(
+            index = mediaBridge.mediaItemCount,
+            track = track,
+            isOfflineCached = isCached,
+            sourceLabel = state.playback.sourceLabel,
+        )
+        showNotice("Added \"${track.title}\" to queue")
+    }
+
+    fun openAlbumForTrack(track: FfiTrack) {
+        val albumId = track.albumId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val state = _uiState.value
+        closeMixDetail()
+        val cached = state.albums.firstOrNull { it.id == albumId }
+        if (cached != null) {
+            openAlbumDetail(cached)
+            return
+        }
+        viewModelScope.launch {
+            val core = SoulbeetCoreProvider.getOrNull() ?: return@launch
+            val album = withContext(Dispatchers.IO) {
+                runCatching { core.getAlbum(albumId) }.getOrNull()
+            }
+            if (album != null) {
+                openAlbumDetail(album)
+            } else {
+                showNotice("Album not found in library")
+            }
+        }
+    }
+
+    fun openArtistForTrack(track: FfiTrack) {
+        val artistId = track.artistId?.trim()?.takeIf { it.isNotEmpty() }
+        val artistName = track.artistName.trim()
+        if (artistId == null && artistName.isEmpty()) return
+        val state = _uiState.value
+        closeMixDetail()
+        val cached = artistId?.let { id -> state.artists.firstOrNull { it.id == id } }
+            ?: artistName.takeIf { it.isNotEmpty() }?.let { name ->
+                state.artists.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            }
+        if (cached != null) {
+            openArtistDetail(cached)
+            return
+        }
+        if (artistId != null) {
+            viewModelScope.launch {
+                val core = SoulbeetCoreProvider.getOrNull() ?: return@launch
+                val artist = withContext(Dispatchers.IO) {
+                    runCatching { core.getArtist(artistId) }.getOrNull()
+                }
+                if (artist != null) {
+                    openArtistDetail(artist)
+                } else {
+                    showNotice("Artist not found in library")
+                }
+            }
+        } else {
+            showNotice("Artist not found in library")
+        }
     }
 
     fun playQueue(tracks: List<FfiTrack>, startIndex: Int = 0, sourceLabel: String? = null) {
@@ -3983,6 +4099,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     else -> container
                                 }
                             }
+                            if (fullAlbumRemoved && state.selectedContainer?.id == preview.albumId) {
+                                clearSavedContainerNavState()
+                            }
                             state.copy(
                                 albumGuardSheetPreview = null,
                                 albumDeleteInFlight = false,
@@ -5594,6 +5713,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppStopped() {
+        persistCurrentNavState()
         serverSessionPushJob?.cancel()
         serverSessionPushJob = null
         appScope.launch {
@@ -5755,6 +5875,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // =========================================================================
 
     fun setLibraryCategory(category: LibraryCategory) {
+        navPrefs.edit().putString(KEY_NAV_LIBRARY_CATEGORY, category.name).apply()
         _uiState.update { it.copy(libraryCategory = category) }
         if (category == LibraryCategory.TRACKS &&
             _uiState.value.libraryTracks.isEmpty() &&
@@ -6252,12 +6373,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (containerDetailGeneration.get() != gen) return@launch
             val target = FfiPinTarget.Playlist(playlist.id)
             val isStaticUser = isOwnedStaticUserPlaylist(playlist, _uiState.value.config.username)
+            val kind = if (isStaticUser) ContainerKind.USER_PLAYLIST else ContainerKind.SMART_PLAYLIST
+            persistContainerNavState(playlist.id, kind)
             _uiState.update { state ->
                 if (containerDetailGeneration.get() != gen) return@update state
                 state.copy(
                     selectedContainer = ContainerDetailUi(
                         id = playlist.id,
-                        kind = if (isStaticUser) ContainerKind.USER_PLAYLIST else ContainerKind.SMART_PLAYLIST,
+                        kind = kind,
                         title = playlist.name,
                         subtitle = if (tracks.size == 1) "1 track" else "${tracks.size} tracks",
                         comment = playlist.comment,
@@ -6283,6 +6406,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (containerDetailGeneration.get() != gen) return@launch
             val target = FfiPinTarget.Album(album.id)
+            persistContainerNavState(album.id, ContainerKind.ALBUM)
             _uiState.update { state ->
                 if (containerDetailGeneration.get() != gen) return@update state
                 state.copy(
@@ -6318,6 +6442,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (containerDetailGeneration.get() != gen) return@launch
             val target = FfiPinTarget.Artist(artist.id)
+            persistContainerNavState(artist.id, ContainerKind.ARTIST)
             _uiState.update { state ->
                 if (containerDetailGeneration.get() != gen) return@update state
                 state.copy(
@@ -6343,7 +6468,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         albumGuardPreviewJob?.cancel()
         albumGuardPreviewJob = null
         albumGuardPreviewGen.incrementAndGet()
+        clearSavedContainerNavState()
         _uiState.update { it.copy(selectedContainer = null, isLoadingGuard = false) }
+    }
+
+    private fun persistCurrentNavState() {
+        val state = _uiState.value
+        val editor = navPrefs.edit()
+            .putString(KEY_NAV_TAB, state.selectedTab.name)
+            .putString(KEY_NAV_LIBRARY_CATEGORY, state.libraryCategory.name)
+        val container = state.selectedContainer
+        if (container != null) {
+            editor.putString(KEY_NAV_CONTAINER_ID, container.id)
+                .putString(KEY_NAV_CONTAINER_KIND, container.kind.name)
+        }
+        editor.apply()
+    }
+
+    private fun persistContainerNavState(id: String, kind: ContainerKind) {
+        navPrefs.edit()
+            .putString(KEY_NAV_CONTAINER_ID, id)
+            .putString(KEY_NAV_CONTAINER_KIND, kind.name)
+            .apply()
+    }
+
+    private fun clearSavedContainerNavState() {
+        navPrefs.edit()
+            .remove(KEY_NAV_CONTAINER_ID)
+            .remove(KEY_NAV_CONTAINER_KIND)
+            .apply()
+    }
+
+    private suspend fun restoreSavedContainerDetail(
+        core: CoreClient,
+        id: String,
+        kind: ContainerKind,
+    ) {
+        when (kind) {
+            ContainerKind.ALBUM -> {
+                val album = _uiState.value.albums.firstOrNull { it.id == id }
+                    ?: withContext(Dispatchers.IO) { runCatching { core.getAlbum(id) }.getOrNull() }
+                if (album != null) {
+                    openAlbumDetail(album)
+                } else {
+                    clearSavedContainerNavState()
+                }
+            }
+            ContainerKind.ARTIST -> {
+                val artist = _uiState.value.artists.firstOrNull { it.id == id }
+                    ?: withContext(Dispatchers.IO) { runCatching { core.getArtist(id) }.getOrNull() }
+                if (artist != null) {
+                    openArtistDetail(artist)
+                } else {
+                    clearSavedContainerNavState()
+                }
+            }
+            ContainerKind.USER_PLAYLIST,
+            ContainerKind.SMART_PLAYLIST -> {
+                val playlist = _uiState.value.playlists.firstOrNull { it.id == id }
+                    ?: withContext(Dispatchers.IO) {
+                        runCatching { core.listPlaylists() }.getOrDefault(emptyList()).firstOrNull { it.id == id }
+                    }
+                if (playlist != null) {
+                    openPlaylistDetail(playlist)
+                } else {
+                    clearSavedContainerNavState()
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -6510,6 +6702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             containerDetailJob?.cancel()
                             containerDetailJob = null
                             containerDetailGeneration.incrementAndGet()
+                            clearSavedContainerNavState()
                         }
                         _uiState.update { state ->
                             val nextContainer = if (state.selectedContainer?.id == playlistId) {
@@ -6635,12 +6828,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 for ((idx, removedTrack) in removedEntries) {
                                     restored.add(idx.coerceIn(0, restored.size), removedTrack)
                                 }
-                                state.copy(
-                                    selectedContainer = cur.copy(
-                                        tracks = restored,
-                                        subtitle = if (restored.size == 1) "1 track" else "${restored.size} tracks",
-                                    ),
-                                )
+                                cur.copy(
+                                    tracks = restored,
+                                    subtitle = if (restored.size == 1) "1 track" else "${restored.size} tracks",
+                                ).let { updated ->
+                                    state.copy(selectedContainer = updated)
+                                }
                             }
                         }
                         showNotice(err.localizedMessage ?: "Failed to remove track from playlist", isError = true)
@@ -7590,6 +7783,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 availableUpdate = null,
                 updateDownloading = false,
+                updateDownloadProgress = null,
+                updateDownloadStatus = null,
                 updateError = null,
             )
         }
@@ -7600,13 +7795,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.updateDownloading) return
         updateDownloadJob?.cancel()
         updateDownloadJob = viewModelScope.launch {
-            _uiState.update { it.copy(updateDownloading = true, updateError = null) }
+            _uiState.update {
+                it.copy(
+                    updateDownloading = true,
+                    updateDownloadProgress = null,
+                    updateDownloadStatus = "Starting download…",
+                    updateError = null,
+                )
+            }
             val apkFile = File(appContext.cacheDir, "updates/soulbeet-update.apk")
             try {
                 apiClient.downloadAndVerifyApk(
                     url = update.url,
                     expectedSha256 = update.sha256,
                     destFile = apkFile,
+                    onProgress = { downloadedBytes, totalBytes ->
+                        val downloadedMb = downloadedBytes / (1024.0 * 1024.0)
+                        val progress: Float?
+                        val status: String
+                        if (totalBytes > 0L) {
+                            val clamped = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            val percent = (clamped * 100f).roundToInt().coerceIn(0, 100)
+                            val totalMb = totalBytes / (1024.0 * 1024.0)
+                            progress = clamped
+                            status = String.format(
+                                Locale.US,
+                                "Downloading %.1f / %.1f MB (%d%%)",
+                                downloadedMb,
+                                totalMb,
+                                percent,
+                            )
+                        } else {
+                            progress = null
+                            status = String.format(Locale.US, "Downloading %.1f MB…", downloadedMb)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                updateDownloadProgress = progress,
+                                updateDownloadStatus = status,
+                            )
+                        }
+                    },
                 )
                 val apkUri = FileProvider.getUriForFile(
                     appContext,
@@ -7618,13 +7847,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
                 }
                 appContext.startActivity(intent)
-                _uiState.update { it.copy(updateDownloading = false) }
+                _uiState.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadProgress = null,
+                        updateDownloadStatus = null,
+                    )
+                }
             } catch (e: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadProgress = null,
+                        updateDownloadStatus = null,
+                    )
+                }
                 throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
                         updateDownloading = false,
+                        updateDownloadProgress = null,
+                        updateDownloadStatus = null,
                         updateError = e.localizedMessage ?: "Failed to download update",
                     )
                 }
@@ -7662,7 +7906,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val SERVER_SESSION_FETCH_COOLDOWN_MS = 8_000L
         private const val PLAYBACK_PREFS_NAME = "soulbeet_playback_prefs"
         private const val KEY_AUTO_CONTINUE_ENABLED = "auto_continue_enabled"
+        private const val NAV_PREFS_NAME = "soulbeet_nav_state_v1"
+        private const val KEY_NAV_TAB = "selected_tab"
+        private const val KEY_NAV_LIBRARY_CATEGORY = "library_category"
+        private const val KEY_NAV_CONTAINER_ID = "container_id"
+        private const val KEY_NAV_CONTAINER_KIND = "container_kind"
         private const val AUTO_CONTINUE_LIMIT = 12
+
+        private fun parseSavedTab(raw: String?): AppTab =
+            AppTab.entries.firstOrNull { it.name == raw } ?: AppTab.HOME
+
+        private fun parseSavedLibraryCategory(raw: String?): LibraryCategory =
+            LibraryCategory.entries.firstOrNull { it.name == raw } ?: LibraryCategory.PLAYLISTS
+
+        private fun parseSavedContainerKind(raw: String?): ContainerKind? =
+            ContainerKind.entries.firstOrNull { it.name == raw }
         internal const val STALE_ACQUIRE_SYNC_THRESHOLD_MS = 25_000L
         internal const val STALE_ACQUIRE_CLEAR_THRESHOLD_MS = 60_000L
         internal const val STALE_ACQUIRE_SYNC_COOLDOWN_MS = 10_000L

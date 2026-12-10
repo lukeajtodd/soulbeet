@@ -3,6 +3,8 @@
 //! - `/album/:id` (`AlbumDetailPage`)
 //! - `/artist/:id` (`ArtistDetailPage`)
 
+use std::collections::{HashMap, HashSet};
+
 use dioxus::prelude::*;
 use shared::download::DownloadQuery;
 use shared::metadata::{AlbumEdition, CatalogAlbumDetail};
@@ -12,17 +14,165 @@ use ui::{
     ArtFallbackKind, ConfirmModal, CoverImage, IconChevronLeft, IconCloudCheck,
     IconCopy, IconDisc3, IconDownload, IconListMusic, IconListPlus, IconLoader, IconMoreHorizontal,
     IconPencil, IconPlay, IconRadio, IconSearch, IconShare2, IconShuffle, IconTrash2, IconUser,
-    IconX, PlayerTrack, PlaylistArtwork, ShareModalTarget, TrackRow, TrackRowState,
+    IconX, PlayerTrack, PlaylistArtwork, SelectOption, ShareModalTarget, StudioSelect, TrackRow,
+    TrackRowState,
 };
 
 use crate::auth::use_auth;
 use crate::navidrome_web::{
-    fetch_album_detail, fetch_album_tracks, fetch_artist_detail, fetch_playlist_detail,
-    SubsonicAlbumSummary, SubsonicArtistSummary, SubsonicPlaylistSummary,
+    fetch_album_detail_with_links, fetch_album_tracks, fetch_artist_detail,
+    fetch_playlist_detail_with_links, SubsonicAlbumSummary, SubsonicArtistSummary,
+    SubsonicPlaylistSummary, SubsonicTrackLinks,
 };
 use crate::views::search::AlbumEditionsPickerModal;
 use crate::web_player::use_studio;
 use crate::Route;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DetailTrackSort {
+    #[default]
+    Default,
+    TitleAz,
+    ArtistAz,
+    Duration,
+}
+
+impl DetailTrackSort {
+    const ALL: [Self; 4] = [
+        Self::Default,
+        Self::TitleAz,
+        Self::ArtistAz,
+        Self::Duration,
+    ];
+
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::TitleAz => "title",
+            Self::ArtistAz => "artist",
+            Self::Duration => "duration",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "title" => Self::TitleAz,
+            "artist" => Self::ArtistAz,
+            "duration" => Self::Duration,
+            _ => Self::Default,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::TitleAz => "Title A–Z",
+            Self::ArtistAz => "Artist A–Z",
+            Self::Duration => "Duration",
+        }
+    }
+
+    fn select_options() -> Vec<SelectOption> {
+        Self::ALL
+            .iter()
+            .map(|sort| SelectOption::new(sort.as_key(), sort.label()))
+            .collect()
+    }
+}
+
+fn sort_detail_tracks(tracks: &[PlayerTrack], sort: DetailTrackSort) -> Vec<PlayerTrack> {
+    let mut out = tracks.to_vec();
+    match sort {
+        DetailTrackSort::Default => {}
+        DetailTrackSort::TitleAz => out.sort_by(|a, b| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+                .then_with(|| a.artist.to_ascii_lowercase().cmp(&b.artist.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        DetailTrackSort::ArtistAz => out.sort_by(|a, b| {
+            a.artist
+                .to_ascii_lowercase()
+                .cmp(&b.artist.to_ascii_lowercase())
+                .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        DetailTrackSort::Duration => out.sort_by(|a, b| {
+            a.duration_secs
+                .unwrap_or(u32::MAX)
+                .cmp(&b.duration_secs.unwrap_or(u32::MAX))
+                .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+    }
+    out
+}
+
+#[cfg(target_arch = "wasm32")]
+fn shuffle_tracks(tracks: &mut [PlayerTrack]) {
+    let len = tracks.len();
+    for i in (1..len).rev() {
+        let j = (js_sys::Math::random() * ((i + 1) as f64)).floor() as usize;
+        tracks.swap(i, j.min(i));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shuffle_tracks(tracks: &mut [PlayerTrack]) {
+    let len = tracks.len();
+    if len <= 1 {
+        return;
+    }
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        ^ (len as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
+    for i in (1..len).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        tracks.swap(i, j);
+    }
+}
+
+#[component]
+fn DetailTrackSortBar(
+    title: &'static str,
+    count: usize,
+    sort: DetailTrackSort,
+    on_change: EventHandler<DetailTrackSort>,
+) -> Element {
+    rsx! {
+        div { class: "flex flex-wrap items-center justify-between gap-3",
+            div { class: "flex items-center gap-2",
+                h2 { class: "text-[17px] font-semibold text-beet-text-primary",
+                    "{title}"
+                }
+                span { class: "tabular-nums-mono text-[11px] text-beet-text-tertiary",
+                    "{count}"
+                }
+            }
+            div { class: "flex items-center gap-2",
+                span { class: "tabular-nums-mono text-[11px] uppercase tracking-wider text-beet-text-tertiary",
+                    "Sort"
+                }
+                StudioSelect {
+                    value: sort.as_key().to_string(),
+                    options: DetailTrackSort::select_options(),
+                    aria_label: format!("Sort {title}"),
+                    class: "w-40 sm:w-44 shrink-0".to_string(),
+                    on_change: move |val: String| on_change.call(DetailTrackSort::from_key(&val)),
+                }
+            }
+        }
+    }
+}
 
 #[component]
 fn OfflineSaveButton(
@@ -144,6 +294,8 @@ pub fn PlaylistDetailPage(id: String) -> Element {
 
     let mut summary = use_signal(|| None::<SubsonicPlaylistSummary>);
     let mut tracks = use_signal(Vec::<PlayerTrack>::new);
+    let mut track_links = use_signal(HashMap::<String, SubsonicTrackLinks>::new);
+    let mut sort_mode = use_signal(|| DetailTrackSort::Default);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut menu_open = use_signal(|| false);
@@ -161,6 +313,8 @@ pub fn PlaylistDetailPage(id: String) -> Element {
             last_loaded_id.set(pid.clone());
             summary.set(None);
             tracks.set(Vec::new());
+            track_links.set(HashMap::new());
+            sort_mode.set(DetailTrackSort::Default);
             error.set(None);
             menu_open.set(false);
             confirm_delete_open.set(false);
@@ -176,6 +330,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
             req_id.set(next_req);
             summary.set(None);
             tracks.set(Vec::new());
+            track_links.set(HashMap::new());
             error.set(Some(
                 "Connect Navidrome in Settings to view playlists.".to_string(),
             ));
@@ -187,8 +342,8 @@ pub fn PlaylistDetailPage(id: String) -> Element {
         loading.set(true);
         error.set(None);
         spawn(async move {
-            match fetch_playlist_detail(&info, &pid).await {
-                Ok(Some((mut pl, list))) => {
+            match fetch_playlist_detail_with_links(&info, &pid).await {
+                Ok(Some((mut pl, list, links))) => {
                     if *req_id.peek() == next_req {
                         let mixes = studio.contextual_mixes.peek().clone();
                         pl.category = ui::classify_playlist_category(
@@ -200,6 +355,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                         studio.sync_playlist_count(&pid, list.len() as u32);
                         summary.set(Some(pl));
                         tracks.set(list);
+                        track_links.set(links);
                         loading.set(false);
                     }
                 }
@@ -275,7 +431,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
     let in_jam = studio.jam_room.read().is_some();
     let deleted_songs = studio.deleted_song_ids.read().clone();
 
-    let display_tracks: Vec<PlayerTrack> = tracks
+    let raw_display_tracks: Vec<PlayerTrack> = tracks
         .read()
         .iter()
         .filter(|t| !deleted_songs.iter().any(|d| d == &t.id))
@@ -285,6 +441,9 @@ pub fn PlaylistDetailPage(id: String) -> Element {
             t
         })
         .collect();
+    let current_sort = sort_mode();
+    let display_tracks = sort_detail_tracks(&raw_display_tracks, current_sort);
+    let links_snapshot = track_links.read().clone();
 
     rsx! {
         div { class: "space-y-6",
@@ -389,7 +548,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                     }
                                 }
 
-                                // Action Row: Play, Shuffle, `...` menu
+                                // Action Row: Play All, Shuffle All, Save Offline, Start Radio, `...` menu
                                 div { class: "flex flex-wrap items-center gap-2.5 pt-1",
                                     button {
                                         r#type: "button",
@@ -401,7 +560,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                             }
                                         },
                                         IconPlay { size: 15, filled: true, class: "ml-0.5".to_string() }
-                                        span { "Play" }
+                                        span { "Play All" }
                                     }
 
                                     button {
@@ -410,14 +569,16 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                         class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_shuffle.is_empty() {
+                                                let mut shuffled = tracks_for_shuffle.clone();
+                                                shuffle_tracks(&mut shuffled);
                                                 if !player.snapshot().shuffle {
                                                     player.toggle_shuffle();
                                                 }
-                                                player.play_queue(tracks_for_shuffle.clone(), 0);
+                                                player.play_queue(shuffled, 0);
                                             }
                                         },
                                         IconShuffle { size: 14 }
-                                        span { "Shuffle" }
+                                        span { "Shuffle All" }
                                     }
 
                                     OfflineSaveButton {
@@ -562,170 +723,201 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                 "This playlist has no tracks yet. Use the ... menu on any track to add songs here."
                             }
                         } else {
-                            div { class: "space-y-1", role: "list", aria_label: "Playlist tracks",
-                                for (idx, track) in display_tracks.iter().enumerate() {
-                                    {
-                                        let all = display_tracks.clone();
-                                        let total_len = display_tracks.len();
-                                        let t_next = track.clone();
-                                        let t_queue = track.clone();
-                                        let t_pl = track.clone();
-                                        let t_star = track.clone();
-                                        let t_rate = track.clone();
-                                        let t_share = track.clone();
-                                        let t_inspect = track.clone();
-                                        let t_drop = track.clone();
-                                        let t_jam = track.clone();
-                                        let on_drop_library = (!offline_only).then(|| {
-                                            EventHandler::new(move |()| {
-                                                studio.drop_track(auth, player, t_drop.clone());
-                                            })
-                                        });
-                                        let pid_up = pl.id.clone();
-                                        let pid_down = pl.id.clone();
-                                        let pid_rm = pl.id.clone();
-                                        let rm_song_id = track.id.clone();
-                                        let rm_title = track.title.clone();
+                            div { class: "space-y-3",
+                                DetailTrackSortBar {
+                                    title: "Tracks",
+                                    count: display_tracks.len(),
+                                    sort: current_sort,
+                                    on_change: move |next| sort_mode.set(next),
+                                }
+                                div { class: "space-y-1", role: "list", aria_label: "Playlist tracks",
+                                    for (idx, track) in display_tracks.iter().enumerate() {
+                                        {
+                                            let all = display_tracks.clone();
+                                            let total_len = display_tracks.len();
+                                            let t_next = track.clone();
+                                            let t_queue = track.clone();
+                                            let t_pl = track.clone();
+                                            let t_star = track.clone();
+                                            let t_rate = track.clone();
+                                            let t_share = track.clone();
+                                            let t_inspect = track.clone();
+                                            let t_drop = track.clone();
+                                            let t_jam = track.clone();
+                                            let links = links_snapshot.get(&track.id).cloned().unwrap_or_default();
+                                            let link_artist_id = links.artist_id;
+                                            let link_album_id = links.album_id;
+                                            let on_drop_library = (!offline_only).then(|| {
+                                                EventHandler::new(move |()| {
+                                                    studio.drop_track(auth, player, t_drop.clone());
+                                                })
+                                            });
+                                            let pid_up = pl.id.clone();
+                                            let pid_down = pl.id.clone();
+                                            let pid_rm = pl.id.clone();
+                                            let rm_song_id = track.id.clone();
+                                            let rm_title = track.title.clone();
 
-                                        let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
-                                        let row_state = if offline_only && !is_cached {
-                                            TrackRowState::OfflineUnavailable
-                                        } else {
-                                            TrackRowState::Owned {
-                                                is_offline_cached: is_cached,
-                                                starred: track.starred,
-                                                rating: track.rating,
-                                            }
-                                        };
+                                            let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                            let row_state = if offline_only && !is_cached {
+                                                TrackRowState::OfflineUnavailable
+                                            } else {
+                                                TrackRowState::Owned {
+                                                    is_offline_cached: is_cached,
+                                                    starred: track.starred,
+                                                    rating: track.rating,
+                                                }
+                                            };
 
-                                        let on_move_up = (is_static_editable && idx > 0).then(|| {
-                                            EventHandler::new(move |()| {
-                                                if *busy_mutation.peek() {
-                                                    return;
-                                                }
-                                                let mut next_list = tracks.peek().clone();
-                                                if idx > 0 && idx < next_list.len() {
-                                                    busy_mutation.set(true);
-                                                    next_list.swap(idx, idx - 1);
-                                                    let ids: Vec<String> = next_list.iter().map(|t| t.id.clone()).collect();
-                                                    tracks.set(next_list);
-                                                    let pid = pid_up.clone();
-                                                    spawn(async move {
-                                                        if let Err(err) = auth.call(api::set_playlist_tracks(pid.clone(), ids)).await {
-                                                            studio.show_toast(format!("Reorder failed: {}", friendly_error(&err)));
-                                                            if *target_id.peek() == pid {
-                                                                reload_tick += 1;
-                                                            }
-                                                        }
-                                                        if *target_id.peek() == pid {
-                                                            busy_mutation.set(false);
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                        });
-
-                                        let on_move_down = (is_static_editable && idx + 1 < total_len).then(|| {
-                                            EventHandler::new(move |()| {
-                                                if *busy_mutation.peek() {
-                                                    return;
-                                                }
-                                                let mut next_list = tracks.peek().clone();
-                                                if idx + 1 < next_list.len() {
-                                                    busy_mutation.set(true);
-                                                    next_list.swap(idx, idx + 1);
-                                                    let ids: Vec<String> = next_list.iter().map(|t| t.id.clone()).collect();
-                                                    tracks.set(next_list);
-                                                    let pid = pid_down.clone();
-                                                    spawn(async move {
-                                                        if let Err(err) = auth.call(api::set_playlist_tracks(pid.clone(), ids)).await {
-                                                            studio.show_toast(format!("Reorder failed: {}", friendly_error(&err)));
-                                                            if *target_id.peek() == pid {
-                                                                reload_tick += 1;
-                                                            }
-                                                        }
-                                                        if *target_id.peek() == pid {
-                                                            busy_mutation.set(false);
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                        });
-
-                                        let on_remove_from_playlist = is_static_editable.then(|| {
-                                            EventHandler::new(move |()| {
-                                                if *busy_mutation.peek() {
-                                                    return;
-                                                }
-                                                let sid = rm_song_id.clone();
-                                                let title = rm_title.clone();
-                                                let pid = pid_rm.clone();
-                                                let mut next_list = tracks.peek().clone();
-                                                if idx < next_list.len() && next_list[idx].id == sid {
-                                                    busy_mutation.set(true);
-                                                    next_list.remove(idx);
-                                                    let remaining_count = next_list.len() as u32;
-                                                    tracks.set(next_list);
-                                                    spawn(async move {
-                                                        match auth.call(api::remove_playlist_tracks(pid.clone(), vec![sid])).await {
-                                                            Ok(updated) => {
-                                                                studio.sync_playlist_count(&pid, updated.song_count.min(remaining_count));
-                                                                studio.refresh_playlists();
-                                                                studio.show_toast(format!("Removed \"{title}\" from playlist"));
-                                                            }
-                                                            Err(err) => {
-                                                                studio.show_toast(format!("Remove failed: {}", friendly_error(&err)));
+                                            let can_reorder = is_static_editable && current_sort == DetailTrackSort::Default;
+                                            let on_move_up = (can_reorder && idx > 0).then(|| {
+                                                EventHandler::new(move |()| {
+                                                    if *busy_mutation.peek() {
+                                                        return;
+                                                    }
+                                                    let mut next_list = tracks.peek().clone();
+                                                    if idx > 0 && idx < next_list.len() {
+                                                        busy_mutation.set(true);
+                                                        next_list.swap(idx, idx - 1);
+                                                        let ids: Vec<String> = next_list.iter().map(|t| t.id.clone()).collect();
+                                                        tracks.set(next_list);
+                                                        let pid = pid_up.clone();
+                                                        spawn(async move {
+                                                            if let Err(err) = auth.call(api::set_playlist_tracks(pid.clone(), ids)).await {
+                                                                studio.show_toast(format!("Reorder failed: {}", friendly_error(&err)));
                                                                 if *target_id.peek() == pid {
                                                                     reload_tick += 1;
                                                                 }
                                                             }
-                                                        }
-                                                        if *target_id.peek() == pid {
-                                                            busy_mutation.set(false);
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                        });
+                                                            if *target_id.peek() == pid {
+                                                                busy_mutation.set(false);
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                            });
 
-                                        rsx! {
-                                            TrackRow {
-                                                key: "pl-det-{idx}-{track.id}",
-                                                track_number: Some((idx + 1) as u32),
-                                                title: track.title.clone(),
-                                                artist: track.artist.clone(),
-                                                album: track.album.clone(),
-                                                cover_art_url: track.cover_art_url.clone(),
-                                                duration_secs: track.duration_secs,
-                                                codec_badge: track.codec_badge.clone(),
-                                                is_playing: player.is_track_playing(&track.id),
-                                                state: row_state,
-                                                on_play: move |_| player.play_queue(all.clone(), idx),
-                                                on_play_next: move |_| {
-                                                    player.enqueue_next(t_next.clone());
-                                                    studio.show_toast(format!("Playing \"{}\" next", t_next.title));
-                                                },
-                                                on_add_to_queue: move |_| {
-                                                    player.enqueue_last(t_queue.clone());
-                                                    studio.show_toast(format!("Added \"{}\" to queue", t_queue.title));
-                                                },
-                                                on_add_to_playlist: move |_| {
-                                                    studio.open_add_to_playlist(
-                                                        t_pl.title.clone(),
-                                                        vec![t_pl.id.clone()],
-                                                    );
-                                                },
-                                                on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
-                                                on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
-                                                on_album_click: move |album| studio.navigate_to_album(nav, album),
-                                                on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
-                                                on_rate: move |r| studio.rate_track(auth, player, t_rate.clone(), r),
-                                                on_share: move |_| studio.open_share_track(&t_share),
-                                                on_inspect: move |_| studio.inspect_track(auth, t_inspect.clone()),
-                                                on_drop: on_drop_library,
-                                                on_move_up,
-                                                on_move_down,
-                                                on_remove_from_playlist,
+                                            let on_move_down = (can_reorder && idx + 1 < total_len).then(|| {
+                                                EventHandler::new(move |()| {
+                                                    if *busy_mutation.peek() {
+                                                        return;
+                                                    }
+                                                    let mut next_list = tracks.peek().clone();
+                                                    if idx + 1 < next_list.len() {
+                                                        busy_mutation.set(true);
+                                                        next_list.swap(idx, idx + 1);
+                                                        let ids: Vec<String> = next_list.iter().map(|t| t.id.clone()).collect();
+                                                        tracks.set(next_list);
+                                                        let pid = pid_down.clone();
+                                                        spawn(async move {
+                                                            if let Err(err) = auth.call(api::set_playlist_tracks(pid.clone(), ids)).await {
+                                                                studio.show_toast(format!("Reorder failed: {}", friendly_error(&err)));
+                                                                if *target_id.peek() == pid {
+                                                                    reload_tick += 1;
+                                                                }
+                                                            }
+                                                            if *target_id.peek() == pid {
+                                                                busy_mutation.set(false);
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                            });
+
+                                            let on_remove_from_playlist = is_static_editable.then(|| {
+                                                EventHandler::new(move |()| {
+                                                    if *busy_mutation.peek() {
+                                                        return;
+                                                    }
+                                                    let sid = rm_song_id.clone();
+                                                    let title = rm_title.clone();
+                                                    let pid = pid_rm.clone();
+                                                    let mut next_list = tracks.peek().clone();
+                                                    let remove_pos = if current_sort == DetailTrackSort::Default
+                                                        && next_list.get(idx).is_some_and(|t| t.id == sid)
+                                                    {
+                                                        Some(idx)
+                                                    } else {
+                                                        next_list.iter().position(|t| t.id == sid)
+                                                    };
+                                                    if let Some(pos) = remove_pos {
+                                                        busy_mutation.set(true);
+                                                        next_list.remove(pos);
+                                                        let remaining_count = next_list.len() as u32;
+                                                        tracks.set(next_list);
+                                                        spawn(async move {
+                                                            match auth.call(api::remove_playlist_tracks(pid.clone(), vec![sid])).await {
+                                                                Ok(updated) => {
+                                                                    studio.sync_playlist_count(&pid, updated.song_count.min(remaining_count));
+                                                                    studio.refresh_playlists();
+                                                                    studio.show_toast(format!("Removed \"{title}\" from playlist"));
+                                                                }
+                                                                Err(err) => {
+                                                                    studio.show_toast(format!("Remove failed: {}", friendly_error(&err)));
+                                                                    if *target_id.peek() == pid {
+                                                                        reload_tick += 1;
+                                                                    }
+                                                                }
+                                                            }
+                                                            if *target_id.peek() == pid {
+                                                                busy_mutation.set(false);
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                            });
+
+                                            rsx! {
+                                                TrackRow {
+                                                    key: "pl-det-{idx}-{track.id}",
+                                                    track_number: Some((idx + 1) as u32),
+                                                    title: track.title.clone(),
+                                                    artist: track.artist.clone(),
+                                                    album: track.album.clone(),
+                                                    cover_art_url: track.cover_art_url.clone(),
+                                                    duration_secs: track.duration_secs,
+                                                    codec_badge: track.codec_badge.clone(),
+                                                    is_playing: player.is_track_playing(&track.id),
+                                                    state: row_state,
+                                                    on_play: move |_| player.play_queue(all.clone(), idx),
+                                                    on_play_next: move |_| {
+                                                        player.enqueue_next(t_next.clone());
+                                                        studio.show_toast(format!("Playing \"{}\" next", t_next.title));
+                                                    },
+                                                    on_add_to_queue: move |_| {
+                                                        player.enqueue_last(t_queue.clone());
+                                                        studio.show_toast(format!("Added \"{}\" to queue", t_queue.title));
+                                                    },
+                                                    on_add_to_playlist: move |_| {
+                                                        studio.open_add_to_playlist(
+                                                            t_pl.title.clone(),
+                                                            vec![t_pl.id.clone()],
+                                                        );
+                                                    },
+                                                    on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
+                                                    on_artist_click: move |artist| {
+                                                        if let Some(ref aid) = link_artist_id {
+                                                            nav.push(Route::ArtistDetailPage { id: aid.clone() });
+                                                        } else {
+                                                            studio.navigate_to_artist(nav, artist);
+                                                        }
+                                                    },
+                                                    on_album_click: move |album| {
+                                                        if let Some(ref aid) = link_album_id {
+                                                            nav.push(Route::AlbumDetailPage { id: aid.clone() });
+                                                        } else {
+                                                            studio.navigate_to_album(nav, album);
+                                                        }
+                                                    },
+                                                    on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
+                                                    on_rate: move |r| studio.rate_track(auth, player, t_rate.clone(), r),
+                                                    on_share: move |_| studio.open_share_track(&t_share),
+                                                    on_inspect: move |_| studio.inspect_track(auth, t_inspect.clone()),
+                                                    on_drop: on_drop_library,
+                                                    on_move_up,
+                                                    on_move_down,
+                                                    on_remove_from_playlist,
+                                                }
                                             }
                                         }
                                     }
@@ -764,6 +956,8 @@ pub fn AlbumDetailPage(id: String) -> Element {
 
     let mut album = use_signal(|| None::<SubsonicAlbumSummary>);
     let mut tracks = use_signal(Vec::<PlayerTrack>::new);
+    let mut track_links = use_signal(HashMap::<String, SubsonicTrackLinks>::new);
+    let mut sort_mode = use_signal(|| DetailTrackSort::Default);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut art_failed = use_signal(|| false);
@@ -789,6 +983,8 @@ pub fn AlbumDetailPage(id: String) -> Element {
         let aid = target_id();
         album.set(None);
         tracks.set(Vec::new());
+        track_links.set(HashMap::new());
+        sort_mode.set(DetailTrackSort::Default);
         error.set(None);
         art_failed.set(false);
         album_menu_open.set(false);
@@ -861,11 +1057,12 @@ pub fn AlbumDetailPage(id: String) -> Element {
         req_id.set(next_req);
         loading.set(true);
         spawn(async move {
-            match fetch_album_detail(&info, &aid).await {
-                Ok(Some((alb, list))) => {
+            match fetch_album_detail_with_links(&info, &aid).await {
+                Ok(Some((alb, list, links))) => {
                     if *req_id.peek() == next_req {
                         album.set(Some(alb));
                         tracks.set(list);
+                        track_links.set(links);
                         loading.set(false);
                     }
                 }
@@ -932,7 +1129,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
     let offline_only = player.offline_only();
     let in_jam = studio.jam_room.read().is_some();
     let deleted_songs = studio.deleted_song_ids.read().clone();
-    let display_tracks: Vec<PlayerTrack> = tracks
+    let raw_display_tracks: Vec<PlayerTrack> = tracks
         .read()
         .iter()
         .filter(|t| !deleted_songs.iter().any(|d| d == &t.id))
@@ -942,6 +1139,9 @@ pub fn AlbumDetailPage(id: String) -> Element {
             t
         })
         .collect();
+    let current_sort = sort_mode();
+    let display_tracks = sort_detail_tracks(&raw_display_tracks, current_sort);
+    let links_snapshot = track_links.read().clone();
 
     rsx! {
         div { class: "space-y-6",
@@ -1037,7 +1237,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                             }
                                         },
                                         IconPlay { size: 15, filled: true, class: "ml-0.5".to_string() }
-                                        span { "Play" }
+                                        span { "Play All" }
                                     }
                                     button {
                                         r#type: "button",
@@ -1045,14 +1245,16 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                         class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_shuffle.is_empty() {
+                                                let mut shuffled = tracks_for_shuffle.clone();
+                                                shuffle_tracks(&mut shuffled);
                                                 if !player.snapshot().shuffle {
                                                     player.toggle_shuffle();
                                                 }
-                                                player.play_queue(tracks_for_shuffle.clone(), 0);
+                                                player.play_queue(shuffled, 0);
                                             }
                                         },
                                         IconShuffle { size: 14 }
-                                        span { "Shuffle" }
+                                        span { "Shuffle All" }
                                     }
                                     OfflineSaveButton {
                                         tracks: display_tracks.clone(),
@@ -1407,65 +1609,87 @@ pub fn AlbumDetailPage(id: String) -> Element {
                             }
                         }
 
-                        div { class: "space-y-1", role: "list", aria_label: "Album tracks",
-                            for (idx, track) in display_tracks.iter().enumerate() {
-                                {
-                                    let all = display_tracks.clone();
-                                    let t_next = track.clone();
-                                    let t_queue = track.clone();
-                                    let t_pl = track.clone();
-                                    let t_star = track.clone();
-                                    let t_rate = track.clone();
-                                    let t_share = track.clone();
-                                    let t_inspect = track.clone();
-                                    let t_drop = track.clone();
-                                    let t_jam = track.clone();
-                                    let on_drop_library = (!offline_only).then(|| {
-                                        EventHandler::new(move |()| {
-                                            studio.drop_track(auth, player, t_drop.clone());
-                                        })
-                                    });
-                                    let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
-                                    let row_state = if offline_only && !is_cached {
-                                        TrackRowState::OfflineUnavailable
-                                    } else {
-                                        TrackRowState::Owned {
-                                            is_offline_cached: is_cached,
-                                            starred: track.starred,
-                                            rating: track.rating,
-                                        }
-                                    };
-                                    rsx! {
-                                        TrackRow {
-                                            key: "alb-det-{idx}-{track.id}",
-                                            track_number: Some((idx + 1) as u32),
-                                            title: track.title.clone(),
-                                            artist: track.artist.clone(),
-                                            album: track.album.clone(),
-                                            cover_art_url: track.cover_art_url.clone(),
-                                            duration_secs: track.duration_secs,
-                                            codec_badge: track.codec_badge.clone(),
-                                            is_playing: player.is_track_playing(&track.id),
-                                            state: row_state,
-                                            on_play: move |_| player.play_queue(all.clone(), idx),
-                                            on_play_next: move |_| {
-                                                player.enqueue_next(t_next.clone());
-                                                studio.show_toast(format!("Playing \"{}\" next", t_next.title));
-                                            },
-                                            on_add_to_queue: move |_| {
-                                                player.enqueue_last(t_queue.clone());
-                                                studio.show_toast(format!("Added \"{}\" to queue", t_queue.title));
-                                            },
-                                            on_add_to_playlist: move |_| {
-                                                studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
-                                            },
-                                            on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
-                                            on_artist_click: move |artist| studio.navigate_to_artist(nav, artist),
-                                            on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
-                                            on_rate: move |r| studio.rate_track(auth, player, t_rate.clone(), r),
-                                            on_share: move |_| studio.open_share_track(&t_share),
-                                            on_inspect: move |_| studio.inspect_track(auth, t_inspect.clone()),
-                                            on_drop: on_drop_library,
+                        if !display_tracks.is_empty() {
+                            div { class: "space-y-3",
+                                DetailTrackSortBar {
+                                    title: "Tracks",
+                                    count: display_tracks.len(),
+                                    sort: current_sort,
+                                    on_change: move |next| sort_mode.set(next),
+                                }
+                                div { class: "space-y-1", role: "list", aria_label: "Album tracks",
+                                    for (idx, track) in display_tracks.iter().enumerate() {
+                                        {
+                                            let all = display_tracks.clone();
+                                            let t_next = track.clone();
+                                            let t_queue = track.clone();
+                                            let t_pl = track.clone();
+                                            let t_star = track.clone();
+                                            let t_rate = track.clone();
+                                            let t_share = track.clone();
+                                            let t_inspect = track.clone();
+                                            let t_drop = track.clone();
+                                            let t_jam = track.clone();
+                                            let links = links_snapshot.get(&track.id).cloned().unwrap_or_default();
+                                            let link_artist_id = links.artist_id;
+                                            let link_album_id = links.album_id.unwrap_or_else(|| alb.id.clone());
+                                            let on_drop_library = (!offline_only).then(|| {
+                                                EventHandler::new(move |()| {
+                                                    studio.drop_track(auth, player, t_drop.clone());
+                                                })
+                                            });
+                                            let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                            let row_state = if offline_only && !is_cached {
+                                                TrackRowState::OfflineUnavailable
+                                            } else {
+                                                TrackRowState::Owned {
+                                                    is_offline_cached: is_cached,
+                                                    starred: track.starred,
+                                                    rating: track.rating,
+                                                }
+                                            };
+                                            rsx! {
+                                                TrackRow {
+                                                    key: "alb-det-{idx}-{track.id}",
+                                                    track_number: Some((idx + 1) as u32),
+                                                    title: track.title.clone(),
+                                                    artist: track.artist.clone(),
+                                                    album: track.album.clone(),
+                                                    cover_art_url: track.cover_art_url.clone(),
+                                                    duration_secs: track.duration_secs,
+                                                    codec_badge: track.codec_badge.clone(),
+                                                    is_playing: player.is_track_playing(&track.id),
+                                                    state: row_state,
+                                                    on_play: move |_| player.play_queue(all.clone(), idx),
+                                                    on_play_next: move |_| {
+                                                        player.enqueue_next(t_next.clone());
+                                                        studio.show_toast(format!("Playing \"{}\" next", t_next.title));
+                                                    },
+                                                    on_add_to_queue: move |_| {
+                                                        player.enqueue_last(t_queue.clone());
+                                                        studio.show_toast(format!("Added \"{}\" to queue", t_queue.title));
+                                                    },
+                                                    on_add_to_playlist: move |_| {
+                                                        studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
+                                                    },
+                                                    on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
+                                                    on_artist_click: move |artist| {
+                                                        if let Some(ref aid) = link_artist_id {
+                                                            nav.push(Route::ArtistDetailPage { id: aid.clone() });
+                                                        } else {
+                                                            studio.navigate_to_artist(nav, artist);
+                                                        }
+                                                    },
+                                                    on_album_click: move |_| {
+                                                        nav.push(Route::AlbumDetailPage { id: link_album_id.clone() });
+                                                    },
+                                                    on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
+                                                    on_rate: move |r| studio.rate_track(auth, player, t_rate.clone(), r),
+                                                    on_share: move |_| studio.open_share_track(&t_share),
+                                                    on_inspect: move |_| studio.inspect_track(auth, t_inspect.clone()),
+                                                    on_drop: on_drop_library,
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1493,6 +1717,10 @@ pub fn ArtistDetailPage(id: String) -> Element {
 
     let mut artist = use_signal(|| None::<SubsonicArtistSummary>);
     let mut albums = use_signal(Vec::<SubsonicAlbumSummary>::new);
+    let mut tracks = use_signal(Vec::<PlayerTrack>::new);
+    let mut track_links = use_signal(HashMap::<String, SubsonicTrackLinks>::new);
+    let mut tracks_loading = use_signal(|| false);
+    let mut sort_mode = use_signal(|| DetailTrackSort::Default);
     let mut loading = use_signal(|| true);
     let mut art_failed = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -1503,6 +1731,10 @@ pub fn ArtistDetailPage(id: String) -> Element {
         let artist_id = target_id();
         artist.set(None);
         albums.set(Vec::new());
+        tracks.set(Vec::new());
+        track_links.set(HashMap::new());
+        tracks_loading.set(false);
+        sort_mode.set(DetailTrackSort::Default);
         error.set(None);
         art_failed.set(false);
         let boot = studio.bootstrap.read().clone();
@@ -1525,11 +1757,54 @@ pub fn ArtistDetailPage(id: String) -> Element {
         spawn(async move {
             match fetch_artist_detail(&info, &artist_id).await {
                 Ok(Some((art, list))) => {
-                    if *req_id.peek() == next_req {
-                        artist.set(Some(art));
-                        albums.set(list);
-                        loading.set(false);
+                    if *req_id.peek() != next_req {
+                        return;
                     }
+                    let fallback_artist_id = art.id.clone();
+                    let album_ids: Vec<String> = list.iter().map(|a| a.id.clone()).collect();
+                    artist.set(Some(art));
+                    albums.set(list);
+                    loading.set(false);
+                    if album_ids.is_empty() {
+                        tracks_loading.set(false);
+                        return;
+                    }
+                    tracks_loading.set(true);
+                    let album_results = futures::future::join_all(
+                        album_ids
+                            .iter()
+                            .map(|aid| fetch_album_detail_with_links(&info, aid)),
+                    )
+                    .await;
+                    if *req_id.peek() != next_req {
+                        return;
+                    }
+                    let mut collected = Vec::new();
+                    let mut seen_ids = HashSet::new();
+                    let mut links_map = HashMap::new();
+                    for (alb_id, res) in album_ids.into_iter().zip(album_results) {
+                        if let Ok(Some((_, alb_tracks, alb_links))) = res {
+                            for trk in alb_tracks {
+                                if seen_ids.insert(trk.id.clone()) {
+                                    let mut links = alb_links
+                                        .get(&trk.id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if links.album_id.is_none() {
+                                        links.album_id = Some(alb_id.clone());
+                                    }
+                                    if links.artist_id.is_none() {
+                                        links.artist_id = Some(fallback_artist_id.clone());
+                                    }
+                                    links_map.insert(trk.id.clone(), links);
+                                    collected.push(trk);
+                                }
+                            }
+                        }
+                    }
+                    tracks.set(collected);
+                    track_links.set(links_map);
+                    tracks_loading.set(false);
                 }
                 Ok(None) => {
                     if *req_id.peek() == next_req {
@@ -1588,13 +1863,30 @@ pub fn ArtistDetailPage(id: String) -> Element {
                     let art_name_radio = art.name.clone();
                     let art_name_search = art.name.clone();
                     let offline_only = player.offline_only();
+                    let in_jam = studio.jam_room.read().is_some();
                     let deleted_albums = studio.deleted_album_ids.read().clone();
+                    let deleted_songs = studio.deleted_song_ids.read().clone();
                     let alb_list: Vec<SubsonicAlbumSummary> = albums
                         .read()
                         .iter()
                         .filter(|a| !deleted_albums.iter().any(|d| d == &a.id))
                         .cloned()
                         .collect();
+                    let raw_display_tracks: Vec<PlayerTrack> = tracks
+                        .read()
+                        .iter()
+                        .filter(|t| !deleted_songs.iter().any(|d| d == &t.id))
+                        .cloned()
+                        .map(|mut t| {
+                            studio.apply_curation_overrides(&mut t);
+                            t
+                        })
+                        .collect();
+                    let current_sort = sort_mode();
+                    let display_tracks = sort_detail_tracks(&raw_display_tracks, current_sort);
+                    let links_snapshot = track_links.read().clone();
+                    let tracks_for_play = display_tracks.clone();
+                    let tracks_for_shuffle = display_tracks.clone();
 
                     rsx! {
                         section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center gap-5",
@@ -1629,9 +1921,38 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                 div { class: "flex flex-wrap items-center gap-2.5 pt-1",
                                     button {
                                         r#type: "button",
+                                        disabled: display_tracks.is_empty(),
+                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
+                                        onclick: move |_| {
+                                            if !tracks_for_play.is_empty() {
+                                                player.play_queue(tracks_for_play.clone(), 0);
+                                            }
+                                        },
+                                        IconPlay { size: 15, filled: true, class: "ml-0.5".to_string() }
+                                        span { "Play All" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: display_tracks.is_empty(),
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                        onclick: move |_| {
+                                            if !tracks_for_shuffle.is_empty() {
+                                                let mut shuffled = tracks_for_shuffle.clone();
+                                                shuffle_tracks(&mut shuffled);
+                                                if !player.snapshot().shuffle {
+                                                    player.toggle_shuffle();
+                                                }
+                                                player.play_queue(shuffled, 0);
+                                            }
+                                        },
+                                        IconShuffle { size: 14 }
+                                        span { "Shuffle All" }
+                                    }
+                                    button {
+                                        r#type: "button",
                                         disabled: offline_only,
                                         title: "Start radio from this artist",
-                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             studio.start_entity_radio(
                                                 SeedRadioType::Artist,
@@ -1640,7 +1961,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                                 player,
                                             );
                                         },
-                                        IconRadio { size: 15 }
+                                        IconRadio { size: 14 }
                                         span { "Start Radio" }
                                     }
                                     button {
@@ -1820,9 +2141,177 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                 }
                             }
                         }
+
+                        if tracks_loading() && display_tracks.is_empty() {
+                            div { class: "py-6 flex items-center justify-center gap-2 text-beet-text-tertiary text-[13px]",
+                                IconLoader { size: 15, class: "animate-spin text-beet-leaf-text".to_string() }
+                                span { "Loading tracks..." }
+                            }
+                        } else if !display_tracks.is_empty() {
+                            section { class: "space-y-3",
+                                DetailTrackSortBar {
+                                    title: "Tracks",
+                                    count: display_tracks.len(),
+                                    sort: current_sort,
+                                    on_change: move |next| sort_mode.set(next),
+                                }
+                                div { class: "space-y-1", role: "list", aria_label: "Artist tracks",
+                                    for (idx, track) in display_tracks.iter().enumerate() {
+                                        {
+                                            let all = display_tracks.clone();
+                                            let t_next = track.clone();
+                                            let t_queue = track.clone();
+                                            let t_pl = track.clone();
+                                            let t_star = track.clone();
+                                            let t_rate = track.clone();
+                                            let t_share = track.clone();
+                                            let t_inspect = track.clone();
+                                            let t_drop = track.clone();
+                                            let t_jam = track.clone();
+                                            let links = links_snapshot.get(&track.id).cloned().unwrap_or_default();
+                                            let link_artist_id = links.artist_id.unwrap_or_else(|| art.id.clone());
+                                            let link_album_id = links.album_id;
+                                            let artist_name_page = art.name.clone();
+                                            let on_drop_library = (!offline_only).then(|| {
+                                                EventHandler::new(move |()| {
+                                                    studio.drop_track(auth, player, t_drop.clone());
+                                                })
+                                            });
+                                            let is_cached = track.is_offline_cached || studio.is_track_cached(&track.id);
+                                            let row_state = if offline_only && !is_cached {
+                                                TrackRowState::OfflineUnavailable
+                                            } else {
+                                                TrackRowState::Owned {
+                                                    is_offline_cached: is_cached,
+                                                    starred: track.starred,
+                                                    rating: track.rating,
+                                                }
+                                            };
+                                            rsx! {
+                                                TrackRow {
+                                                    key: "art-det-{idx}-{track.id}",
+                                                    track_number: Some((idx + 1) as u32),
+                                                    title: track.title.clone(),
+                                                    artist: track.artist.clone(),
+                                                    album: track.album.clone(),
+                                                    cover_art_url: track.cover_art_url.clone(),
+                                                    duration_secs: track.duration_secs,
+                                                    codec_badge: track.codec_badge.clone(),
+                                                    is_playing: player.is_track_playing(&track.id),
+                                                    state: row_state,
+                                                    on_play: move |_| player.play_queue(all.clone(), idx),
+                                                    on_play_next: move |_| {
+                                                        player.enqueue_next(t_next.clone());
+                                                        studio.show_toast(format!("Playing \"{}\" next", t_next.title));
+                                                    },
+                                                    on_add_to_queue: move |_| {
+                                                        player.enqueue_last(t_queue.clone());
+                                                        studio.show_toast(format!("Added \"{}\" to queue", t_queue.title));
+                                                    },
+                                                    on_add_to_playlist: move |_| {
+                                                        studio.open_add_to_playlist(t_pl.title.clone(), vec![t_pl.id.clone()]);
+                                                    },
+                                                    on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
+                                                    on_artist_click: move |artist: String| {
+                                                        if artist.eq_ignore_ascii_case(&artist_name_page) {
+                                                            nav.push(Route::ArtistDetailPage { id: link_artist_id.clone() });
+                                                        } else {
+                                                            studio.navigate_to_artist(nav, artist);
+                                                        }
+                                                    },
+                                                    on_album_click: move |album: String| {
+                                                        if let Some(ref aid) = link_album_id {
+                                                            nav.push(Route::AlbumDetailPage { id: aid.clone() });
+                                                        } else {
+                                                            studio.navigate_to_album(nav, album);
+                                                        }
+                                                    },
+                                                    on_star: move |next| studio.star_track(auth, player, t_star.clone(), next),
+                                                    on_rate: move |r| studio.rate_track(auth, player, t_rate.clone(), r),
+                                                    on_share: move |_| studio.open_share_track(&t_share),
+                                                    on_inspect: move |_| studio.inspect_track(auth, t_inspect.clone()),
+                                                    on_drop: on_drop_library,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, title: &str, artist: &str, duration_secs: Option<u32>) -> PlayerTrack {
+        PlayerTrack {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: Some("Album".to_string()),
+            cover_art_url: None,
+            cover_art_id: None,
+            duration_secs,
+            is_discovery: false,
+            discovery_track_id: None,
+            days_remaining: None,
+            starred: false,
+            rating: 0,
+            codec_badge: None,
+            is_offline_cached: false,
+            reason_label: None,
+        }
+    }
+
+    #[test]
+    fn detail_track_sort_orders_cleanly() {
+        let tracks = vec![
+            sample_track("t1", "Zebra", "Bravo", Some(240)),
+            sample_track("t2", "alpha", "Charlie", Some(120)),
+            sample_track("t3", "Middle", "alpha", None),
+        ];
+
+        let default_ids: Vec<_> = sort_detail_tracks(&tracks, DetailTrackSort::Default)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(default_ids, vec!["t1", "t2", "t3"]);
+
+        let title_ids: Vec<_> = sort_detail_tracks(&tracks, DetailTrackSort::TitleAz)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(title_ids, vec!["t2", "t3", "t1"]);
+
+        let artist_ids: Vec<_> = sort_detail_tracks(&tracks, DetailTrackSort::ArtistAz)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(artist_ids, vec!["t3", "t1", "t2"]);
+
+        let dur_ids: Vec<_> = sort_detail_tracks(&tracks, DetailTrackSort::Duration)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(dur_ids, vec!["t2", "t1", "t3"]);
+    }
+
+    #[test]
+    fn shuffle_tracks_preserves_all_items() {
+        let mut tracks = vec![
+            sample_track("1", "One", "A", Some(100)),
+            sample_track("2", "Two", "B", Some(200)),
+            sample_track("3", "Three", "C", Some(300)),
+        ];
+        shuffle_tracks(&mut tracks);
+        let mut ids: Vec<_> = tracks.into_iter().map(|t| t.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["1", "2", "3"]);
     }
 }

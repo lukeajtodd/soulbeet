@@ -134,6 +134,10 @@ fun LibraryScreen(
     onShareTrack: (FfiTrack) -> Unit,
     onStartTrackRadio: (FfiTrack) -> Unit = {},
     onAddToJam: (FfiTrack) -> Unit = {},
+    onPlayNext: ((FfiTrack) -> Unit)? = null,
+    onAddToQueue: ((FfiTrack) -> Unit)? = null,
+    onGoToAlbum: ((FfiTrack) -> Unit)? = null,
+    onGoToArtist: ((FfiTrack) -> Unit)? = null,
     onCreatePlaylist: (name: String, comment: String?) -> Unit,
     onKeepDiscovery: (FfiDiscoveryTrack) -> Unit,
     onDropDiscovery: (FfiDiscoveryTrack) -> Unit,
@@ -701,6 +705,7 @@ fun LibraryScreen(
                 } else {
                     itemsIndexed(state.libraryTracks, key = { _, t -> "trk_${t.id}" }) { index, track ->
                         val isCached = state.offlineTrackIds.contains(track.id)
+                        val unavailableOffline = state.config.offlineOnly && !isCached
                         TrackRow(
                             title = track.title,
                             artist = track.artistName,
@@ -709,13 +714,17 @@ fun LibraryScreen(
                             artAuthority = artAuthority,
                             isPlaying = state.playback.currentTrackId == track.id,
                             isOfflineCached = isCached,
-                            isUnavailableOffline = state.config.offlineOnly && !isCached,
+                            isUnavailableOffline = unavailableOffline,
                             isStarred = track.starred,
                             userRating = track.userRating.toInt(),
                             onClick = { onPlayQueue(state.libraryTracks, index, "Tracks") },
                             onStarClick = { onStarTrack(track) },
                             onRemoveClick = { onRemoveTrack(track) },
                             onAddToPlaylistClick = { onAddToPlaylist(track) },
+                            onPlayNextClick = if (!unavailableOffline && onPlayNext != null) ({ onPlayNext(track) }) else null,
+                            onAddToQueueClick = if (!unavailableOffline && onAddToQueue != null) ({ onAddToQueue(track) }) else null,
+                            onGoToAlbumClick = if (onGoToAlbum != null && !track.albumId.isNullOrBlank()) ({ onGoToAlbum(track) }) else null,
+                            onGoToArtistClick = if (onGoToArtist != null && (!track.artistId.isNullOrBlank() || track.artistName.isNotBlank())) ({ onGoToArtist(track) }) else null,
                             onStartRadioClick = { onStartTrackRadio(track) },
                             onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                             onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
@@ -814,6 +823,7 @@ fun LibraryScreen(
                 } else {
                     itemsIndexed(state.starredTracks, key = { _, t -> "star_${t.id}" }) { index, track ->
                         val isCached = state.offlineTrackIds.contains(track.id)
+                        val unavailableOffline = state.config.offlineOnly && !isCached
                         TrackRow(
                             title = track.title,
                             artist = track.artistName,
@@ -822,13 +832,17 @@ fun LibraryScreen(
                             artAuthority = artAuthority,
                             isPlaying = state.playback.currentTrackId == track.id,
                             isOfflineCached = isCached,
-                            isUnavailableOffline = state.config.offlineOnly && !isCached,
+                            isUnavailableOffline = unavailableOffline,
                             isStarred = true,
                             userRating = track.userRating.toInt(),
                             onClick = { onPlayQueue(state.starredTracks, index, "Starred") },
                             onStarClick = { onStarTrack(track) },
                             onRemoveClick = { onRemoveTrack(track) },
                             onAddToPlaylistClick = { onAddToPlaylist(track) },
+                            onPlayNextClick = if (!unavailableOffline && onPlayNext != null) ({ onPlayNext(track) }) else null,
+                            onAddToQueueClick = if (!unavailableOffline && onAddToQueue != null) ({ onAddToQueue(track) }) else null,
+                            onGoToAlbumClick = if (onGoToAlbum != null && !track.albumId.isNullOrBlank()) ({ onGoToAlbum(track) }) else null,
+                            onGoToArtistClick = if (onGoToArtist != null && (!track.artistId.isNullOrBlank() || track.artistName.isNotBlank())) ({ onGoToArtist(track) }) else null,
                             onStartRadioClick = { onStartTrackRadio(track) },
                             onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                             onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
@@ -888,6 +902,10 @@ fun LibraryScreen(
                             onStarClick = { onStarTrack(track) },
                             onRemoveClick = { onRemoveTrack(track) },
                             onAddToPlaylistClick = { onAddToPlaylist(track) },
+                            onPlayNextClick = if (onPlayNext != null) ({ onPlayNext(track) }) else null,
+                            onAddToQueueClick = if (onAddToQueue != null) ({ onAddToQueue(track) }) else null,
+                            onGoToAlbumClick = if (onGoToAlbum != null && !track.albumId.isNullOrBlank()) ({ onGoToAlbum(track) }) else null,
+                            onGoToArtistClick = if (onGoToArtist != null && (!track.artistId.isNullOrBlank() || track.artistName.isNotBlank())) ({ onGoToArtist(track) }) else null,
                             onStartRadioClick = { onStartTrackRadio(track) },
                             onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                             onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,
@@ -1124,6 +1142,13 @@ private fun EmptyLibraryNotice(message: String) {
     }
 }
 
+private enum class ContainerTrackSort(val label: String) {
+    DEFAULT("Default"),
+    TITLE_ASC("Title A\u2013Z"),
+    ARTIST_ASC("Artist A\u2013Z"),
+    DURATION("Duration"),
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ContainerDetailSheet(
@@ -1131,12 +1156,17 @@ internal fun ContainerDetailSheet(
     state: AppUiState,
     artAuthority: String,
     onDismiss: () -> Unit,
-    onPlayAll: () -> Unit,
+    onPlayAll: (List<FfiTrack>) -> Unit,
+    onShuffleAll: (List<FfiTrack>) -> Unit = {},
     onStartRadio: () -> Unit = {},
-    onPlayIndex: (Int) -> Unit,
+    onPlayIndex: (List<FfiTrack>, Int) -> Unit,
     onTogglePin: () -> Unit,
     onStarTrack: (FfiTrack) -> Unit,
     onAddToPlaylist: (FfiTrack) -> Unit,
+    onPlayNext: ((FfiTrack) -> Unit)? = null,
+    onAddToQueue: ((FfiTrack) -> Unit)? = null,
+    onGoToAlbum: ((FfiTrack) -> Unit)? = null,
+    onGoToArtist: ((FfiTrack) -> Unit)? = null,
     onShareTrack: (FfiTrack) -> Unit,
     onStartTrackRadio: (FfiTrack) -> Unit = {},
     onAddToJam: (FfiTrack) -> Unit = {},
@@ -1159,6 +1189,23 @@ internal fun ContainerDetailSheet(
     var showDeleteConfirm by remember(detail.id) { mutableStateOf(false) }
     var pendingDelete by remember(detail.id) { mutableStateOf(false) }
     var sawDeleteInFlight by remember(detail.id) { mutableStateOf(false) }
+    var sortOption by remember(detail.id) { mutableStateOf(ContainerTrackSort.DEFAULT) }
+    val displayedTracks = remember(detail.tracks, sortOption) {
+        when (sortOption) {
+            ContainerTrackSort.DEFAULT -> detail.tracks
+            ContainerTrackSort.TITLE_ASC -> detail.tracks.sortedWith(
+                compareBy(String.CASE_INSENSITIVE_ORDER) { it.title },
+            )
+            ContainerTrackSort.ARTIST_ASC -> detail.tracks.sortedWith(
+                compareBy<FfiTrack, String>(String.CASE_INSENSITIVE_ORDER) { it.artistName }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title },
+            )
+            ContainerTrackSort.DURATION -> detail.tracks.sortedWith(
+                compareBy<FfiTrack> { it.durationSecs }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title },
+            )
+        }
+    }
     val isDeletingThis = deletingPlaylistId == detail.id
     val downloadProgress = detail.pinTarget?.let { state.pinningTargets[it] }
 
@@ -1366,7 +1413,8 @@ internal fun ContainerDetailSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
-                    onClick = onPlayAll,
+                    onClick = { onPlayAll(displayedTracks) },
+                    enabled = displayedTracks.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.leafSolid,
                         contentColor = colors.leafInk,
@@ -1377,6 +1425,32 @@ internal fun ContainerDetailSheet(
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Play All", style = type.body)
+                }
+
+                OutlinedButton(
+                    onClick = { onShuffleAll(displayedTracks) },
+                    enabled = displayedTracks.isNotEmpty(),
+                    shape = SoulbeetShapes.full,
+                    border = BorderStroke(
+                        1.dp,
+                        if (displayedTracks.isNotEmpty()) colors.borderDefault else colors.borderSubtle,
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Shuffle,
+                        contentDescription = null,
+                        tint = if (displayedTracks.isNotEmpty()) colors.textPrimary else colors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Shuffle All",
+                        style = type.bodySm,
+                        color = if (displayedTracks.isNotEmpty()) colors.textPrimary else colors.textMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
 
                 val canStartRadio = !state.config.offlineOnly && state.config.isConfigured
@@ -1441,14 +1515,49 @@ internal fun ContainerDetailSheet(
                 }
             }
 
+            if (detail.tracks.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    items(ContainerTrackSort.entries) { option ->
+                        val selected = sortOption == option
+                        Surface(
+                            onClick = { sortOption = option },
+                            color = if (selected) colors.leafSurface else colors.surface,
+                            shape = SoulbeetShapes.full,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) colors.leafText.copy(alpha = 0.45f) else colors.borderSubtle,
+                            ),
+                            modifier = Modifier.heightIn(min = 36.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = option.label,
+                                    style = type.bodySm,
+                                    color = if (selected) colors.leafText else colors.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                itemsIndexed(detail.tracks, key = { idx, t -> "cd_${idx}_${t.id}" }) { idx, track ->
+                itemsIndexed(displayedTracks, key = { idx, t -> "cd_${sortOption.name}_${idx}_${t.id}" }) { idx, track ->
                     val isCached = state.offlineTrackIds.contains(track.id)
+                    val unavailableOffline = state.config.offlineOnly && !isCached
                     val removeAction: (() -> Unit)? = when {
                         detail.isStaticUserPlaylist -> {
                             if (playlistMutationInFlight) null else ({ onRemoveFromPlaylist(track) })
@@ -1474,16 +1583,20 @@ internal fun ContainerDetailSheet(
                         artAuthority = artAuthority,
                         isPlaying = state.playback.currentTrackId == track.id,
                         isOfflineCached = isCached,
-                        isUnavailableOffline = state.config.offlineOnly && !isCached,
+                        isUnavailableOffline = unavailableOffline,
                         isPendingDiscovery = track.isDiscovery,
                         isStarred = track.starred,
                         userRating = track.userRating.toInt(),
-                        onClick = { onPlayIndex(idx) },
+                        onClick = { onPlayIndex(displayedTracks, idx) },
                         onStarClick = { onStarTrack(track) },
                         onRemoveClick = removeAction,
                         removeLabel = removeLabel,
                         removeIcon = removeIcon,
                         onAddToPlaylistClick = { onAddToPlaylist(track) },
+                        onPlayNextClick = if (!unavailableOffline && onPlayNext != null) ({ onPlayNext(track) }) else null,
+                        onAddToQueueClick = if (!unavailableOffline && onAddToQueue != null) ({ onAddToQueue(track) }) else null,
+                        onGoToAlbumClick = if (onGoToAlbum != null && !track.albumId.isNullOrBlank()) ({ onGoToAlbum(track) }) else null,
+                        onGoToArtistClick = if (onGoToArtist != null && (!track.artistId.isNullOrBlank() || track.artistName.isNotBlank())) ({ onGoToArtist(track) }) else null,
                         onStartRadioClick = { onStartTrackRadio(track) },
                         onAddToJamClick = if (state.jamRoom != null) ({ onAddToJam(track) }) else null,
                         onShareClick = if (!track.isDiscovery) ({ onShareTrack(track) }) else null,

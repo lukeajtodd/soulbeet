@@ -88,6 +88,12 @@ pub struct SubsonicArtistSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubsonicTrackLinks {
+    pub album_id: Option<String>,
+    pub artist_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NavidromeSearchHits {
     pub songs: Vec<PlayerTrack>,
     pub albums: Vec<SubsonicAlbumSummary>,
@@ -323,8 +329,12 @@ mod wire {
         pub(super) title: String,
         #[serde(default)]
         pub(super) artist: Option<String>,
+        #[serde(rename = "artistId", default)]
+        pub(super) artist_id: Option<String>,
         #[serde(default)]
         pub(super) album: Option<String>,
+        #[serde(rename = "albumId", default)]
+        pub(super) album_id: Option<String>,
         #[serde(rename = "coverArt", default)]
         pub(super) cover_art: Option<String>,
         #[serde(default)]
@@ -346,6 +356,27 @@ mod wire {
     }
 
     impl RawSong {
+        pub(super) fn into_track_with_links(
+            self,
+            info: &NavidromeSessionInfo,
+        ) -> (PlayerTrack, SubsonicTrackLinks) {
+            let links = SubsonicTrackLinks {
+                album_id: self
+                    .album_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                artist_id: self
+                    .artist_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            };
+            (self.into_player_track(info), links)
+        }
+
         pub(super) fn into_player_track(self, _info: &NavidromeSessionInfo) -> PlayerTrack {
             let cover_id = self.cover_art.clone().unwrap_or_else(|| self.id.clone());
             let cover_art_url = Some(web_cover_art_url(&cover_id, 256));
@@ -828,10 +859,10 @@ pub async fn search_navidrome(
 }
 
 #[cfg(feature = "web")]
-pub async fn fetch_playlist_detail(
+pub async fn fetch_playlist_detail_with_links(
     info: &NavidromeSessionInfo,
     playlist_id: &str,
-) -> Result<Option<(SubsonicPlaylistSummary, Vec<PlayerTrack>)>, String> {
+) -> Result<Option<(SubsonicPlaylistSummary, Vec<PlayerTrack>, std::collections::HashMap<String, SubsonicTrackLinks>)>, String> {
     let data: PlaylistDetailData =
         fetch_subsonic(info, "getPlaylist", &[("id", playlist_id)]).await?;
     let Some(pl) = data.playlist else {
@@ -841,11 +872,13 @@ pub async fn fetch_playlist_detail(
     let owner = pl.owner.unwrap_or_default();
     let is_smart = detect_is_smart_playlist(&pl.name, &comment);
     let category = ui::classify_playlist_category(&pl.id, Some(&comment), is_smart, &[]);
-    let tracks: Vec<PlayerTrack> = pl
-        .entry
-        .into_iter()
-        .map(|s| s.into_player_track(info))
-        .collect();
+    let mut tracks = Vec::with_capacity(pl.entry.len());
+    let mut links_map = std::collections::HashMap::with_capacity(pl.entry.len());
+    for s in pl.entry {
+        let (track, links) = s.into_track_with_links(info);
+        links_map.insert(track.id.clone(), links);
+        tracks.push(track);
+    }
     let summary = SubsonicPlaylistSummary {
         id: if pl.id.is_empty() {
             playlist_id.to_string()
@@ -862,10 +895,30 @@ pub async fn fetch_playlist_detail(
         is_smart,
         category,
     };
-    Ok(Some((summary, tracks)))
+    Ok(Some((summary, tracks, links_map)))
 }
 
 #[cfg(not(feature = "web"))]
+pub async fn fetch_playlist_detail_with_links(
+    _info: &NavidromeSessionInfo,
+    _playlist_id: &str,
+) -> Result<Option<(SubsonicPlaylistSummary, Vec<PlayerTrack>, std::collections::HashMap<String, SubsonicTrackLinks>)>, String> {
+    Ok(None)
+}
+
+#[cfg(feature = "web")]
+#[allow(dead_code)]
+pub async fn fetch_playlist_detail(
+    info: &NavidromeSessionInfo,
+    playlist_id: &str,
+) -> Result<Option<(SubsonicPlaylistSummary, Vec<PlayerTrack>)>, String> {
+    Ok(fetch_playlist_detail_with_links(info, playlist_id)
+        .await?
+        .map(|(summary, tracks, _)| (summary, tracks)))
+}
+
+#[cfg(not(feature = "web"))]
+#[allow(dead_code)]
 pub async fn fetch_playlist_detail(
     _info: &NavidromeSessionInfo,
     _playlist_id: &str,
@@ -874,19 +927,21 @@ pub async fn fetch_playlist_detail(
 }
 
 #[cfg(feature = "web")]
-pub async fn fetch_album_detail(
+pub async fn fetch_album_detail_with_links(
     info: &NavidromeSessionInfo,
     album_id: &str,
-) -> Result<Option<(SubsonicAlbumSummary, Vec<PlayerTrack>)>, String> {
+) -> Result<Option<(SubsonicAlbumSummary, Vec<PlayerTrack>, std::collections::HashMap<String, SubsonicTrackLinks>)>, String> {
     let data: AlbumDetailData = fetch_subsonic(info, "getAlbum", &[("id", album_id)]).await?;
     let Some(alb) = data.album else {
         return Ok(None);
     };
-    let tracks: Vec<PlayerTrack> = alb
-        .song
-        .into_iter()
-        .map(|s| s.into_player_track(info))
-        .collect();
+    let mut tracks = Vec::with_capacity(alb.song.len());
+    let mut links_map = std::collections::HashMap::with_capacity(alb.song.len());
+    for s in alb.song {
+        let (track, links) = s.into_track_with_links(info);
+        links_map.insert(track.id.clone(), links);
+        tracks.push(track);
+    }
     let name = alb
         .name
         .or(alb.title)
@@ -908,10 +963,30 @@ pub async fn fetch_album_detail(
         year: alb.year,
         cover_art_url: Some(web_cover_art_url(&cover_id, 400)),
     };
-    Ok(Some((summary, tracks)))
+    Ok(Some((summary, tracks, links_map)))
 }
 
 #[cfg(not(feature = "web"))]
+pub async fn fetch_album_detail_with_links(
+    _info: &NavidromeSessionInfo,
+    _album_id: &str,
+) -> Result<Option<(SubsonicAlbumSummary, Vec<PlayerTrack>, std::collections::HashMap<String, SubsonicTrackLinks>)>, String> {
+    Ok(None)
+}
+
+#[cfg(feature = "web")]
+#[allow(dead_code)]
+pub async fn fetch_album_detail(
+    info: &NavidromeSessionInfo,
+    album_id: &str,
+) -> Result<Option<(SubsonicAlbumSummary, Vec<PlayerTrack>)>, String> {
+    Ok(fetch_album_detail_with_links(info, album_id)
+        .await?
+        .map(|(summary, tracks, _)| (summary, tracks)))
+}
+
+#[cfg(not(feature = "web"))]
+#[allow(dead_code)]
 pub async fn fetch_album_detail(
     _info: &NavidromeSessionInfo,
     _album_id: &str,

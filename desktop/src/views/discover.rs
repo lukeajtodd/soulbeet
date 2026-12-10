@@ -383,6 +383,8 @@ pub fn DiscoverView() -> Element {
                                 let t_drop = track.clone();
                                 let t_rate = track.clone();
                                 let t_inspect = track.clone();
+                                let t_next = track.clone();
+                                let t_queue = track.clone();
                                 let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                 let row_state = if offline_only && !track.is_offline_cached {
                                     TrackRowState::OfflineUnavailable
@@ -405,6 +407,10 @@ pub fn DiscoverView() -> Element {
                                         is_playing: row_playing,
                                         state: row_state,
                                         on_play: move |_| player.play_queue(queue_all.clone(), idx),
+                                        on_play_next: move |_| studio.play_track_next(player, t_next.clone()),
+                                        on_add_to_queue: move |_| studio.add_track_to_queue(player, t_queue.clone()),
+                                        on_artist_click: move |name: String| studio.open_artist_by_name(name),
+                                        on_album_click: move |name: String| studio.open_album_by_name(name),
                                         on_keep: move |_| studio.keep_track(player, t_keep.clone()),
                                         on_drop: move |_| studio.drop_track(player, t_drop.clone()),
                                         on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),

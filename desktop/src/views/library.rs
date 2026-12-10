@@ -83,6 +83,75 @@ fn track_sort_default_ascending(sort: TrackSort) -> bool {
     matches!(sort, TrackSort::Title | TrackSort::Artist | TrackSort::Album)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailTrackSort {
+    Default,
+    Title,
+    Artist,
+    Duration,
+}
+
+impl DetailTrackSort {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Title => "title",
+            Self::Artist => "artist",
+            Self::Duration => "duration",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "title" => Self::Title,
+            "artist" => Self::Artist,
+            "duration" => Self::Duration,
+            _ => Self::Default,
+        }
+    }
+
+    fn options() -> Vec<SelectOption> {
+        vec![
+            SelectOption::new("default", "Default"),
+            SelectOption::new("title", "Title A–Z"),
+            SelectOption::new("artist", "Artist A–Z"),
+            SelectOption::new("duration", "Duration"),
+        ]
+    }
+}
+
+fn sort_detail_tracks(tracks: &[PlayerTrack], sort: DetailTrackSort) -> Vec<PlayerTrack> {
+    let mut out = tracks.to_vec();
+    match sort {
+        DetailTrackSort::Default => {}
+        DetailTrackSort::Title => {
+            out.sort_by(|a, b| {
+                a.title
+                    .to_lowercase()
+                    .cmp(&b.title.to_lowercase())
+                    .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
+            });
+        }
+        DetailTrackSort::Artist => {
+            out.sort_by(|a, b| {
+                a.artist
+                    .to_lowercase()
+                    .cmp(&b.artist.to_lowercase())
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+        DetailTrackSort::Duration => {
+            out.sort_by(|a, b| {
+                a.duration_secs
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.duration_secs.unwrap_or(u32::MAX))
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+    }
+    out
+}
+
 fn track_sort_options() -> Vec<SelectOption> {
     vec![
         SelectOption::new("title", "Title"),
@@ -136,11 +205,16 @@ pub fn LibraryView() -> Element {
         }
     });
 
+    let mut playlist_sort = use_signal(|| DetailTrackSort::Default);
+    let mut album_sort = use_signal(|| DetailTrackSort::Default);
+    let mut artist_sort = use_signal(|| DetailTrackSort::Default);
+
     // Switch to Playlists immediately whenever a playlist is selected (e.g. from Sidebar).
     use_effect(move || {
         if studio.selected_playlist_id.read().is_some() {
             active_tab.set(LibraryTab::Playlists);
         }
+        playlist_sort.set(DetailTrackSort::Default);
     });
 
     // Switch to Albums immediately whenever an album is opened (e.g. from Home or Artist Detail).
@@ -148,6 +222,7 @@ pub fn LibraryView() -> Element {
         if studio.selected_album_id.read().is_some() {
             active_tab.set(LibraryTab::Albums);
         }
+        album_sort.set(DetailTrackSort::Default);
     });
 
     // Switch to Artists immediately whenever an artist is opened.
@@ -155,6 +230,7 @@ pub fn LibraryView() -> Element {
         if studio.selected_artist_id.read().is_some() {
             active_tab.set(LibraryTab::Artists);
         }
+        artist_sort.set(DetailTrackSort::Default);
     });
 
     let mut playlist_form = use_signal(|| None::<PlaylistFormMode>);
@@ -581,8 +657,10 @@ pub fn LibraryView() -> Element {
                                             Some(trimmed.to_string())
                                         }
                                     };
-                                    let play_all = pl_tracks.clone();
-                                    let shuffle_all = pl_tracks.clone();
+                                    let pl_sort = playlist_sort();
+                                    let sorted_pl_tracks = sort_detail_tracks(&pl_tracks, pl_sort);
+                                    let play_all = sorted_pl_tracks.clone();
+                                    let shuffle_all = sorted_pl_tracks.clone();
                                     let pl_label_play = pl_name.clone();
                                     let pl_label_shuffle = pl_name.clone();
                                     let pl_id_radio = pl_id.clone();
@@ -661,14 +739,24 @@ pub fn LibraryView() -> Element {
                                                             class: "inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full bg-beet-leaf-solid text-beet-leaf-ink text-[12px] font-semibold hover:brightness-105 cursor-pointer",
                                                             onclick: move |_| studio.play_collection(player, play_all.clone(), 0, &pl_label_play),
                                                             IconPlay { size: 12, filled: true }
-                                                            span { "Play" }
+                                                            span { "Play All" }
                                                         }
                                                         button {
                                                             r#type: "button",
                                                             class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 text-[12px] font-medium cursor-pointer",
                                                             onclick: move |_| studio.shuffle_collection(player, shuffle_all.clone(), &pl_label_shuffle),
                                                             IconShuffle { size: 12 }
-                                                            span { "Shuffle" }
+                                                            span { "Shuffle All" }
+                                                        }
+                                                        div {
+                                                            class: "shrink-0",
+                                                            style: "width: 148px;",
+                                                            StudioSelect {
+                                                                value: pl_sort.key(),
+                                                                options: DetailTrackSort::options(),
+                                                                aria_label: "Sort playlist tracks",
+                                                                on_change: move |k: String| playlist_sort.set(DetailTrackSort::from_key(&k)),
+                                                            }
                                                         }
                                                     }
                                                     button {
@@ -723,15 +811,15 @@ pub fn LibraryView() -> Element {
                                             }
                                         }
 
-                                        if pl_tracks.is_empty() {
+                                        if sorted_pl_tracks.is_empty() {
                                             div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
                                                 "No tracks in this playlist yet. Use the Add to Playlist button on any track to populate it."
                                             }
                                         } else {
                                             div { class: "space-y-1", role: "list",
-                                                for (idx, track) in pl_tracks.iter().enumerate() {
+                                                for (idx, track) in sorted_pl_tracks.iter().enumerate() {
                                                     {
-                                                        let queue = pl_tracks.clone();
+                                                        let queue = sorted_pl_tracks.clone();
                                                         let t_star = track.clone();
                                                         let t_rate = track.clone();
                                                         let t_keep = track.clone();
@@ -739,6 +827,9 @@ pub fn LibraryView() -> Element {
                                                         let t_share = track.clone();
                                                         let t_inspect = track.clone();
                                                         let t_add_pl = track.clone();
+                                                        let t_pl_menu = track.clone();
+                                                        let t_next = track.clone();
+                                                        let t_queue = track.clone();
                                                         let t_jam = track.clone();
                                                         let can_add_playlist = !track.is_discovery;
                                                         let remove_pid = pl_id.clone();
@@ -775,12 +866,17 @@ pub fn LibraryView() -> Element {
                                                                         is_playing: row_playing,
                                                                         state: row_state,
                                                                         on_play: move |_| player.play_queue(queue.clone(), idx),
+                                                                        on_play_next: move |_| studio.play_track_next(player, t_next.clone()),
+                                                                        on_add_to_queue: move |_| studio.add_track_to_queue(player, t_queue.clone()),
+                                                                        on_artist_click: move |name: String| studio.open_artist_by_name(name),
+                                                                        on_album_click: move |name: String| studio.open_album_by_name(name),
                                                                         on_keep: move |_| studio.keep_track(player, t_keep.clone()),
                                                                         on_drop: move |_| studio.drop_track(player, t_drop.clone()),
                                                                         on_star: move |next| studio.star_track(player, t_star.clone(), next),
                                                                         on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                         on_share: move |_| studio.open_share_track(&t_share),
                                                                         on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                        on_add_to_playlist: can_add_playlist.then(|| EventHandler::new(move |_| studio.open_add_to_playlist(t_pl_menu.clone()))),
                                                                         on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                     }
                                                                 }
@@ -850,8 +946,10 @@ pub fn LibraryView() -> Element {
                                 let aid_radio = album.id.clone();
                                 let aname_radio = album.name.clone();
                                 let radio_disabled = offline_only || !has_server;
-                                let play_tracks = album_tracks.clone();
-                                let shuffle_tracks = album_tracks.clone();
+                                let alb_sort = album_sort();
+                                let sorted_album_tracks = sort_detail_tracks(&album_tracks, alb_sort);
+                                let play_tracks = sorted_album_tracks.clone();
+                                let shuffle_tracks = sorted_album_tracks.clone();
                                 let total_secs: u32 = album_tracks
                                     .iter()
                                     .filter_map(|t| t.duration_secs)
@@ -926,7 +1024,19 @@ pub fn LibraryView() -> Element {
                                                         class: "inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none text-[12px] font-medium cursor-pointer",
                                                         onclick: move |_| studio.shuffle_collection(player, shuffle_tracks.clone(), &aname_shuffle),
                                                         IconShuffle { size: 13 }
-                                                        span { "Shuffle" }
+                                                        span { "Shuffle All" }
+                                                    }
+                                                    if !album_tracks.is_empty() {
+                                                        div {
+                                                            class: "shrink-0",
+                                                            style: "width: 148px;",
+                                                            StudioSelect {
+                                                                value: alb_sort.key(),
+                                                                options: DetailTrackSort::options(),
+                                                                aria_label: "Sort album tracks",
+                                                                on_change: move |k: String| album_sort.set(DetailTrackSort::from_key(&k)),
+                                                            }
+                                                        }
                                                     }
                                                     button {
                                                         r#type: "button",
@@ -1001,15 +1111,15 @@ pub fn LibraryView() -> Element {
                                         }
 
                                         // Album Tracklist
-                                        if album_tracks.is_empty() {
+                                        if sorted_album_tracks.is_empty() {
                                             div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-8 text-center text-[13px] text-beet-text-tertiary",
                                                 "No tracks mirrored for this album yet."
                                             }
                                         } else {
                                             div { class: "space-y-1", role: "list",
-                                                for (idx, track) in album_tracks.iter().enumerate() {
+                                                for (idx, track) in sorted_album_tracks.iter().enumerate() {
                                                     {
-                                                        let queue = album_tracks.clone();
+                                                        let queue = sorted_album_tracks.clone();
                                                         let t_star = track.clone();
                                                         let t_rate = track.clone();
                                                         let t_keep = track.clone();
@@ -1017,7 +1127,11 @@ pub fn LibraryView() -> Element {
                                                         let t_share = track.clone();
                                                         let t_inspect = track.clone();
                                                         let t_pl = track.clone();
+                                                        let t_pl_menu = track.clone();
+                                                        let t_next = track.clone();
+                                                        let t_queue = track.clone();
                                                         let t_jam = track.clone();
+                                                        let can_add_playlist = !track.is_discovery;
                                                         let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                                         let row_state = if offline_only && !track.is_offline_cached {
                                                             TrackRowState::OfflineUnavailable
@@ -1050,12 +1164,17 @@ pub fn LibraryView() -> Element {
                                                                         is_playing: row_playing,
                                                                         state: row_state,
                                                                         on_play: move |_| player.play_queue(queue.clone(), idx),
+                                                                        on_play_next: move |_| studio.play_track_next(player, t_next.clone()),
+                                                                        on_add_to_queue: move |_| studio.add_track_to_queue(player, t_queue.clone()),
+                                                                        on_artist_click: move |name: String| studio.open_artist_by_name(name),
+                                                                        on_album_click: move |name: String| studio.open_album_by_name(name),
                                                                         on_keep: move |_| studio.keep_track(player, t_keep.clone()),
                                                                         on_drop: move |_| studio.drop_track(player, t_drop.clone()),
                                                                         on_star: move |next| studio.star_track(player, t_star.clone(), next),
                                                                         on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                         on_share: move |_| studio.open_share_track(&t_share),
                                                                         on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                        on_add_to_playlist: can_add_playlist.then(|| EventHandler::new(move |_| studio.open_add_to_playlist(t_pl_menu.clone()))),
                                                                         on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                     }
                                                                 }
@@ -1202,8 +1321,10 @@ pub fn LibraryView() -> Element {
                             let detail = artist_detail_res.read().clone().flatten();
                             if let Some((artist, artist_albums, artist_tracks)) = detail {
                                 let art = desktop_cover_art_url(artist.cover_art_id.as_deref());
-                                let play_tracks = artist_tracks.clone();
-                                let shuffle_tracks = artist_tracks.clone();
+                                let art_sort = artist_sort();
+                                let sorted_artist_tracks = sort_detail_tracks(&artist_tracks, art_sort);
+                                let play_tracks = sorted_artist_tracks.clone();
+                                let shuffle_tracks = sorted_artist_tracks.clone();
                                 let play_name = artist.name.clone();
                                 let shuffle_name = artist.name.clone();
                                 let arid_radio = artist.id.clone();
@@ -1256,7 +1377,19 @@ pub fn LibraryView() -> Element {
                                                         class: "inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:border-beet-leaf-solid/40 disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none text-[12px] font-medium cursor-pointer",
                                                         onclick: move |_| studio.shuffle_collection(player, shuffle_tracks.clone(), &shuffle_name),
                                                         IconShuffle { size: 13 }
-                                                        span { "Shuffle" }
+                                                        span { "Shuffle All" }
+                                                    }
+                                                    if !artist_tracks.is_empty() {
+                                                        div {
+                                                            class: "shrink-0",
+                                                            style: "width: 148px;",
+                                                            StudioSelect {
+                                                                value: art_sort.key(),
+                                                                options: DetailTrackSort::options(),
+                                                                aria_label: "Sort artist tracks",
+                                                                on_change: move |k: String| artist_sort.set(DetailTrackSort::from_key(&k)),
+                                                            }
+                                                        }
                                                     }
                                                     button {
                                                         r#type: "button",
@@ -1340,15 +1473,15 @@ pub fn LibraryView() -> Element {
                                             }
                                         }
 
-                                        if !artist_tracks.is_empty() {
+                                        if !sorted_artist_tracks.is_empty() {
                                             section { class: "space-y-2",
                                                 h4 { class: "text-[16px] font-semibold text-beet-text-primary",
-                                                    "Tracks ({artist_tracks.len()})"
+                                                    "Tracks ({sorted_artist_tracks.len()})"
                                                 }
                                                 div { class: "space-y-1", role: "list",
-                                                    for (idx, track) in artist_tracks.iter().enumerate() {
+                                                    for (idx, track) in sorted_artist_tracks.iter().enumerate() {
                                                         {
-                                                            let queue = artist_tracks.clone();
+                                                            let queue = sorted_artist_tracks.clone();
                                                             let t_star = track.clone();
                                                             let t_rate = track.clone();
                                                             let t_keep = track.clone();
@@ -1356,7 +1489,11 @@ pub fn LibraryView() -> Element {
                                                             let t_share = track.clone();
                                                             let t_inspect = track.clone();
                                                             let t_pl = track.clone();
+                                                            let t_pl_menu = track.clone();
+                                                            let t_next = track.clone();
+                                                            let t_queue = track.clone();
                                                             let t_jam = track.clone();
+                                                            let can_add_playlist = !track.is_discovery;
                                                             let row_playing = current_id.as_deref() == Some(track.id.as_str()) && is_playing;
                                                             let row_state = if offline_only && !track.is_offline_cached {
                                                                 TrackRowState::OfflineUnavailable
@@ -1388,12 +1525,17 @@ pub fn LibraryView() -> Element {
                                                                             is_playing: row_playing,
                                                                             state: row_state,
                                                                             on_play: move |_| player.play_queue(queue.clone(), idx),
+                                                                            on_play_next: move |_| studio.play_track_next(player, t_next.clone()),
+                                                                            on_add_to_queue: move |_| studio.add_track_to_queue(player, t_queue.clone()),
+                                                                            on_artist_click: move |name: String| studio.open_artist_by_name(name),
+                                                                            on_album_click: move |name: String| studio.open_album_by_name(name),
                                                                             on_keep: move |_| studio.keep_track(player, t_keep.clone()),
                                                                             on_drop: move |_| studio.drop_track(player, t_drop.clone()),
                                                                             on_star: move |next| studio.star_track(player, t_star.clone(), next),
                                                                             on_rate: move |r| studio.rate_track(player, t_rate.clone(), r),
                                                                             on_share: move |_| studio.open_share_track(&t_share),
                                                                             on_inspect: move |_| studio.inspect_track(t_inspect.clone()),
+                                                                            on_add_to_playlist: can_add_playlist.then(|| EventHandler::new(move |_| studio.open_add_to_playlist(t_pl_menu.clone()))),
                                                                             on_add_to_jam: in_jam.then(|| EventHandler::new(move |_| studio.jam_queue_track(t_jam.clone()))),
                                                                         }
                                                                     }
