@@ -463,8 +463,8 @@ fn StudioShellContent() -> Element {
                     }
 
                     // Scrollable Main View Content
-                    main { class: "flex-1 min-h-0 overflow-y-auto overflow-x-hidden studio-scrollbar px-4 sm:px-6 lg:px-8 py-6",
-                        div { class: "max-w-6xl mx-auto w-full pb-10 safe-x",
+                    main { class: "flex-1 min-h-0 overflow-y-auto overflow-x-hidden studio-scrollbar px-4 sm:px-6 lg:px-8 py-4 sm:py-6",
+                        div { class: "max-w-6xl mx-auto w-full pb-20 sm:pb-12 md:pb-10 safe-x",
                             Outlet::<Route> {}
                         }
                     }

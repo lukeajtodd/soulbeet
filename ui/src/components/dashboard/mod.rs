@@ -242,27 +242,27 @@ pub fn StatsOverview(
             }
 
             // 1. Top KPI Strip: Balanced 4 Studio Bento Cards
-            div { class: "grid grid-cols-2 lg:grid-cols-4 gap-3.5",
+            div { class: "grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5",
                 // Card 1: Library
-                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 flex flex-col justify-between gap-2.5",
-                    div { class: "flex items-center justify-between gap-2",
-                        span { class: "tabular-nums-mono text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-3 sm:p-4 flex flex-col justify-between gap-2 sm:gap-2.5 min-w-0",
+                    div { class: "flex items-center justify-between gap-1.5 min-w-0",
+                        span { class: "tabular-nums-mono text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary truncate",
                             "Library"
                         }
-                        IconLibrary { size: 15, class: "text-beet-text-tertiary".to_string() }
+                        IconLibrary { size: 15, class: "text-beet-text-tertiary shrink-0".to_string() }
                     }
-                    div { class: "space-y-1",
-                        p { class: "tabular-nums-mono text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
+                    div { class: "space-y-1 min-w-0",
+                        p { class: "tabular-nums-mono text-[22px] sm:text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
                             "{format_count(u64::from(stats.total_tracks))}"
                         }
                         p { class: "text-[12px] text-beet-text-secondary truncate",
                             "{format_count(u64::from(stats.total_albums))} albums · {format_count(u64::from(stats.total_artists))} artists"
                         }
                     }
-                    div { class: "flex items-center gap-1.5 pt-0.5",
-                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] text-beet-text-tertiary",
-                            IconClock { size: 11, class: "text-beet-text-tertiary".to_string() }
-                            span {
+                    div { class: "flex items-center gap-1.5 pt-0.5 min-w-0",
+                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] text-beet-text-tertiary truncate max-w-full",
+                            IconClock { size: 11, class: "text-beet-text-tertiary shrink-0".to_string() }
+                            span { class: "truncate",
                                 if stats.total_duration_secs > 0 {
                                     "{duration_label} runtime"
                                 } else {
@@ -274,12 +274,12 @@ pub fn StatsOverview(
                 }
 
                 // Card 2: Rating Health
-                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 flex flex-col justify-between gap-2.5",
-                    div { class: "flex items-center justify-between gap-2",
-                        span { class: "tabular-nums-mono text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-3 sm:p-4 flex flex-col justify-between gap-2 sm:gap-2.5 min-w-0",
+                    div { class: "flex items-center justify-between gap-1.5 min-w-0",
+                        span { class: "tabular-nums-mono text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary truncate",
                             "Rating Health"
                         }
-                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-gold-surface text-beet-gold tabular-nums-mono text-[11px] font-semibold",
+                        span { class: "inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full bg-beet-gold-surface text-beet-gold tabular-nums-mono text-[10px] sm:text-[11px] font-semibold shrink-0",
                             IconStar { size: 11, filled: true }
                             span {
                                 if stats.rated_tracks > 0 {
@@ -290,8 +290,8 @@ pub fn StatsOverview(
                             }
                         }
                     }
-                    div { class: "space-y-2",
-                        p { class: "tabular-nums-mono text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
+                    div { class: "space-y-2 min-w-0",
+                        p { class: "tabular-nums-mono text-[22px] sm:text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
                             "{rated_pct}%"
                         }
                         div {
@@ -313,22 +313,22 @@ pub fn StatsOverview(
                 }
 
                 // Card 3: Total Plays
-                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 flex flex-col justify-between gap-2.5",
-                    div { class: "flex items-center justify-between gap-2",
-                        span { class: "tabular-nums-mono text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-3 sm:p-4 flex flex-col justify-between gap-2 sm:gap-2.5 min-w-0",
+                    div { class: "flex items-center justify-between gap-1.5 min-w-0",
+                        span { class: "tabular-nums-mono text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary truncate",
                             "Total Plays"
                         }
-                        IconActivity { size: 15, class: "text-beet-leaf-text".to_string() }
+                        IconActivity { size: 15, class: "text-beet-leaf-text shrink-0".to_string() }
                     }
                     div { class: "space-y-1 min-w-0",
-                        p { class: "tabular-nums-mono text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
+                        p { class: "tabular-nums-mono text-[22px] sm:text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
                             "{format_count(stats.total_plays)}"
                         }
                         p { class: "text-[12px] text-beet-text-secondary truncate",
                             "{top_artist_subtitle}"
                         }
                     }
-                    div { class: "flex items-center gap-1.5 pt-0.5",
+                    div { class: "flex items-center gap-1.5 pt-0.5 min-w-0",
                         span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] text-beet-text-tertiary truncate max-w-full",
                             if let Some(chip) = top_artist_plays_chip {
                                 "{chip} on #1 artist"
@@ -341,19 +341,19 @@ pub fn StatsOverview(
 
                 // Card 4: Curation Pipeline (when pending_triage is provided) or Distinct Genres
                 if let Some(pending) = pending_triage {
-                    div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 flex flex-col justify-between gap-2.5",
-                        div { class: "flex items-center justify-between gap-2",
-                            span { class: "tabular-nums-mono text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                    div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-3 sm:p-4 flex flex-col justify-between gap-2 sm:gap-2.5 min-w-0",
+                        div { class: "flex items-center justify-between gap-1.5 min-w-0",
+                            span { class: "tabular-nums-mono text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary truncate",
                                 "Curation"
                             }
-                            IconSparkles { size: 15, class: "text-beet-accent-text".to_string() }
+                            IconSparkles { size: 15, class: "text-beet-accent-text shrink-0".to_string() }
                         }
-                        div { class: "space-y-1",
+                        div { class: "space-y-1 min-w-0",
                             p {
                                 class: if pending > 0 {
-                                    "tabular-nums-mono text-[26px] font-semibold text-beet-accent-text leading-none tracking-tight"
+                                    "tabular-nums-mono text-[22px] sm:text-[26px] font-semibold text-beet-accent-text leading-none tracking-tight"
                                 } else {
-                                    "tabular-nums-mono text-[26px] font-semibold text-beet-leaf-text leading-none tracking-tight"
+                                    "tabular-nums-mono text-[22px] sm:text-[26px] font-semibold text-beet-leaf-text leading-none tracking-tight"
                                 },
                                 "{format_count(pending as u64)}"
                             }
@@ -365,7 +365,7 @@ pub fn StatsOverview(
                                 }
                             }
                         }
-                        div { class: "flex items-center gap-1.5 pt-0.5",
+                        div { class: "flex items-center gap-1.5 pt-0.5 min-w-0",
                             span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] text-beet-text-tertiary truncate max-w-full",
                                 if let Some((top_genre, _)) = stats.genres.first() {
                                     "{stats.genres.len()} genres · {top_genre}"
@@ -376,15 +376,15 @@ pub fn StatsOverview(
                         }
                     }
                 } else {
-                    div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 flex flex-col justify-between gap-2.5",
-                        div { class: "flex items-center justify-between gap-2",
-                            span { class: "tabular-nums-mono text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary",
+                    div { class: "rounded-[12px] bg-beet-surface border border-beet-border-subtle p-3 sm:p-4 flex flex-col justify-between gap-2 sm:gap-2.5 min-w-0",
+                        div { class: "flex items-center justify-between gap-1.5 min-w-0",
+                            span { class: "tabular-nums-mono text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-beet-text-tertiary truncate",
                                 "Genres"
                             }
-                            IconDisc3 { size: 15, class: "text-beet-leaf-text".to_string() }
+                            IconDisc3 { size: 15, class: "text-beet-leaf-text shrink-0".to_string() }
                         }
                         div { class: "space-y-1 min-w-0",
-                            p { class: "tabular-nums-mono text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
+                            p { class: "tabular-nums-mono text-[22px] sm:text-[26px] font-semibold text-beet-text-primary leading-none tracking-tight",
                                 "{format_count(stats.genres.len() as u64)}"
                             }
                             p { class: "text-[12px] text-beet-text-secondary truncate",
@@ -395,8 +395,8 @@ pub fn StatsOverview(
                                 }
                             }
                         }
-                        div { class: "flex items-center gap-1.5 pt-0.5",
-                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] text-beet-text-tertiary",
+                        div { class: "flex items-center gap-1.5 pt-0.5 min-w-0",
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] text-beet-text-tertiary truncate max-w-full",
                                 if let Some((_, count)) = stats.genres.first() {
                                     "{format_count(u64::from(*count))} tracks ({percentage_u32(u64::from(*count), u64::from(stats.total_tracks))}%)"
                                 } else {
@@ -421,7 +421,7 @@ pub fn StatsOverview(
                 // Rating Distribution (lg:col-span-5)
                 section {
                     aria_label: "Rating Distribution",
-                    class: "lg:col-span-5 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-5 space-y-4",
+                    class: "lg:col-span-5 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 sm:p-5 space-y-4",
                     div { class: "flex items-center justify-between gap-2",
                         h3 { class: "text-[15px] font-semibold text-beet-text-primary",
                             "Rating Distribution"
@@ -469,7 +469,7 @@ pub fn StatsOverview(
                                             }
                                         }
                                         if stars == 1 {
-                                            div { class: "pl-14 flex items-center gap-1.5",
+                                            div { class: "pl-11 sm:pl-14 flex flex-wrap items-center gap-1.5",
                                                 span { class: "px-1.5 py-0.5 rounded bg-beet-crimson-surface text-beet-crimson-text tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider",
                                                     "Auto-delete"
                                                 }
@@ -488,7 +488,7 @@ pub fn StatsOverview(
                 // Top Genres (lg:col-span-7)
                 section {
                     aria_label: "Top Genres",
-                    class: "lg:col-span-7 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-5 space-y-4",
+                    class: "lg:col-span-7 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 sm:p-5 space-y-4",
                     div { class: "flex items-center justify-between gap-2",
                         h3 { class: "text-[15px] font-semibold text-beet-text-primary",
                             "Top Genres"
@@ -514,7 +514,7 @@ pub fn StatsOverview(
                                             span { class: "tabular-nums-mono text-[11px] text-beet-text-tertiary w-6 shrink-0",
                                                 "#{rank}"
                                             }
-                                            span { class: "text-[13px] font-medium text-beet-text-primary truncate w-28 sm:w-36 shrink-0",
+                                            span { class: "text-[13px] font-medium text-beet-text-primary truncate w-24 sm:w-36 shrink-0",
                                                 "{genre}"
                                             }
                                             div { class: "flex-1 h-2 rounded-full bg-beet-surface-low overflow-hidden",
@@ -523,7 +523,7 @@ pub fn StatsOverview(
                                                     style: "width: {width:.1}%",
                                                 }
                                             }
-                                            div { class: "flex items-center justify-end gap-2 w-20 shrink-0 tabular-nums-mono text-[11px]",
+                                            div { class: "flex items-center justify-end gap-1.5 sm:gap-2 w-16 sm:w-20 shrink-0 tabular-nums-mono text-[11px]",
                                                 span { class: "text-beet-text-primary font-medium",
                                                     "{format_count(u64::from(*count))}"
                                                 }
@@ -559,7 +559,7 @@ pub fn StatsOverview(
                     // Top Played Artists (lg:col-span-5)
                     section {
                         aria_label: "Top Played Artists",
-                        class: "lg:col-span-5 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-5 space-y-4",
+                        class: "lg:col-span-5 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 sm:p-5 space-y-4",
                         div { class: "flex items-center justify-between gap-2",
                             h3 { class: "text-[15px] font-semibold text-beet-text-primary",
                                 "Top Played Artists"
@@ -618,7 +618,7 @@ pub fn StatsOverview(
                     // Most Played Tracks (lg:col-span-7)
                     section {
                         aria_label: "Most Played Tracks",
-                        class: "lg:col-span-7 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-5 space-y-4",
+                        class: "lg:col-span-7 rounded-[12px] bg-beet-surface border border-beet-border-subtle p-4 sm:p-5 space-y-4",
                         div { class: "flex items-center justify-between gap-2",
                             div { class: "flex items-center gap-2",
                                 IconMusic { size: 15, class: "text-beet-leaf-text".to_string() }
@@ -666,7 +666,7 @@ pub fn StatsOverview(
                                                     r#type: "button",
                                                     role: "listitem",
                                                     aria_label: format!("Play {} by {}", track.title, track.artist),
-                                                    class: "group w-full flex items-center gap-3 px-2.5 py-2 rounded-[8px] hover:bg-beet-surface-high/80 text-left transition-colors cursor-pointer",
+                                                    class: "group w-full flex items-center gap-2 sm:gap-3 px-2 sm:px-2.5 py-2 rounded-[8px] hover:bg-beet-surface-high/80 text-left transition-colors cursor-pointer",
                                                     onclick: move |_| handler.call(track_for_play.clone()),
                                                     div { class: "w-7 h-7 flex items-center justify-center shrink-0 relative",
                                                         span { class: "tabular-nums-mono text-[11px] text-beet-text-tertiary group-hover:opacity-0 transition-opacity",
@@ -707,7 +707,7 @@ pub fn StatsOverview(
                                                 div {
                                                     key: "top-track-{rank}-{track.song_id}",
                                                     role: "listitem",
-                                                    class: "flex items-center gap-3 px-2.5 py-2 rounded-[8px] bg-beet-surface-low/50",
+                                                    class: "flex items-center gap-2 sm:gap-3 px-2 sm:px-2.5 py-2 rounded-[8px] bg-beet-surface-low/50",
                                                     span { class: "w-7 text-center tabular-nums-mono text-[11px] text-beet-text-tertiary shrink-0",
                                                         "#{rank}"
                                                     }

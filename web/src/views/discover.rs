@@ -477,7 +477,7 @@ pub fn DiscoverPage() -> Element {
     };
 
     rsx! {
-        div { class: "space-y-8",
+        div { class: "space-y-6 sm:space-y-8",
             // 0. Discover Header (Refresh Discovery + Last Updated + Settings + Inline Progress)
             header { class: "space-y-3",
                 div { class: "flex flex-wrap items-center justify-between gap-3",
@@ -671,9 +671,9 @@ pub fn DiscoverPage() -> Element {
                             n => format!("{n} days left"),
                         });
                         let verdict_grid_class = if deck_len > 1 {
-                            "grid grid-cols-3 sm:flex items-center gap-3 shrink-0"
+                            "grid grid-cols-3 sm:flex items-center gap-2 sm:gap-3 shrink-0"
                         } else {
-                            "grid grid-cols-2 sm:flex items-center gap-3 shrink-0"
+                            "grid grid-cols-2 sm:flex items-center gap-2 sm:gap-3 shrink-0"
                         };
                         rsx! {
                             div { class: "rounded-[16px] bg-beet-surface border border-beet-border-default p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4",

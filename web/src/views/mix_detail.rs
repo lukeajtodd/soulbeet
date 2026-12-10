@@ -274,7 +274,7 @@ pub fn MixDetailPage(slug: String) -> Element {
         .to_ascii_uppercase();
 
     rsx! {
-        div { class: "space-y-6",
+        div { class: "space-y-4 sm:space-y-6",
             // Back bar
             div { class: "flex items-center justify-between gap-2",
                 DetailBackPill {
@@ -364,7 +364,7 @@ pub fn MixDetailPage(slug: String) -> Element {
                     rsx! {
                         // Mix Header Card: full-bleed procedural graphic backdrop without redundant square badge
                         section {
-                            class: "relative rounded-[16px] border p-5 sm:p-7",
+                            class: "relative rounded-[16px] border p-4 sm:p-7",
                             style: "background:{theme.background};border-color:{theme.border};",
                             div {
                                 class: "absolute inset-0 overflow-hidden rounded-[16px] pointer-events-none",
@@ -412,7 +412,7 @@ pub fn MixDetailPage(slug: String) -> Element {
                                     let save_ids_menu = save_ids.clone();
                                     let mut handle_refresh_menu = handle_refresh;
                                     rsx! {
-                                        div { class: "flex flex-wrap items-center gap-2.5 pt-1",
+                                        div { class: "flex flex-wrap items-center gap-2 sm:gap-2.5 pt-1",
                                             button {
                                                 r#type: "button",
                                                 disabled: tracks.is_empty(),
@@ -491,7 +491,7 @@ pub fn MixDetailPage(slug: String) -> Element {
                                                     div {
                                                         role: "menu",
                                                         aria_label: "Mix actions",
-                                                        class: "absolute left-0 sm:left-auto sm:right-0 top-full mt-2 z-50 w-52 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                                        class: "absolute right-0 top-full mt-2 z-50 w-52 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                                         button {
                                                             r#type: "button",
                                                             role: "menuitem",
@@ -547,7 +547,7 @@ pub fn MixDetailPage(slug: String) -> Element {
                                                         r#type: "button",
                                                         disabled: steering_busy(),
                                                         aria_pressed: if active { "true" } else { "false" },
-                                                        class: "flex-1 sm:flex-initial inline-flex items-center justify-center whitespace-nowrap min-h-[36px] py-1.5 px-3 rounded-full border text-[12px] sm:text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none {cls}",
+                                                        class: "flex-1 sm:flex-initial inline-flex items-center justify-center whitespace-nowrap min-h-[36px] py-1.5 px-2 sm:px-3 rounded-full border text-[11px] sm:text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none {cls}",
                                                         onclick: move |_| {
                                                             if steering_busy() {
                                                                 return;

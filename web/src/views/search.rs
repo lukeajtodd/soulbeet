@@ -3033,7 +3033,7 @@ pub fn SearchPage() -> Element {
                                             p { class: "tabular-nums-mono text-[11px] uppercase tracking-wider text-beet-text-tertiary",
                                                 "Artists"
                                             }
-                                            div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5",
+                                            div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5",
                                                 for art in local_snapshot.artists.iter() {
                                                     {
                                                         let aid = art.id.clone();
@@ -3480,7 +3480,7 @@ pub fn SearchPage() -> Element {
                                                     "{remote_artists.len()}"
                                                 }
                                             }
-                                            div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5",
+                                            div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5",
                                                 for artist in remote_artists.iter() {
                                                     {
                                                         let aid = artist.id.clone();
@@ -4282,7 +4282,7 @@ fn CatalogTrackRow(props: CatalogTrackRowProps) -> Element {
                                 }
                                 div {
                                     role: "menu",
-                                    class: "absolute right-0 {menu_pos} z-50 w-56 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                    class: "absolute right-0 {menu_pos} z-50 w-56 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                     onclick: move |evt: MouseEvent| evt.stop_propagation(),
 
                                     button {

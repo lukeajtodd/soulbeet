@@ -316,7 +316,7 @@ fn WebLibrarySearchBar(
 ) -> Element {
     let escape_value = value.clone();
     rsx! {
-        div { class: "relative flex-1 min-w-[220px] max-w-md",
+        div { class: "relative flex-1 min-w-0 max-w-full sm:max-w-md",
             span { class: "pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-beet-text-tertiary inline-flex",
                 IconSearch { size: 15 }
             }
@@ -1123,15 +1123,15 @@ pub fn LibraryPage() -> Element {
                 .is_some_and(|key| loaded_tracks_key.read().as_ref() != Some(key)));
 
     rsx! {
-        div { class: "space-y-6",
+        div { class: "space-y-4 sm:space-y-6",
             // Category Tabs
-            div { class: "flex flex-wrap items-center justify-between gap-3",
+            div { class: "flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-3",
                 div { class: "relative w-full min-w-0 sm:w-auto",
                     div {
                         role: "tablist",
                         aria_label: "Library sections",
                         "data-scrollable-tabs": "true",
-                        class: "inline-flex items-center gap-1 p-1 rounded-[12px] bg-beet-surface-low border border-beet-border-subtle overflow-x-auto no-scrollbar max-w-full",
+                        class: "flex w-full sm:inline-flex sm:w-auto items-center gap-1 p-1 pr-8 sm:pr-1 rounded-[12px] bg-beet-surface-low border border-beet-border-subtle overflow-x-auto no-scrollbar max-w-full",
                         for (tab, label, badge) in [
                             (
                                 LibraryTab::Playlists,
@@ -1228,17 +1228,17 @@ pub fn LibraryPage() -> Element {
                     }
                 }
                 if active_tab() == LibraryTab::Playlists {
-                    div { class: "flex flex-wrap items-center gap-2",
+                    div { class: "grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto",
                         button {
                             r#type: "button",
-                            class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-4 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] font-semibold hover:brightness-105 transition-[color,background-color,border-color,filter] cursor-pointer",
+                            class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-[36px] py-1.5 px-3 sm:px-4 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] font-semibold hover:brightness-105 transition-[color,background-color,border-color,filter] cursor-pointer whitespace-nowrap",
                             onclick: move |_| studio.open_create_playlist("", Vec::new()),
                             IconPlus { size: 15 }
                             span { "New Playlist" }
                         }
                         button {
                             r#type: "button",
-                            class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-4 rounded-full bg-beet-accent-surface border border-beet-accent-solid/45 hover:bg-beet-accent-solid hover:text-beet-text-primary text-beet-accent-text text-[13px] font-medium transition-colors cursor-pointer",
+                            class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-[36px] py-1.5 px-3 sm:px-4 rounded-full bg-beet-accent-surface border border-beet-accent-solid/45 hover:bg-beet-accent-solid hover:text-beet-text-primary text-beet-accent-text text-[13px] font-medium transition-colors cursor-pointer whitespace-nowrap",
                             onclick: move |_| import_modal_open.set(true),
                             IconListPlus { size: 15 }
                             span { "Import Playlist" }
@@ -1259,7 +1259,7 @@ pub fn LibraryPage() -> Element {
                         let pl_query = playlists_query();
                         let pl_query_trimmed = pl_query.trim().to_string();
                         rsx! {
-                            div { class: "space-y-4",
+                            div { class: "space-y-3.5 sm:space-y-4",
                                 WebLibrarySearchBar {
                                     value: pl_query.clone(),
                                     placeholder: "Search playlists…",
@@ -1305,7 +1305,7 @@ pub fn LibraryPage() -> Element {
                                             }
                                         } else {
                                             rsx! {
-                                                div { class: "space-y-8",
+                                                div { class: "space-y-6 sm:space-y-8",
                                                     if !user_playlists.is_empty() {
                                                         section { class: "space-y-3",
                                                             div { class: "flex items-center justify-between gap-2",
@@ -1316,7 +1316,7 @@ pub fn LibraryPage() -> Element {
                                                                     "{user_playlists.len()}"
                                                                 }
                                                             }
-                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5",
+                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5",
                                                                 for pl in user_playlists.iter() {
                                                                     {
                                                                         let matched_slug = mixes_snapshot
@@ -1388,7 +1388,7 @@ pub fn LibraryPage() -> Element {
                                                                     "{mix_playlists.len()}"
                                                                 }
                                                             }
-                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5",
+                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5",
                                                                 for pl in mix_playlists.iter() {
                                                                     {
                                                                         let matched_slug = mixes_snapshot
@@ -1444,7 +1444,7 @@ pub fn LibraryPage() -> Element {
                         };
                         let filtered_albums = filter_albums_by_query(&albums, &alb_query);
                         rsx! {
-                            div { class: "space-y-4",
+                            div { class: "space-y-3.5 sm:space-y-4",
                                 WebLibrarySearchBar {
                                     value: alb_query.clone(),
                                     placeholder: alb_placeholder,
@@ -1589,7 +1589,7 @@ pub fn LibraryPage() -> Element {
                                     }
                                 }
                             } else {
-                                div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                                div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4",
                                     for alb in filtered_albums.into_iter() {
                                         {
                                             let aid_open = alb.id.clone();
@@ -1608,7 +1608,7 @@ pub fn LibraryPage() -> Element {
                                                     key: "lib-alb-{alb.id}",
                                                     role: "button",
                                                     tabindex: "0",
-                                                    class: "group relative rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default p-3 text-left transition-colors cursor-pointer space-y-2.5",
+                                                    class: "group relative rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default p-2.5 sm:p-3 text-left transition-colors cursor-pointer space-y-2 sm:space-y-2.5",
                                                     onclick: move |_| {
                                                         navigator.push(Route::AlbumDetailPage { id: aid_open.clone() });
                                                     },
@@ -1649,7 +1649,7 @@ pub fn LibraryPage() -> Element {
                                                     }
                                                     div { class: "flex items-start justify-between gap-1.5",
                                                         div { class: "min-w-0 flex-1",
-                                                            p { class: "text-[14px] font-semibold text-beet-text-primary truncate", "{alb.name}" }
+                                                            p { class: "text-[13px] sm:text-[14px] font-semibold text-beet-text-primary truncate", "{alb.name}" }
                                                             p { class: "text-[12px] text-beet-text-secondary truncate", "{alb.artist}" }
                                                         }
                                                         div { class: "relative shrink-0",
@@ -1687,7 +1687,7 @@ pub fn LibraryPage() -> Element {
                                                                 div {
                                                                     role: "menu",
                                                                     aria_label: format!("Options for {}", alb.name),
-                                                                    class: "absolute right-0 top-full mt-1 z-50 w-44 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                                                    class: "absolute right-0 top-full mt-1 z-50 w-44 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                                                     onclick: move |evt: MouseEvent| evt.stop_propagation(),
                                                                     onkeydown: move |evt: KeyboardEvent| {
                                                                         if matches!(evt.key(), Key::Enter)
@@ -1759,8 +1759,8 @@ pub fn LibraryPage() -> Element {
                         let art_query_trimmed = art_query.trim().to_string();
                         let filtered_artists = filter_artists_by_query(&artists, &art_query);
                         rsx! {
-                            div { class: "space-y-4",
-                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                            div { class: "space-y-3.5 sm:space-y-4",
+                                div { class: "flex items-center justify-between gap-2",
                                     WebLibrarySearchBar {
                                         value: art_query.clone(),
                                         placeholder: "Search artists…",
@@ -1819,7 +1819,7 @@ pub fn LibraryPage() -> Element {
                                         }
                                     }
                                 } else {
-                                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5",
+                                    div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3.5",
                                         for art in filtered_artists.into_iter() {
                                             {
                                                 let aid = art.id.clone();
@@ -1827,7 +1827,7 @@ pub fn LibraryPage() -> Element {
                                                     button {
                                                         key: "lib-art-{art.id}",
                                                         r#type: "button",
-                                                        class: "group flex items-center gap-3 p-3 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer min-w-0",
+                                                        class: "group flex items-center gap-3 p-2.5 sm:p-3 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer min-w-0",
                                                         onclick: move |_| {
                                                             navigator.push(Route::ArtistDetailPage { id: aid.clone() });
                                                         },
@@ -1888,12 +1888,12 @@ pub fn LibraryPage() -> Element {
                         };
 
                         rsx! {
-                            div { class: "space-y-4",
+                            div { class: "space-y-3.5 sm:space-y-4",
                                 // Toolbar: Filter input, Sort selector + direction, Play All / Shuffle / Refresh
                                 div { class: "flex flex-col gap-3",
                                     div { class: "flex flex-wrap items-center gap-2.5",
                                         // Search / filter input
-                                        div { class: "relative flex-1 min-w-[220px] max-w-md",
+                                        div { class: "relative w-full md:flex-1 md:min-w-[220px] md:max-w-md",
                                             span { class: "pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-beet-text-tertiary inline-flex",
                                                 IconSearch { size: 15 }
                                             }
@@ -1960,13 +1960,13 @@ pub fn LibraryPage() -> Element {
                                         }
 
                                         // Sort dropdown + direction toggle
-                                        div { class: "flex items-center gap-2 shrink-0",
+                                        div { class: "flex items-center gap-2 w-full sm:w-auto shrink-0",
                                             StudioSelect {
                                                 value: current_sort.as_navidrome_sort().to_string(),
                                                 options: sort_options,
                                                 aria_label: "Sort library tracks".to_string(),
                                                 disabled: offline_only || !has_navidrome,
-                                                class: "w-44 sm:w-48 shrink-0".to_string(),
+                                                class: "flex-1 min-w-0 w-auto sm:flex-initial sm:w-48 shrink-0".to_string(),
                                                 on_change: move |val: String| {
                                                     if let Some(next_sort) = LibrarySongSort::from_navidrome_sort(&val) {
                                                         tracks_sort.set(next_sort);
@@ -1979,7 +1979,7 @@ pub fn LibraryPage() -> Element {
                                                 disabled: offline_only || !has_navidrome,
                                                 aria_label: if is_asc { "Sort ascending, click to switch to descending" } else { "Sort descending, click to switch to ascending" },
                                                 title: if is_asc { "Ascending (click to reverse)" } else { "Descending (click to reverse)" },
-                                                class: "inline-flex items-center justify-center gap-1 min-h-[40px] py-1.5 px-3 rounded-[8px] bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default text-[12px] font-medium text-beet-text-secondary hover:text-beet-text-primary disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                class: "inline-flex items-center justify-center gap-1 min-h-[40px] py-1.5 px-3 rounded-[8px] bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default text-[12px] font-medium text-beet-text-secondary hover:text-beet-text-primary disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer shrink-0",
                                                 onclick: move |_| {
                                                     let next = !*tracks_ascending.peek();
                                                     tracks_ascending.set(next);
@@ -1995,12 +1995,12 @@ pub fn LibraryPage() -> Element {
                                         }
 
                                         // Playback & refresh actions
-                                        div { class: "flex items-center gap-2 ml-auto",
+                                        div { class: "flex items-center gap-2 w-full sm:w-auto sm:ml-auto",
                                             button {
                                                 r#type: "button",
                                                 disabled: library_tracks.is_empty() || queue_busy,
                                                 title: "{play_all_title}",
-                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-1.5 px-4 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
+                                                class: "flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[40px] py-1.5 px-4 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer whitespace-nowrap",
                                                 onclick: move |_| play_or_shuffle_tracks.call(false),
                                                 if play_all_busy {
                                                     IconLoader { size: 14 }
@@ -2014,7 +2014,7 @@ pub fn LibraryPage() -> Element {
                                                 r#type: "button",
                                                 disabled: library_tracks.is_empty() || queue_busy,
                                                 title: "{shuffle_title}",
-                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                class: "flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[40px] py-1.5 px-3.5 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer whitespace-nowrap",
                                                 onclick: move |_| play_or_shuffle_tracks.call(true),
                                                 if shuffle_busy {
                                                     IconLoader { size: 14 }
@@ -2030,7 +2030,7 @@ pub fn LibraryPage() -> Element {
                                                     disabled: tracks_loading() || tracks_loading_more() || offline_only,
                                                     aria_label: "Refresh tracks",
                                                     title: "Refresh tracks",
-                                                    class: "inline-flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] py-1.5 px-3 rounded-full bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default text-[12px] font-medium text-beet-text-secondary hover:text-beet-text-primary disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                    class: "inline-flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] py-1.5 px-3 rounded-full bg-beet-surface border border-beet-border-subtle hover:border-beet-border-default text-[12px] font-medium text-beet-text-secondary hover:text-beet-text-primary disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer shrink-0",
                                                     onclick: move |_| load_tracks_page.call(false),
                                                     IconRefreshCw {
                                                         size: 13,
@@ -2232,7 +2232,7 @@ pub fn LibraryPage() -> Element {
                                                 button {
                                                     r#type: "button",
                                                     disabled: tracks_loading_more() || tracks_loading() || offline_only,
-                                                    class: "inline-flex items-center justify-center gap-1.5 min-h-[36px] py-1.5 px-5 rounded-full bg-beet-surface-high hover:bg-beet-surface-highest border border-beet-border-default text-[13px] font-medium text-beet-text-primary disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                    class: "inline-flex items-center justify-center gap-1.5 max-w-full min-h-[36px] py-1.5 px-4 sm:px-5 rounded-full bg-beet-surface-high hover:bg-beet-surface-highest border border-beet-border-default text-[12px] sm:text-[13px] font-medium text-beet-text-primary disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                                     onclick: move |_| load_tracks_page.call(true),
                                                     if tracks_loading_more() {
                                                         IconLoader { size: 14 }
@@ -2496,7 +2496,7 @@ fn PlaylistGridCard(
         div {
             role: "button",
             tabindex: "0",
-            class: "group relative p-4 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer flex items-center justify-between gap-3",
+            class: "group relative p-3.5 sm:p-4 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer flex items-center justify-between gap-2.5 sm:gap-3",
             onclick: move |_| on_open.call(pid_open.clone()),
             onkeydown: move |evt: KeyboardEvent| {
                 if matches!(evt.key(), Key::Escape) && menu_open {
@@ -2511,7 +2511,7 @@ fn PlaylistGridCard(
                     on_open.call(pid_key.clone());
                 }
             },
-            div { class: "flex items-center gap-3 min-w-0",
+            div { class: "flex items-center gap-3 flex-1 min-w-0",
                 div { class: "w-11 h-11 rounded-[8px] overflow-hidden border border-beet-border-subtle flex items-center justify-center shrink-0",
                     PlaylistArtwork {
                         mix_slug,
@@ -2588,7 +2588,7 @@ fn PlaylistGridCard(
                             div {
                                 role: "menu",
                                 aria_label: format!("Options for {}", playlist.name),
-                                class: "absolute right-0 top-full mt-1 z-50 w-48 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                class: "absolute right-0 top-full mt-1 z-50 w-48 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                 onclick: move |evt: MouseEvent| evt.stop_propagation(),
                                 onkeydown: move |evt: KeyboardEvent| {
                                     if matches!(evt.key(), Key::Enter)

@@ -166,7 +166,7 @@ fn DetailTrackSortBar(
                     value: sort.as_key().to_string(),
                     options: DetailTrackSort::select_options(),
                     aria_label: format!("Sort {title}"),
-                    class: "w-40 sm:w-44 shrink-0".to_string(),
+                    class: "w-36 sm:w-44 shrink-0".to_string(),
                     on_change: move |val: String| on_change.call(DetailTrackSort::from_key(&val)),
                 }
             }
@@ -203,9 +203,9 @@ fn OfflineSaveButton(
 
     let disabled = playable.is_empty() || is_caching_any || (offline_only && !all_cached);
     let btn_class = if all_cached {
-        "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/35 text-beet-leaf-text hover:brightness-110 text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer"
+        "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/35 text-beet-leaf-text hover:brightness-110 text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer"
     } else {
-        "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer"
+        "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer"
     };
     let tooltip = if all_cached {
         "Saved for offline playback — click to remove from offline cache"
@@ -446,7 +446,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
     let links_snapshot = track_links.read().clone();
 
     rsx! {
-        div { class: "space-y-6",
+        div { class: "space-y-4 sm:space-y-6",
             div { class: "flex items-center justify-between gap-2",
                 DetailBackPill {}
             }
@@ -495,8 +495,8 @@ pub fn PlaylistDetailPage(id: String) -> Element {
 
                     rsx! {
                         // Playlist Header
-                        section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-end gap-5",
-                            div { class: "w-28 h-28 sm:w-36 sm:h-36 rounded-[12px] overflow-hidden border border-beet-border-subtle flex items-center justify-center shrink-0 shadow-xl",
+                        section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-4 sm:p-6 flex flex-col sm:flex-row items-start sm:items-end gap-4 sm:gap-5",
+                            div { class: "w-24 h-24 sm:w-36 sm:h-36 rounded-[12px] overflow-hidden border border-beet-border-subtle flex items-center justify-center shrink-0 shadow-xl",
                                 PlaylistArtwork {
                                     mix_slug,
                                     cover_art_url: pl_cover_url,
@@ -506,7 +506,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                 }
                             }
 
-                            div { class: "flex-1 min-w-0 space-y-2.5",
+                            div { class: "w-full sm:flex-1 min-w-0 space-y-2.5",
                                 div { class: "flex flex-wrap items-center gap-2",
                                     span { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-beet-surface border border-beet-border-subtle text-beet-text-tertiary",
                                         if let Some(tag) = pl.category.badge_label() {
@@ -549,11 +549,11 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                 }
 
                                 // Action Row: Play All, Shuffle All, Save Offline, Start Radio, `...` menu
-                                div { class: "flex flex-wrap items-center gap-2.5 pt-1",
+                                div { class: "flex flex-wrap items-center gap-2 sm:gap-2.5 pt-1",
                                     button {
                                         r#type: "button",
                                         disabled: display_tracks.is_empty(),
-                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-4 sm:px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] sm:text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_play.is_empty() {
                                                 player.play_queue(tracks_for_play.clone(), 0);
@@ -566,7 +566,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                     button {
                                         r#type: "button",
                                         disabled: display_tracks.is_empty(),
-                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_shuffle.is_empty() {
                                                 let mut shuffled = tracks_for_shuffle.clone();
@@ -594,7 +594,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                                 r#type: "button",
                                                 disabled: offline_only,
                                                 title: "Start radio from this playlist",
-                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                                 onclick: move |_| {
                                                     studio.start_entity_radio(
                                                         SeedRadioType::Playlist,
@@ -638,7 +638,7 @@ pub fn PlaylistDetailPage(id: String) -> Element {
                                             div {
                                                 role: "menu",
                                                 aria_label: "Playlist options",
-                                                class: "absolute left-0 sm:left-auto sm:right-0 top-full mt-2 z-50 w-52 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                                class: "absolute right-0 top-full mt-2 z-50 w-52 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                                 if is_static_editable {
                                                     button {
                                                         r#type: "button",
@@ -1144,7 +1144,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
     let links_snapshot = track_links.read().clone();
 
     rsx! {
-        div { class: "space-y-6",
+        div { class: "space-y-4 sm:space-y-6",
             DetailBackPill {}
 
             if loading() && album.read().is_none() {
@@ -1181,8 +1181,8 @@ pub fn AlbumDetailPage(id: String) -> Element {
                         .collect();
 
                     rsx! {
-                        section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-end gap-5",
-                            div { class: "w-32 h-32 sm:w-40 sm:h-40 rounded-[12px] overflow-hidden bg-beet-surface border border-beet-border-subtle flex items-center justify-center shrink-0 shadow-xl",
+                        section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-4 sm:p-6 flex flex-col sm:flex-row items-start sm:items-end gap-4 sm:gap-5",
+                            div { class: "w-28 h-28 sm:w-40 sm:h-40 rounded-[12px] overflow-hidden bg-beet-surface border border-beet-border-subtle flex items-center justify-center shrink-0 shadow-xl",
                                 if let Some(url) = alb.cover_art_url.as_deref().filter(|_| !art_failed()) {
                                     img {
                                         src: "{url}",
@@ -1195,7 +1195,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                 }
                             }
 
-                            div { class: "flex-1 min-w-0 space-y-2.5",
+                            div { class: "w-full sm:flex-1 min-w-0 space-y-2.5",
                                 span { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-beet-surface border border-beet-border-subtle text-beet-text-tertiary",
                                     "ALBUM"
                                 }
@@ -1226,11 +1226,11 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                     }
                                 }
 
-                                div { class: "flex flex-wrap items-center gap-2.5 pt-1",
+                                div { class: "flex flex-wrap items-center gap-2 sm:gap-2.5 pt-1",
                                     button {
                                         r#type: "button",
                                         disabled: display_tracks.is_empty(),
-                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-4 sm:px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] sm:text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_play.is_empty() {
                                                 player.play_queue(tracks_for_play.clone(), 0);
@@ -1242,7 +1242,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                     button {
                                         r#type: "button",
                                         disabled: display_tracks.is_empty(),
-                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_shuffle.is_empty() {
                                                 let mut shuffled = tracks_for_shuffle.clone();
@@ -1269,7 +1269,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                                 r#type: "button",
                                                 disabled: offline_only,
                                                 title: "Start radio from this album",
-                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                                class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                                 onclick: move |_| {
                                                     studio.start_entity_radio(
                                                         SeedRadioType::Album,
@@ -1343,7 +1343,7 @@ pub fn AlbumDetailPage(id: String) -> Element {
                                                     div {
                                                         role: "menu",
                                                         aria_label: "Album options",
-                                                        class: "absolute left-0 sm:left-auto sm:right-0 top-full mt-2 z-50 w-52 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                                        class: "absolute right-0 top-full mt-2 z-50 w-52 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                                         button {
                                                             r#type: "button",
                                                             role: "menuitem",
@@ -1842,7 +1842,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
     });
 
     rsx! {
-        div { class: "space-y-6",
+        div { class: "space-y-4 sm:space-y-6",
             DetailBackPill {}
 
             if loading() && artist.read().is_none() {
@@ -1889,8 +1889,8 @@ pub fn ArtistDetailPage(id: String) -> Element {
                     let tracks_for_shuffle = display_tracks.clone();
 
                     rsx! {
-                        section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center gap-5",
-                            div { class: "w-28 h-28 sm:w-32 sm:h-32 rounded-full overflow-hidden bg-beet-surface border border-beet-border-subtle flex items-center justify-center shrink-0 shadow-xl",
+                        section { class: "rounded-[16px] bg-beet-surface-low border border-beet-border-subtle p-4 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center gap-4 sm:gap-5",
+                            div { class: "w-24 h-24 sm:w-32 sm:h-32 rounded-full overflow-hidden bg-beet-surface border border-beet-border-subtle flex items-center justify-center shrink-0 shadow-xl",
                                 if let Some(url) = art.cover_art_url.as_deref().filter(|_| !art_failed()) {
                                     img {
                                         src: "{url}",
@@ -1903,7 +1903,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                 }
                             }
 
-                            div { class: "flex-1 min-w-0 space-y-2.5",
+                            div { class: "w-full sm:flex-1 min-w-0 space-y-2.5",
                                 span { class: "tabular-nums-mono text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-beet-surface border border-beet-border-subtle text-beet-text-tertiary",
                                     "ARTIST"
                                 }
@@ -1918,11 +1918,11 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                     }
                                 }
 
-                                div { class: "flex flex-wrap items-center gap-2.5 pt-1",
+                                div { class: "flex flex-wrap items-center gap-2 sm:gap-2.5 pt-1",
                                     button {
                                         r#type: "button",
                                         disabled: display_tracks.is_empty(),
-                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-2 min-h-[40px] py-2 px-4 sm:px-5 rounded-full border border-transparent bg-beet-leaf-solid text-beet-leaf-ink text-[13px] sm:text-[14px] font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-[color,background-color,border-color,filter] cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_play.is_empty() {
                                                 player.play_queue(tracks_for_play.clone(), 0);
@@ -1934,7 +1934,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                     button {
                                         r#type: "button",
                                         disabled: display_tracks.is_empty(),
-                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             if !tracks_for_shuffle.is_empty() {
                                                 let mut shuffled = tracks_for_shuffle.clone();
@@ -1952,7 +1952,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                         r#type: "button",
                                         disabled: offline_only,
                                         title: "Start radio from this artist",
-                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             studio.start_entity_radio(
                                                 SeedRadioType::Artist,
@@ -1966,7 +1966,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                     }
                                     button {
                                         r#type: "button",
-                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium transition-colors cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 min-h-[40px] py-2 px-3.5 sm:px-4 rounded-full bg-beet-surface-high border border-beet-border-default text-beet-text-primary hover:bg-beet-surface-highest text-[13px] font-medium transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             studio.search_query_override.set(Some(art_name_search.clone()));
                                             nav.push(Route::SearchPage {});
@@ -1987,7 +1987,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                 h2 { class: "text-[17px] font-semibold text-beet-text-primary",
                                     "Albums"
                                 }
-                                div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                                div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4",
                                     for alb in alb_list {
                                         {
                                             let aid_open = alb.id.clone();
@@ -2007,7 +2007,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                                     key: "art-alb-{alb.id}",
                                                     role: "button",
                                                     tabindex: "0",
-                                                    class: "group relative rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default p-3 text-left transition-colors cursor-pointer space-y-2.5",
+                                                    class: "group relative rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default p-2.5 sm:p-3 text-left transition-colors cursor-pointer space-y-2 sm:space-y-2.5",
                                                     onclick: move |_| {
                                                         nav.push(Route::AlbumDetailPage { id: aid_open.clone() });
                                                     },
@@ -2092,7 +2092,7 @@ pub fn ArtistDetailPage(id: String) -> Element {
                                                                 div {
                                                                     role: "menu",
                                                                     aria_label: format!("Options for {}", alb.name),
-                                                                    class: "absolute right-0 top-full mt-1 z-50 w-44 rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                                                    class: "absolute right-0 top-full mt-1 z-50 w-44 max-w-[calc(100vw-2rem)] rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                                                     onclick: move |evt: MouseEvent| evt.stop_propagation(),
                                                                     onkeydown: move |evt: KeyboardEvent| {
                                                                         if matches!(evt.key(), Key::Enter)

@@ -602,9 +602,9 @@ pub fn TrackRow(
                             Some(stage) if stage.is_in_flight() => {
                                 let label = stage.badge_label();
                                 rsx! {
-                                    span { class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-3 rounded-full bg-beet-accent-surface border border-beet-accent/35 text-beet-accent-text tabular-nums-mono text-[11px] font-semibold tracking-wider",
-                                        IconLoader { size: 13 }
-                                        "{label}"
+                                    span { class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] max-w-[140px] sm:max-w-none px-2.5 sm:px-3 rounded-full bg-beet-accent-surface border border-beet-accent/35 text-beet-accent-text tabular-nums-mono text-[11px] font-semibold tracking-wider shrink-0",
+                                        IconLoader { size: 13, class: "shrink-0".to_string() }
+                                        span { class: "truncate", "{label}" }
                                     }
                                 }
                             }
@@ -618,7 +618,7 @@ pub fn TrackRow(
                                             r#type: "button",
                                             title: "{tip}",
                                             aria_label: format!("Pick source for {title}"),
-                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-3 rounded-full bg-beet-gold-surface border border-beet-gold/40 text-beet-gold hover:brightness-110 tabular-nums-mono text-[11px] font-semibold tracking-wider transition-[filter] duration-150 cursor-pointer",
+                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-2.5 sm:px-3 rounded-full bg-beet-gold-surface border border-beet-gold/40 text-beet-gold hover:brightness-110 tabular-nums-mono text-[11px] font-semibold tracking-wider transition-[filter] duration-150 cursor-pointer shrink-0 whitespace-nowrap",
                                             onclick: move |evt| {
                                                 evt.stop_propagation();
                                                 pick_cb.call(());
@@ -629,7 +629,7 @@ pub fn TrackRow(
                                     } else {
                                         span {
                                             title: "{tip}",
-                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-3 rounded-full bg-beet-gold-surface border border-beet-gold/40 text-beet-gold tabular-nums-mono text-[11px] font-semibold tracking-wider",
+                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-2.5 sm:px-3 rounded-full bg-beet-gold-surface border border-beet-gold/40 text-beet-gold tabular-nums-mono text-[11px] font-semibold tracking-wider shrink-0 whitespace-nowrap",
                                             IconSlidersHorizontal { size: 13 }
                                             "PICK SOURCE"
                                         }
@@ -646,7 +646,7 @@ pub fn TrackRow(
                                             r#type: "button",
                                             title: "{tip}",
                                             aria_label: format!("Retry acquiring {title}"),
-                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-3 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/35 text-beet-crimson-text hover:bg-beet-crimson-solid hover:text-beet-text-primary tabular-nums-mono text-[11px] font-semibold tracking-wider transition-colors duration-150 cursor-pointer",
+                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-2.5 sm:px-3 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/35 text-beet-crimson-text hover:bg-beet-crimson-solid hover:text-beet-text-primary tabular-nums-mono text-[11px] font-semibold tracking-wider transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap",
                                             onclick: move |evt| {
                                                 evt.stop_propagation();
                                                 acquire_cb.call(());
@@ -657,7 +657,7 @@ pub fn TrackRow(
                                     } else {
                                         span {
                                             title: "{tip}",
-                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-3 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/35 text-beet-crimson-text tabular-nums-mono text-[11px] font-semibold tracking-wider",
+                                            class: "inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-[32px] px-2.5 sm:px-3 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/35 text-beet-crimson-text tabular-nums-mono text-[11px] font-semibold tracking-wider shrink-0 whitespace-nowrap",
                                             "FAILED"
                                         }
                                     }
@@ -780,7 +780,7 @@ pub fn TrackRow(
                                     div {
                                         role: "menu",
                                         aria_label: format!("Actions for {title}"),
-                                        class: "absolute right-0 {menu_pos} z-50 w-56 max-h-[70vh] overflow-y-auto studio-scrollbar rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
+                                        class: "absolute right-0 {menu_pos} z-50 w-56 max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto studio-scrollbar rounded-[12px] bg-beet-surface-high border border-beet-border-default shadow-2xl p-1.5 space-y-0.5",
                                         onclick: move |evt: MouseEvent| evt.stop_propagation(),
 
                                         if let Some(rate_cb) = on_rate {
