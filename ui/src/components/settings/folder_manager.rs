@@ -400,7 +400,7 @@ pub fn FolderManager(
                                 "Used automatically for downloads, Discovery playlists, and shared tracks."
                             }
                         }
-                        div { class: "flex flex-wrap items-center gap-2 shrink-0",
+                        div { class: "flex flex-wrap items-center gap-2 min-w-0 max-w-full",
                             button {
                                 r#type: "button",
                                 class: COMPACT_PRIMARY_BUTTON_CLASS,

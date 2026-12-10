@@ -455,11 +455,11 @@ pub fn TrackRow(
                     }
                 }
 
-                div { class: "flex items-center gap-1.5 mt-0.5 min-w-0 text-[12px] sm:text-[13px] text-beet-text-secondary",
+                div { class: "flex items-center gap-1.5 mt-0.5 min-w-0 overflow-hidden text-[12px] sm:text-[13px] text-beet-text-secondary",
                     if let Some(artist_cb) = on_artist_click {
                         button {
                             r#type: "button",
-                            class: "shrink-0 max-w-[65%] sm:max-w-[45%] truncate hover:text-beet-text-primary hover:underline cursor-pointer text-left",
+                            class: "min-w-0 truncate hover:text-beet-text-primary hover:underline cursor-pointer text-left",
                             onclick: move |evt: MouseEvent| {
                                 evt.stop_propagation();
                                 artist_cb.call(artist_for_sub.clone());
@@ -467,7 +467,7 @@ pub fn TrackRow(
                             "{artist}"
                         }
                     } else {
-                        span { class: "shrink-0 max-w-[65%] sm:max-w-[45%] truncate", "{artist}" }
+                        span { class: "min-w-0 truncate", "{artist}" }
                     }
 
                     if let Some(ref alb) = album_for_sub {
@@ -501,8 +501,8 @@ pub fn TrackRow(
                         if let Some(urgent) = format_urgent_discovery_expiry(*days_remaining) {
                             span {
                                 title: format!("Temporary discovery track ({urgent})"),
-                                class: "sm:hidden inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-beet-gold-surface border border-beet-gold/35 text-beet-gold tabular-nums-mono text-[11px] font-semibold shrink-0 leading-none",
-                                IconClock { size: 10 }
+                                class: "sm:hidden inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-beet-gold-surface border border-beet-gold/35 text-beet-gold tabular-nums-mono text-[10px] font-semibold shrink-0 leading-none",
+                                IconClock { size: 9 }
                                 "{urgent}"
                             }
                         }
@@ -565,18 +565,18 @@ pub fn TrackRow(
                     }
                     TrackRowState::PendingDiscovery { .. } => {
                         rsx! {
-                            div { class: "flex items-center gap-3",
+                            div { class: "flex items-center gap-1.5 sm:gap-2.5",
                                 if let Some(drop_cb) = on_drop {
                                     button {
                                         r#type: "button",
                                         aria_label: format!("Drop {title} from discovery"),
                                         title: "Drop from discovery",
-                                        class: "inline-flex items-center justify-center gap-1.5 w-10 h-10 sm:w-auto sm:h-8 sm:px-3 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/35 text-beet-crimson-text hover:bg-beet-crimson-solid hover:text-beet-text-primary text-[12px] font-semibold transition-colors duration-150 cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 w-8 h-8 sm:w-auto sm:h-8 sm:px-3 rounded-full bg-beet-crimson-surface border border-beet-crimson-text/35 text-beet-crimson-text hover:bg-beet-crimson-solid hover:text-beet-text-primary text-[12px] font-semibold transition-colors duration-150 cursor-pointer",
                                         onclick: move |evt| {
                                             evt.stop_propagation();
                                             drop_cb.call(());
                                         },
-                                        IconThumbsDown { size: 14 }
+                                        IconThumbsDown { size: 13 }
                                         span { class: "hidden sm:inline", "Drop" }
                                     }
                                 }
@@ -585,12 +585,12 @@ pub fn TrackRow(
                                         r#type: "button",
                                         aria_label: format!("Keep {title} in library"),
                                         title: "Keep in permanent library",
-                                        class: "inline-flex items-center justify-center gap-1.5 w-10 h-10 sm:w-auto sm:h-8 sm:px-3 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/35 text-beet-leaf-text hover:bg-beet-leaf-solid hover:text-beet-leaf-ink text-[12px] font-semibold transition-colors duration-150 cursor-pointer",
+                                        class: "inline-flex items-center justify-center gap-1.5 w-8 h-8 sm:w-auto sm:h-8 sm:px-3 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/35 text-beet-leaf-text hover:bg-beet-leaf-solid hover:text-beet-leaf-ink text-[12px] font-semibold transition-colors duration-150 cursor-pointer",
                                         onclick: move |evt| {
                                             evt.stop_propagation();
                                             keep_cb.call(());
                                         },
-                                        IconCheck { size: 14 }
+                                        IconCheck { size: 13 }
                                         span { class: "hidden sm:inline", "Keep" }
                                     }
                                 }
