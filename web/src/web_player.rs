@@ -4552,6 +4552,223 @@ impl Drop for EndedListenerGuard {
     }
 }
 
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+const EMBED_PLAYER_STATE_EVENT_TYPE: &str = "soulbeet-embed-player-state";
+#[cfg(target_arch = "wasm32")]
+const EMBED_PLAYER_CMD_EVENT_TYPE: &str = "soulbeet-embed-player-cmd";
+#[cfg(target_arch = "wasm32")]
+const EMBED_TIMEUPDATE_INTERVAL_MS: f64 = 1_000.0;
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmbedPlayerCmd {
+    Toggle,
+    Play,
+    Pause,
+    Next,
+    Prev,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn parse_embed_player_cmd(raw: &str) -> Option<EmbedPlayerCmd> {
+    match raw.trim() {
+        "toggle" => Some(EmbedPlayerCmd::Toggle),
+        "play" => Some(EmbedPlayerCmd::Play),
+        "pause" => Some(EmbedPlayerCmd::Pause),
+        "next" => Some(EmbedPlayerCmd::Next),
+        "prev" => Some(EmbedPlayerCmd::Prev),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct EmbedPlayerStatePayload {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub active: bool,
+    pub playing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_secs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+}
+
+impl EmbedPlayerStatePayload {
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub fn inactive() -> Self {
+        Self {
+            kind: EMBED_PLAYER_STATE_EVENT_TYPE,
+            active: false,
+            playing: false,
+            title: None,
+            artist: None,
+            album: None,
+            cover_url: None,
+            position_secs: None,
+            duration_secs: None,
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn resolve_embed_cover_url(
+    track: &PlayerTrack,
+    origin: Option<&str>,
+) -> Option<String> {
+    let raw = track
+        .cover_art_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            track
+                .cover_art_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!track.id.trim().is_empty()).then_some(track.id.trim()))
+                .map(|cid| web_cover_art_url(cid, 256))
+        })?;
+
+    if raw.starts_with("https://")
+        || raw.starts_with("http://")
+        || raw.starts_with("data:")
+        || raw.starts_with("blob:")
+        || raw.starts_with("//")
+    {
+        return Some(raw);
+    }
+
+    if let Some(orig) = origin
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty() && *s != "null")
+    {
+        if raw.starts_with('/') {
+            return Some(format!("{orig}{raw}"));
+        }
+        return Some(format!("{orig}/{raw}"));
+    }
+
+    Some(raw)
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn build_embed_player_state_payload(
+    state: &PlayerState,
+    position_secs: f64,
+    duration_secs: f64,
+    origin: Option<&str>,
+) -> EmbedPlayerStatePayload {
+    let Some(track) = state.current_track.as_ref() else {
+        return EmbedPlayerStatePayload::inactive();
+    };
+    let pos = if position_secs.is_finite() {
+        position_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let dur = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        track.duration_secs.map(f64::from).unwrap_or(0.0)
+    };
+    EmbedPlayerStatePayload {
+        kind: EMBED_PLAYER_STATE_EVENT_TYPE,
+        active: true,
+        playing: state.status.is_playing(),
+        title: Some(track.title.clone()),
+        artist: Some(track.artist.clone()),
+        album: track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        cover_url: resolve_embed_cover_url(track, origin),
+        position_secs: Some(pos),
+        duration_secs: Some(dur.max(0.0)),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn embed_parent_window() -> Option<web_sys::Window> {
+    let window = web_sys::window()?;
+    let parent = window.parent().ok().flatten()?;
+    if js_sys::Object::is(parent.as_ref(), window.as_ref()) {
+        return None;
+    }
+    Some(parent)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn embed_window_origin() -> Option<String> {
+    web_sys::window().and_then(|w| w.location().origin().ok())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn post_embed_player_state(payload: &EmbedPlayerStatePayload) {
+    let Some(parent) = embed_parent_window() else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(payload) else {
+        return;
+    };
+    let Ok(js_payload) = js_sys::JSON::parse(&json) else {
+        return;
+    };
+    let _ = parent.post_message(&js_payload, "*");
+}
+
+#[cfg(target_arch = "wasm32")]
+fn broadcast_embed_player_state(
+    state: &PlayerState,
+    position_secs: f64,
+    duration_secs: f64,
+    last_broadcast_ms: &std::cell::Cell<f64>,
+) {
+    if embed_parent_window().is_none() {
+        return;
+    }
+    let payload = build_embed_player_state_payload(
+        state,
+        position_secs,
+        duration_secs,
+        embed_window_origin().as_deref(),
+    );
+    post_embed_player_state(&payload);
+    last_broadcast_ms.set(js_sys::Date::now());
+}
+
+#[cfg(target_arch = "wasm32")]
+struct EmbedBridgeGuard {
+    cb: Option<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for EmbedBridgeGuard {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        if let Some(cb) = self.cb.take() {
+            if let Some(window) = web_sys::window() {
+                let _ = window
+                    .remove_event_listener_with_callback("message", cb.as_ref().unchecked_ref());
+            }
+        }
+        post_embed_player_state(&EmbedPlayerStatePayload::inactive());
+    }
+}
+
 /// Host provider mounting `PlayerContext`, `WebStudioContext`, HTML5 `<audio>`,
 /// `WS /api/downloads/updates`, `WS /api/ws/connect`, and initial bootstrap/discovery data.
 #[component]
@@ -4802,9 +5019,15 @@ pub fn WebStudioProvider(children: Element) -> Element {
         player_dispatcher,
     });
 
+    #[cfg(target_arch = "wasm32")]
+    let last_embed_broadcast_ms = use_hook(|| Rc::new(std::cell::Cell::new(0.0f64)));
+
     // Browser HTML5 <audio> engine
     #[cfg(feature = "web")]
-    let audio_handle: Rc<Option<WebAudioEngine>> = use_hook(|| {
+    let audio_handle: Rc<Option<WebAudioEngine>> = use_hook({
+        #[cfg(target_arch = "wasm32")]
+        let last_embed_broadcast_ms = Rc::clone(&last_embed_broadcast_ms);
+        move || {
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
@@ -4842,6 +5065,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
             let pending_autoplay_ref = Rc::clone(&pending_restore_autoplay_gen);
             let load_gen_ref = Rc::clone(&load_gen);
             let last_save_ref = Rc::clone(&last_session_save_ms);
+            #[cfg(target_arch = "wasm32")]
+            let last_embed_ref = Rc::clone(&last_embed_broadcast_ms);
             let scrobble_ref = Rc::clone(&scrobble);
             let rt = Rc::clone(&runtime);
             let boot_sig = bootstrap;
@@ -4864,6 +5089,17 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     }
                     if dur.is_finite() && dur > 0.0 {
                         dur_sig.set(dur);
+                    }
+
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let now_ms = js_sys::Date::now();
+                        if now_ms - last_embed_ref.get() >= EMBED_TIMEUPDATE_INTERVAL_MS {
+                            let st = state_sig.peek();
+                            let pos = *pos_sig.peek();
+                            let d = *dur_sig.peek();
+                            broadcast_embed_player_state(&st, pos, d, &last_embed_ref);
+                        }
                     }
 
                     let now_ms = js_sys::Date::now();
@@ -4928,6 +5164,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
             let pending_autoplay_ref = Rc::clone(&pending_restore_autoplay_gen);
             let load_gen_ref = Rc::clone(&load_gen);
             let last_save_ref = Rc::clone(&last_session_save_ms);
+            #[cfg(target_arch = "wasm32")]
+            let last_embed_ref = Rc::clone(&last_embed_broadcast_ms);
             let rt = Rc::clone(&runtime);
             let mut state_sig = player_state;
             let mut pos_sig = position_secs;
@@ -4960,6 +5198,14 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     }
                     if let Some(clamped) = applied_seek {
                         pos_sig.set(clamped);
+                    }
+
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let st = state_sig.peek();
+                        let pos = *pos_sig.peek();
+                        let d = *dur_sig.peek();
+                        broadcast_embed_player_state(&st, pos, d, &last_embed_ref);
                     }
 
                     if should_auto_resume {
@@ -5369,6 +5615,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
             listeners,
             window_listeners,
         }))
+        }
     });
 
     #[cfg(feature = "web")]
@@ -6072,6 +6319,78 @@ pub fn WebStudioProvider(children: Element) -> Element {
     }
 
     let player_ctx = PlayerContext::new(player_state, position_secs, duration_secs, dispatcher);
+
+    // Embedded iframe player bridge: listen for parent transport commands and broadcast playback state.
+    #[cfg(target_arch = "wasm32")]
+    let _embed_bridge_guard = use_hook(move || {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::JsCast;
+        if embed_parent_window().is_none() {
+            return Rc::new(EmbedBridgeGuard { cb: None });
+        }
+        let Some(window) = web_sys::window() else {
+            return Rc::new(EmbedBridgeGuard { cb: None });
+        };
+        let runtime = dioxus::core::Runtime::current();
+        let scope_id = dioxus::core::current_scope_id();
+        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+            let Ok(data) =
+                js_sys::Reflect::get(ev.as_ref(), &wasm_bindgen::JsValue::from_str("data"))
+            else {
+                return;
+            };
+            if !data.is_object() || data.is_null() {
+                return;
+            }
+            let Ok(msg_type) =
+                js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("type"))
+            else {
+                return;
+            };
+            if msg_type.as_string().as_deref() != Some(EMBED_PLAYER_CMD_EVENT_TYPE) {
+                return;
+            }
+            let Ok(cmd_val) =
+                js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("cmd"))
+            else {
+                return;
+            };
+            let Some(cmd_str) = cmd_val.as_string() else {
+                return;
+            };
+            let Some(embed_cmd) = parse_embed_player_cmd(&cmd_str) else {
+                return;
+            };
+            runtime.in_scope(scope_id, || match embed_cmd {
+                EmbedPlayerCmd::Toggle => dispatcher.call(PlayerCommand::TogglePlayPause),
+                EmbedPlayerCmd::Play => {
+                    if !player_state.peek().status.is_active() {
+                        dispatcher.call(PlayerCommand::TogglePlayPause);
+                    }
+                }
+                EmbedPlayerCmd::Pause => {
+                    if player_state.peek().status.is_active() {
+                        dispatcher.call(PlayerCommand::TogglePlayPause);
+                    }
+                }
+                EmbedPlayerCmd::Next => dispatcher.call(PlayerCommand::Next),
+                EmbedPlayerCmd::Prev => dispatcher.call(PlayerCommand::Previous),
+            });
+        });
+        let _ = window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref());
+        Rc::new(EmbedBridgeGuard { cb: Some(cb) })
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let last_embed_for_effect = Rc::clone(&last_embed_broadcast_ms);
+        use_effect(move || {
+            let state = player_state.read();
+            let pos = *position_secs.peek();
+            let dur = *duration_secs.peek();
+            broadcast_embed_player_state(&state, pos, dur, &last_embed_for_effect);
+        });
+    }
 
     // Fetch bootstrap + initial Discovery 2.0 & Navidrome library data on mount
     #[cfg(feature = "web")]
@@ -8443,5 +8762,68 @@ mod tests {
         let ids: Vec<&str> = st.queue.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["s1", "s2", "s3", "s4"]);
         assert_eq!(st.queue_index, Some(1));
+    }
+
+    #[test]
+    fn embed_player_payload_serializes_active_and_inactive_states() {
+        let empty = PlayerState::default();
+        let inactive = build_embed_player_state_payload(
+            &empty,
+            12.0,
+            180.0,
+            Some("https://music.example.test"),
+        );
+        let inactive_json: serde_json::Value =
+            serde_json::to_value(&inactive).expect("serialize inactive payload");
+        assert_eq!(
+            inactive_json,
+            serde_json::json!({
+                "type": "soulbeet-embed-player-state",
+                "active": false,
+                "playing": false,
+            })
+        );
+
+        let track = PlayerTrack {
+            id: "song-42".into(),
+            title: "Midnight Signal".into(),
+            artist: "Test Artist".into(),
+            album: Some("Night Drive".into()),
+            cover_art_id: Some("al-9".into()),
+            duration_secs: Some(215),
+            ..Default::default()
+        };
+        let mut active_state = PlayerState::default();
+        active_state.hydrate_restored_session(vec![track], 0, PlaybackStatus::Playing);
+
+        let active = build_embed_player_state_payload(
+            &active_state,
+            42.5,
+            215.0,
+            Some("https://music.example.test/"),
+        );
+        let active_json: serde_json::Value =
+            serde_json::to_value(&active).expect("serialize active payload");
+        assert_eq!(
+            active_json,
+            serde_json::json!({
+                "type": "soulbeet-embed-player-state",
+                "active": true,
+                "playing": true,
+                "title": "Midnight Signal",
+                "artist": "Test Artist",
+                "album": "Night Drive",
+                "cover_url": "https://music.example.test/api/cover-art/al-9?size=256",
+                "position_secs": 42.5,
+                "duration_secs": 215.0,
+            })
+        );
+
+        assert_eq!(parse_embed_player_cmd("toggle"), Some(EmbedPlayerCmd::Toggle));
+        assert_eq!(parse_embed_player_cmd("play"), Some(EmbedPlayerCmd::Play));
+        assert_eq!(parse_embed_player_cmd("pause"), Some(EmbedPlayerCmd::Pause));
+        assert_eq!(parse_embed_player_cmd("next"), Some(EmbedPlayerCmd::Next));
+        assert_eq!(parse_embed_player_cmd("prev"), Some(EmbedPlayerCmd::Prev));
+        assert_eq!(parse_embed_player_cmd("seek"), None);
     }
 }
