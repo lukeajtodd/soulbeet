@@ -6,8 +6,7 @@ use shared::recommendation::{ContextualMixKind, ContextualMixSummary};
 
 use crate::{
     IconActivity, IconCommand, IconCompass, IconHome, IconLibrary, IconListMusic, IconLogOut,
-    IconMoreHorizontal, IconPlus, IconRadio, IconSearch, IconSettings, IconSparkles, Logo,
-    OfflineTogglePill,
+    IconPlus, IconRadio, IconSearch, IconSettings, IconSparkles, Logo, OfflineTogglePill,
 };
 
 use super::format_mix_title;
@@ -493,7 +492,8 @@ pub fn StudioSidebar(
 }
 
 /// Sticky Center-Stage Top Bar with clickable `Ctrl+K` Command Palette trigger,
-/// global `OfflineTogglePill`, live Activity & Attention badge, and mobile Settings / Sign Out access.
+/// mobile/tablet Android-parity action row (`OfflineTogglePill`, Jam, Transfers, Settings),
+/// and live Activity & Attention badge.
 #[component]
 pub fn StudioTopBar(
     active: StudioNavSection,
@@ -514,299 +514,159 @@ pub fn StudioTopBar(
     #[props(default)] on_open_jam: Option<EventHandler<()>>,
     #[props(default)] jam_member_count: Option<usize>,
 ) -> Element {
+    let _ = on_logout;
     let settings_active = active == StudioNavSection::Settings;
-    let mut mobile_menu_open = use_signal(|| false);
-    let mobile_menu_has_badge =
-        offline_only || jam_member_count.is_some() || needs_attention_count > 0 || active_transfers_count > 0;
 
     rsx! {
         header { class: "bg-beet-canvas shrink-0 z-20 overflow-hidden safe-top",
-            div { class: "h-[52px] sm:h-[60px] lg:h-[56px] border-b border-beet-border-subtle pl-[calc(0.75rem+env(safe-area-inset-left,0px))] pr-[calc(0.75rem+env(safe-area-inset-right,0px))] sm:pl-[calc(1.5rem+env(safe-area-inset-left,0px))] sm:pr-[calc(1.5rem+env(safe-area-inset-right,0px))] flex items-center justify-between gap-2 sm:gap-3",
-                // Left: Mobile Logo + Section Title (title shown on sm+ so mobile stays uncrowded)
-            div { class: "flex items-center gap-2 sm:gap-2.5 shrink-0",
-                div { class: "lg:hidden w-[28px] h-[28px] sm:w-[32px] sm:h-[32px] shrink-0 flex items-center justify-center",
-                    Logo { size: 28, class: "w-[28px] h-[28px] sm:w-[32px] sm:h-[32px] shrink-0 block".to_string() }
-                }
-                span { class: "hidden sm:block text-[17px] font-semibold tracking-[-0.015em] text-beet-text-primary whitespace-nowrap",
-                    "{active.label()}"
-                }
-            }
-
-            // Center: Clickable Command Palette Trigger (collapsed on /search so we never show two stacked search bars)
-            if !hide_search_bar {
-                button {
-                    r#type: "button",
-                    aria_label: "Open Command Palette",
-                    class: "flex-1 min-w-0 max-w-md min-h-[38px] h-[38px] sm:min-h-[44px] sm:h-[44px] lg:min-h-[36px] lg:h-[36px] px-3 rounded-[8px] bg-beet-surface border border-beet-border-default hover:border-beet-border-strong text-beet-text-tertiary hover:text-beet-text-secondary flex items-center justify-between gap-2 overflow-hidden transition-colors cursor-pointer",
-                    onclick: move |_| on_open_palette.call(()),
-                    span { class: "flex items-center gap-2 min-w-0 overflow-hidden text-[13px]",
-                        span { class: "shrink-0 inline-flex", IconSearch { size: 15 } }
-                        span { class: "sm:hidden truncate", "Search…" }
-                        span { class: "hidden sm:inline truncate", "Jump to view, track, or command…" }
+            div { class: "h-[56px] border-b border-beet-border-subtle pl-[calc(0.75rem+env(safe-area-inset-left,0px))] pr-[calc(0.75rem+env(safe-area-inset-right,0px))] sm:pl-[calc(1.25rem+env(safe-area-inset-left,0px))] sm:pr-[calc(1.25rem+env(safe-area-inset-right,0px))] lg:pl-[calc(1.5rem+env(safe-area-inset-left,0px))] lg:pr-[calc(1.5rem+env(safe-area-inset-right,0px))] flex items-center justify-between gap-2 lg:gap-3",
+                // Left: Mobile/Tablet Logo (28px) + Section Title on all viewports
+                div { class: "flex items-center gap-2.5 min-w-0 shrink-0",
+                    div { class: "lg:hidden w-[28px] h-[28px] shrink-0 flex items-center justify-center",
+                        Logo { size: 28, class: "w-[28px] h-[28px] shrink-0 block".to_string() }
                     }
-                    span { class: "hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] bg-beet-surface-high border border-beet-border-subtle tabular-nums-mono text-[10px] font-semibold text-beet-text-secondary shrink-0",
-                        IconCommand { size: 10 }
-                        "K"
+                    span { class: "text-[18px] font-bold tracking-[-0.015em] text-beet-text-primary whitespace-nowrap truncate",
+                        "{active.label()}"
                     }
                 }
-            } else {
-                div { class: "flex-1" }
-            }
 
-            // Right: Compact Command Palette (on /search), Culture Pill, Offline Toggle, Active Transfers, Mobile Settings & Sign Out
-            div { class: "flex items-center gap-1.5 sm:gap-2 shrink-0",
-                if hide_search_bar {
+                // Center: Clickable Command Palette Trigger (desktop lg+ only; mobile has Search tab in bottom nav)
+                if !hide_search_bar {
                     button {
                         r#type: "button",
                         aria_label: "Open Command Palette",
-                        title: "Command Palette (Ctrl+K)",
-                        class: "inline-flex items-center justify-center gap-1 min-w-[38px] min-h-[38px] h-[38px] sm:min-w-[44px] sm:min-h-[44px] sm:h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-3 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high tabular-nums-mono text-[11px] font-semibold cursor-pointer transition-colors shrink-0",
+                        class: "hidden lg:flex flex-1 min-w-0 max-w-md min-h-[36px] h-[36px] px-3 rounded-[8px] bg-beet-surface border border-beet-border-default hover:border-beet-border-strong text-beet-text-tertiary hover:text-beet-text-secondary items-center justify-between gap-2 overflow-hidden transition-colors cursor-pointer",
                         onclick: move |_| on_open_palette.call(()),
-                        IconCommand { size: 12 }
-                        "K"
-                    }
-                }
-                if let Some(badge) = culture_badge.as_deref().filter(|b| !b.is_empty()) {
-                    span { class: "hidden xl:inline-flex items-center px-3 h-[36px] rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] font-semibold text-beet-text-secondary",
-                        "{badge}"
-                    }
-                }
-
-                // Tablet (sm..lg): full inline Offline toggle pill; on < sm moved into overflow menu to keep header roomy
-                if show_offline_toggle {
-                    div { class: "hidden sm:block lg:hidden shrink-0",
-                        OfflineTogglePill {
-                            offline_only,
-                            on_toggle: move |next| on_toggle_offline.call(next),
-                            cached_tracks,
-                            cache_size_label: cache_size_label.clone(),
-                            compact: true,
-                            height_class: Some("min-h-[44px] h-[44px]".to_string()),
+                        span { class: "flex items-center gap-2 min-w-0 overflow-hidden text-[13px]",
+                            span { class: "shrink-0 inline-flex", IconSearch { size: 15 } }
+                            span { class: "truncate", "Jump to view, track, or command…" }
+                        }
+                        span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] bg-beet-surface-high border border-beet-border-subtle tabular-nums-mono text-[10px] font-semibold text-beet-text-secondary shrink-0",
+                            IconCommand { size: 10 }
+                            "K"
                         }
                     }
+                } else {
+                    div { class: "hidden lg:block flex-1" }
                 }
 
-                // Jam button: always shown on sm+, shown on < sm only when actively in a Jam
-                if let Some(jam_cb) = on_open_jam {
-                    button {
-                        r#type: "button",
-                        aria_label: "Soulbeet Jam",
-                        title: if let Some(count) = jam_member_count {
-                            format!("Active Jam ({count} listening)")
-                        } else {
-                            "Start or join a Jam".to_string()
-                        },
-                        class: if jam_member_count.is_some() {
-                            "inline-flex items-center justify-center gap-1.5 min-w-[38px] min-h-[38px] h-[38px] sm:min-w-[44px] sm:min-h-[44px] sm:h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-2.5 sm:px-3 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/40 hover:brightness-110 text-beet-leaf-text tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-colors shrink-0"
-                        } else {
-                            "hidden sm:inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-3 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high text-[12px] font-medium cursor-pointer transition-colors shrink-0"
-                        },
-                        onclick: move |_| jam_cb.call(()),
-                        if let Some(count) = jam_member_count {
-                            span { class: "w-2 h-2 rounded-full bg-beet-leaf-solid animate-pulse shrink-0" }
-                            span { "Jam · {count}" }
-                        } else {
-                            IconRadio { size: 14 }
-                            span { class: "hidden sm:inline", "Jam" }
+                // Right: Compact Command Palette (lg+ on /search), Culture Pill, Jam, Transfers, Offline Pill (< lg), Settings (< lg)
+                div { class: "flex items-center gap-1.5 lg:gap-2 shrink-0",
+                    if hide_search_bar {
+                        button {
+                            r#type: "button",
+                            aria_label: "Open Command Palette",
+                            title: "Command Palette (Ctrl+K)",
+                            class: "hidden lg:inline-flex items-center justify-center gap-1 min-h-[36px] h-[36px] px-3 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high tabular-nums-mono text-[11px] font-semibold cursor-pointer transition-colors shrink-0",
+                            onclick: move |_| on_open_palette.call(()),
+                            IconCommand { size: 12 }
+                            "K"
                         }
                     }
-                }
-
-                // Transfers button: always shown on sm+, shown on < sm only when transfers are active or need attention
-                button {
-                    r#type: "button",
-                    aria_label: "Active transfers drawer",
-                    title: if needs_attention_count > 0 {
-                        format!("{needs_attention_count} transfers need attention")
-                    } else {
-                        "Active transfers & imports".to_string()
-                    },
-                    onmounted: move |evt| {
-                        if let Some(cb) = &on_downloads_toggle_mounted {
-                            cb.call(evt.data());
+                    if let Some(badge) = culture_badge.as_deref().filter(|b| !b.is_empty()) {
+                        span { class: "hidden xl:inline-flex items-center px-3 h-[36px] rounded-full bg-beet-surface-low border border-beet-border-subtle tabular-nums-mono text-[11px] font-semibold text-beet-text-secondary",
+                            "{badge}"
                         }
-                    },
-                    class: if needs_attention_count > 0 {
-                        "inline-flex items-center justify-center gap-1.5 min-w-[38px] min-h-[38px] h-[38px] sm:min-w-[44px] sm:min-h-[44px] sm:h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-2.5 sm:px-3 rounded-full bg-beet-gold-surface border border-beet-gold/45 hover:border-beet-gold/65 hover:brightness-110 text-beet-gold tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-[color,background-color,border-color,filter] shrink-0"
-                    } else if active_transfers_count > 0 {
-                        "inline-flex items-center justify-center gap-1.5 min-w-[38px] min-h-[38px] h-[38px] sm:min-w-[44px] sm:min-h-[44px] sm:h-[44px] lg:min-w-0 lg:min-h-[36px] lg:h-[36px] px-2.5 sm:px-3 rounded-full bg-beet-accent-surface border border-beet-accent/35 hover:border-beet-accent/50 hover:brightness-110 text-beet-accent-text tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-[color,background-color,border-color,filter] shrink-0"
-                    } else {
-                        "hidden sm:inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] h-[44px] px-3 lg:min-w-0 lg:min-h-[36px] lg:h-[36px] rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high text-[12px] font-medium cursor-pointer transition-colors shrink-0"
-                    },
-                    onclick: move |_| on_open_downloads.call(()),
-                    IconActivity { size: 15 }
-                    if needs_attention_count > 0 {
-                        span { class: "sm:hidden leading-none", "{needs_attention_count}" }
-                        span { class: "hidden sm:inline",
-                            if active_transfers_count > 0 {
-                                "{needs_attention_count} Attention · {active_transfers_count} Active"
+                    }
+
+                    // Jam button: 36px icon-only when idle on < lg, compact Jam · N pill when active, full pill on lg+
+                    if let Some(jam_cb) = on_open_jam {
+                        button {
+                            r#type: "button",
+                            aria_label: "Soulbeet Jam",
+                            title: if let Some(count) = jam_member_count {
+                                format!("Active Jam ({count} listening)")
                             } else {
-                                "{needs_attention_count} Attention"
-                            }
-                        }
-                    } else if active_transfers_count > 0 {
-                        span { class: "sm:hidden leading-none", "{active_transfers_count}" }
-                        span { class: "hidden sm:inline", "{active_transfers_count} Active" }
-                    } else {
-                        span { class: "hidden sm:inline", "Transfers" }
-                    }
-                }
-
-                if let Some(settings_cb) = on_open_settings {
-                    a {
-                        href: "{StudioNavSection::Settings.href()}",
-                        aria_label: "Settings",
-                        aria_current: if settings_active { Some("page") } else { None },
-                        title: "Settings",
-                        class: if settings_active {
-                            "hidden sm:inline-flex lg:hidden min-w-[44px] min-h-[44px] w-[44px] h-[44px] rounded-full items-center justify-center bg-beet-leaf-surface border border-beet-leaf-solid/40 text-beet-leaf-text transition-colors cursor-pointer shrink-0"
-                        } else {
-                            "hidden sm:inline-flex lg:hidden min-w-[44px] min-h-[44px] w-[44px] h-[44px] rounded-full items-center justify-center bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high transition-colors cursor-pointer shrink-0"
-                        },
-                        onclick: move |evt| {
-                            evt.prevent_default();
-                            settings_cb.call(());
-                        },
-                        IconSettings { size: 18 }
-                    }
-                }
-
-                if let Some(logout_cb) = on_logout {
-                    button {
-                        r#type: "button",
-                        aria_label: "Sign out",
-                        title: "Sign out",
-                        class: "hidden sm:inline-flex lg:hidden min-w-[44px] min-h-[44px] w-[44px] h-[44px] rounded-full items-center justify-center bg-beet-surface border border-beet-border-default text-beet-text-tertiary hover:text-beet-crimson-text hover:bg-beet-crimson-surface transition-colors cursor-pointer shrink-0",
-                        onclick: move |_| logout_cb.call(()),
-                        IconLogOut { size: 17 }
-                    }
-                }
-
-                // Mobile (< sm) Overflow Menu button: consolidates Online/Offline, Jam, Transfers, Settings & Sign Out
-                button {
-                    r#type: "button",
-                    aria_label: "More options",
-                    aria_expanded: if mobile_menu_open() { "true" } else { "false" },
-                    title: "More options",
-                    class: "sm:hidden relative inline-flex items-center justify-center w-[38px] h-[38px] min-w-[38px] min-h-[38px] rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high transition-colors cursor-pointer shrink-0",
-                    onclick: move |_| mobile_menu_open.toggle(),
-                    IconMoreHorizontal { size: 18 }
-                    if mobile_menu_has_badge {
-                        span {
-                            class: if needs_attention_count > 0 {
-                                "absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-beet-gold"
-                            } else if offline_only {
-                                "absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-beet-gold"
-                            } else {
-                                "absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-beet-leaf-solid"
+                                "Start or join a Jam".to_string()
                             },
-                        }
-                    }
-                }
-            }
-            }
-        }
-
-        // Mobile (< sm) Overflow Popover Menu
-        if mobile_menu_open() {
-            div {
-                class: "sm:hidden fixed inset-0 z-40 bg-black/40",
-                onclick: move |_| mobile_menu_open.set(false),
-            }
-            div {
-                class: "sm:hidden fixed top-[calc(54px+env(safe-area-inset-top,0px))] right-3 z-50 w-56 rounded-[12px] bg-beet-surface-high border border-beet-border-strong shadow-2xl p-1.5 flex flex-col gap-1",
-                if show_offline_toggle {
-                    button {
-                        r#type: "button",
-                        class: "w-full px-3 py-2.5 rounded-[8px] hover:bg-beet-surface text-left flex items-center justify-between gap-2 text-[13px] font-medium text-beet-text-primary cursor-pointer transition-colors",
-                        onclick: move |_| {
-                            on_toggle_offline.call(!offline_only);
-                            mobile_menu_open.set(false);
-                        },
-                        span { class: "flex items-center gap-2.5",
-                            span {
-                                class: if offline_only {
-                                    "w-2 h-2 rounded-full bg-beet-gold shrink-0"
-                                } else {
-                                    "w-2 h-2 rounded-full bg-beet-leaf-solid shrink-0"
-                                },
-                            }
-                            if offline_only { "Offline Mode" } else { "Online" }
-                        }
-                        if let Some(count) = cached_tracks {
-                            span { class: "text-[11px] text-beet-text-tertiary tabular-nums-mono",
-                                "{count} cached"
-                            }
-                        }
-                    }
-                }
-                if let Some(jam_cb) = on_open_jam {
-                    button {
-                        r#type: "button",
-                        class: "w-full px-3 py-2.5 rounded-[8px] hover:bg-beet-surface text-left flex items-center justify-between gap-2 text-[13px] font-medium text-beet-text-primary cursor-pointer transition-colors",
-                        onclick: move |_| {
-                            mobile_menu_open.set(false);
-                            jam_cb.call(());
-                        },
-                        span { class: "flex items-center gap-2.5",
-                            IconRadio { size: 15 }
-                            if let Some(count) = jam_member_count {
-                                "Active Jam ({count})"
+                            class: if jam_member_count.is_some() {
+                                "inline-flex items-center justify-center gap-1.5 h-[32px] lg:h-[36px] px-2.5 lg:px-3 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/40 hover:brightness-110 text-beet-leaf-text tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-colors shrink-0"
                             } else {
-                                "Soulbeet Jam"
+                                "inline-flex items-center justify-center w-[36px] h-[36px] lg:w-auto lg:h-[36px] lg:px-3 lg:gap-1.5 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high text-[12px] font-medium cursor-pointer transition-colors shrink-0"
+                            },
+                            onclick: move |_| jam_cb.call(()),
+                            if let Some(count) = jam_member_count {
+                                span { class: "w-2 h-2 rounded-full bg-beet-leaf-solid animate-pulse shrink-0" }
+                                span { "Jam · {count}" }
+                            } else {
+                                IconRadio { size: 15 }
+                                span { class: "hidden lg:inline", "Jam" }
                             }
                         }
                     }
-                }
-                button {
-                    r#type: "button",
-                    class: "w-full px-3 py-2.5 rounded-[8px] hover:bg-beet-surface text-left flex items-center justify-between gap-2 text-[13px] font-medium text-beet-text-primary cursor-pointer transition-colors",
-                    onclick: move |_| {
-                        mobile_menu_open.set(false);
-                        on_open_downloads.call(());
-                    },
-                    span { class: "flex items-center gap-2.5",
-                        IconActivity { size: 15 }
-                        "Transfers"
-                    }
-                    if needs_attention_count > 0 {
-                        span { class: "px-1.5 py-0.5 rounded-full bg-beet-gold-surface text-beet-gold text-[11px] font-semibold tabular-nums-mono",
-                            "{needs_attention_count}"
-                        }
-                    } else if active_transfers_count > 0 {
-                        span { class: "px-1.5 py-0.5 rounded-full bg-beet-accent-surface text-beet-accent-text text-[11px] font-semibold tabular-nums-mono",
-                            "{active_transfers_count}"
-                        }
-                    }
-                }
-                if let Some(settings_cb) = on_open_settings {
-                    a {
-                        href: "{StudioNavSection::Settings.href()}",
-                        class: if settings_active {
-                            "w-full px-3 py-2.5 rounded-[8px] bg-beet-leaf-surface text-beet-leaf-text text-left flex items-center gap-2.5 text-[13px] font-medium cursor-pointer transition-colors"
-                        } else {
-                            "w-full px-3 py-2.5 rounded-[8px] hover:bg-beet-surface text-left flex items-center gap-2.5 text-[13px] font-medium text-beet-text-primary cursor-pointer transition-colors"
-                        },
-                        onclick: move |evt| {
-                            evt.prevent_default();
-                            mobile_menu_open.set(false);
-                            settings_cb.call(());
-                        },
-                        IconSettings { size: 15 }
-                        "Settings"
-                    }
-                }
-                if let Some(logout_cb) = on_logout {
-                    div { class: "my-0.5 border-t border-beet-border-subtle" }
+
+                    // Transfers / Activity button: 36px icon-only when idle on < lg, compact badge pill when active/attention
                     button {
                         r#type: "button",
-                        class: "w-full px-3 py-2.5 rounded-[8px] hover:bg-beet-crimson-surface text-left flex items-center gap-2.5 text-[13px] font-medium text-beet-text-secondary hover:text-beet-crimson-text cursor-pointer transition-colors",
-                        onclick: move |_| {
-                            mobile_menu_open.set(false);
-                            logout_cb.call(());
+                        aria_label: "Active transfers drawer",
+                        title: if needs_attention_count > 0 {
+                            format!("{needs_attention_count} transfers need attention")
+                        } else {
+                            "Active transfers & imports".to_string()
                         },
-                        IconLogOut { size: 15 }
-                        "Sign out"
+                        onmounted: move |evt| {
+                            if let Some(cb) = &on_downloads_toggle_mounted {
+                                cb.call(evt.data());
+                            }
+                        },
+                        class: if needs_attention_count > 0 {
+                            "inline-flex items-center justify-center gap-1.5 h-[32px] lg:h-[36px] px-2.5 lg:px-3 rounded-full bg-beet-gold-surface border border-beet-gold/45 hover:border-beet-gold/65 hover:brightness-110 text-beet-gold tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-[color,background-color,border-color,filter] shrink-0"
+                        } else if active_transfers_count > 0 {
+                            "inline-flex items-center justify-center gap-1.5 h-[32px] lg:h-[36px] px-2.5 lg:px-3 rounded-full bg-beet-accent-surface border border-beet-accent/35 hover:border-beet-accent/50 hover:brightness-110 text-beet-accent-text tabular-nums-mono text-[12px] font-semibold cursor-pointer transition-[color,background-color,border-color,filter] shrink-0"
+                        } else {
+                            "inline-flex items-center justify-center w-[36px] h-[36px] lg:w-auto lg:h-[36px] lg:px-3 lg:gap-1.5 rounded-full bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high text-[12px] font-medium cursor-pointer transition-colors shrink-0"
+                        },
+                        onclick: move |_| on_open_downloads.call(()),
+                        IconActivity { size: 15 }
+                        if needs_attention_count > 0 {
+                            span { class: "lg:hidden leading-none", "{needs_attention_count}" }
+                            span { class: "hidden lg:inline",
+                                if active_transfers_count > 0 {
+                                    "{needs_attention_count} Attention · {active_transfers_count} Active"
+                                } else {
+                                    "{needs_attention_count} Attention"
+                                }
+                            }
+                        } else if active_transfers_count > 0 {
+                            span { class: "lg:hidden leading-none", "{active_transfers_count}" }
+                            span { class: "hidden lg:inline", "{active_transfers_count} Active" }
+                        } else {
+                            span { class: "hidden lg:inline", "Transfers" }
+                        }
+                    }
+
+                    // Compact Online / Offline pill on < lg (lg+ displays OfflineTogglePill in StudioSidebar)
+                    if show_offline_toggle {
+                        div { class: "lg:hidden shrink-0",
+                            OfflineTogglePill {
+                                offline_only,
+                                on_toggle: move |next| on_toggle_offline.call(next),
+                                cached_tracks,
+                                cache_size_label: cache_size_label.clone(),
+                                compact: true,
+                                height_class: Some("h-[32px] min-h-[32px]".to_string()),
+                            }
+                        }
+                    }
+
+                    // Settings gear icon on < lg
+                    if let Some(settings_cb) = on_open_settings {
+                        a {
+                            href: "{StudioNavSection::Settings.href()}",
+                            aria_label: "Settings",
+                            aria_current: if settings_active { Some("page") } else { None },
+                            title: "Settings",
+                            class: if settings_active {
+                                "inline-flex lg:hidden w-[36px] h-[36px] rounded-full items-center justify-center bg-beet-leaf-surface border border-beet-leaf-solid/40 text-beet-leaf-text transition-colors cursor-pointer shrink-0"
+                            } else {
+                                "inline-flex lg:hidden w-[36px] h-[36px] rounded-full items-center justify-center bg-beet-surface border border-beet-border-default text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high transition-colors cursor-pointer shrink-0"
+                            },
+                            onclick: move |evt| {
+                                evt.prevent_default();
+                                settings_cb.call(());
+                            },
+                            IconSettings { size: 17 }
+                        }
                     }
                 }
             }
@@ -1080,9 +940,11 @@ mod tests {
                         active: StudioNavSection::Home,
                         offline_only: false,
                         on_toggle_offline: |_| {},
+                        show_offline_toggle: true,
                         on_open_palette: |_| {},
                         on_open_downloads: |_| {},
                         on_open_settings: Some(EventHandler::new(|_| {})),
+                        on_open_jam: Some(EventHandler::new(|_| {})),
                         active_transfers_count: 1,
                         needs_attention_count: 2,
                     }
@@ -1094,8 +956,10 @@ mod tests {
         assert!(html.contains("bg-beet-gold-surface"), "{html}");
         assert!(html.contains("2 Attention"), "{html}");
         assert!(html.contains("aria-label=\"Settings\""), "{html}");
-        assert!(html.contains("min-w-[44px] min-h-[44px]"), "{html}");
+        assert!(html.contains("w-[36px] h-[36px]"), "{html}");
+        assert!(html.contains("h-[32px] min-h-[32px]"), "{html}");
+        assert!(html.contains("hidden lg:flex"), "{html}");
         assert!(html.contains("safe-top"), "{html}");
-        assert!(html.contains("h-[60px]"), "{html}");
+        assert!(html.contains("h-[56px]"), "{html}");
     }
 }

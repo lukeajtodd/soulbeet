@@ -42,6 +42,11 @@ pub fn OfflineTogglePill(
     };
 
     let height_cls = height_class.as_deref().unwrap_or("min-h-[36px] h-[36px]");
+    let size_cls = if compact {
+        "gap-1.5 px-2.5 text-[12px]"
+    } else {
+        "gap-2 px-3 text-[13px]"
+    };
     let telemetry = format_offline_telemetry(cached_tracks, cache_size_label.as_deref(), compact);
 
     let tooltip = if offline_only {
@@ -57,11 +62,16 @@ pub fn OfflineTogglePill(
             aria_checked: if offline_only { "true" } else { "false" },
             aria_label: "{tooltip}",
             title: "{tooltip}",
-            class: "inline-flex items-center gap-2 rounded-full border px-3 {height_cls} text-[13px] font-medium transition-[color,background-color,border-color] duration-150 cursor-pointer shrink-0 {surface_class} {class}",
+            class: "inline-flex items-center rounded-full border {size_cls} {height_cls} font-medium transition-[color,background-color,border-color] duration-150 cursor-pointer shrink-0 {surface_class} {class}",
             onclick: move |_| on_toggle.call(!offline_only),
             if offline_only {
-                IconWifiOff { size: 15 }
-                span { "Offline Only" }
+                if compact {
+                    span { class: "w-2 h-2 rounded-full shrink-0 bg-beet-gold", aria_hidden: "true" }
+                    span { "Offline" }
+                } else {
+                    IconWifiOff { size: 15 }
+                    span { "Offline Only" }
+                }
             } else {
                 span { class: "w-2 h-2 rounded-full shrink-0 bg-beet-leaf-glow", aria_hidden: "true" }
                 span { "Online" }
@@ -127,5 +137,19 @@ mod tests {
         assert!(offline_html.contains("bg-beet-gold-surface"), "{offline_html}");
         assert!(offline_html.contains("text-beet-gold"), "{offline_html}");
         assert!(!offline_html.contains("amber-"), "{offline_html}");
+
+        let mut compact_offline_dom = VirtualDom::new(|| {
+            rsx! {
+                OfflineTogglePill {
+                    offline_only: true,
+                    compact: true,
+                    on_toggle: |_| {},
+                }
+            }
+        });
+        compact_offline_dom.rebuild_in_place();
+        let compact_offline_html = dioxus_ssr::render(&compact_offline_dom);
+        assert!(compact_offline_html.contains(">Offline</span>"), "{compact_offline_html}");
+        assert!(compact_offline_html.contains("bg-beet-gold"), "{compact_offline_html}");
     }
 }

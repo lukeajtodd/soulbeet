@@ -644,7 +644,7 @@ pub fn HomePage() -> Element {
                         }
                     }
 
-                    div { class: "grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3",
+                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3",
                         for alb in recent_albums.iter().take(4) {
                             {
                                 let aid_open = alb.id.clone();
@@ -656,7 +656,7 @@ pub fn HomePage() -> Element {
                                         key: "home-alb-{alb.id}",
                                         role: "button",
                                         tabindex: "0",
-                                        class: "group flex items-center gap-3 p-2.5 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer",
+                                        class: "group min-w-0 flex items-center gap-2 md:gap-3 p-2 md:p-2.5 rounded-[10px] md:rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             nav.push(Route::AlbumDetailPage { id: aid_open.clone() });
                                         },
@@ -666,19 +666,19 @@ pub fn HomePage() -> Element {
                                                 nav.push(Route::AlbumDetailPage { id: aid_key.clone() });
                                             }
                                         },
-                                        div { class: "w-12 h-12 rounded-[8px] overflow-hidden bg-beet-surface-low border border-beet-border-subtle shrink-0 flex items-center justify-center",
+                                        div { class: "w-10 h-10 md:w-12 md:h-12 rounded-[6px] md:rounded-[8px] overflow-hidden bg-beet-surface-low border border-beet-border-subtle shrink-0 flex items-center justify-center",
                                             CoverImage {
                                                 src: alb.cover_art_url.clone(),
                                                 alt: alb.name.clone(),
                                                 kind: ArtFallbackKind::Album,
-                                                icon_size: 20,
+                                                icon_size: 18,
                                             }
                                         }
                                         div { class: "min-w-0 flex-1",
-                                            p { class: "text-[14px] font-semibold text-beet-text-primary truncate",
+                                            p { class: "text-[13px] md:text-[14px] font-semibold text-beet-text-primary truncate leading-tight",
                                                 "{alb.name}"
                                             }
-                                            p { class: "text-[12px] text-beet-text-secondary truncate",
+                                            p { class: "text-[11px] md:text-[12px] text-beet-text-secondary truncate leading-tight mt-0.5",
                                                 "{alb.artist}"
                                             }
                                         }
@@ -686,7 +686,7 @@ pub fn HomePage() -> Element {
                                             r#type: "button",
                                             aria_label: format!("Play {}", alb.name),
                                             title: format!("Play {}", alb.name),
-                                            class: "min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-8 sm:h-8 rounded-full bg-beet-leaf-solid text-beet-leaf-ink flex items-center justify-center opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 hover:scale-105 transition-[opacity,transform] shrink-0 cursor-pointer",
+                                            class: "w-7 h-7 md:w-8 md:h-8 rounded-full text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high md:bg-beet-leaf-solid md:text-beet-leaf-ink md:hover:bg-beet-leaf-solid md:hover:text-beet-leaf-ink flex items-center justify-center opacity-100 md:opacity-0 md:[@media(hover:none)]:opacity-100 md:group-hover:opacity-100 md:focus-visible:opacity-100 md:hover:scale-105 transition-[opacity,transform,color,background-color] shrink-0 cursor-pointer",
                                             onclick: move |evt: MouseEvent| {
                                                 evt.stop_propagation();
                                                 play_album.call((aid_play.clone(), aname.clone()));
@@ -696,7 +696,7 @@ pub fn HomePage() -> Element {
                                                     evt.stop_propagation();
                                                 }
                                             },
-                                            IconPlay { size: 13, filled: true, class: "ml-0.5".to_string() }
+                                            IconPlay { size: 12, filled: true, class: "ml-0.5".to_string() }
                                         }
                                     }
                                 }
@@ -726,7 +726,7 @@ pub fn HomePage() -> Element {
                                         key: "home-pl-{pl.id}",
                                         role: "button",
                                         tabindex: "0",
-                                        class: "group flex items-center gap-3 p-2.5 rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer",
+                                        class: "group min-w-0 flex items-center gap-2 md:gap-3 p-2 md:p-2.5 rounded-[10px] md:rounded-[12px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle hover:border-beet-border-default text-left transition-colors cursor-pointer",
                                         onclick: move |_| {
                                             nav.push(Route::PlaylistDetailPage { id: pid_open.clone() });
                                         },
@@ -736,25 +736,25 @@ pub fn HomePage() -> Element {
                                                 nav.push(Route::PlaylistDetailPage { id: pid_key.clone() });
                                             }
                                         },
-                                        div { class: "w-12 h-12 rounded-[8px] overflow-hidden border border-beet-border-subtle shrink-0 flex items-center justify-center",
+                                        div { class: "w-10 h-10 md:w-12 md:h-12 rounded-[6px] md:rounded-[8px] overflow-hidden border border-beet-border-subtle shrink-0 flex items-center justify-center",
                                             PlaylistArtwork {
                                                 mix_slug,
                                                 cover_art_url: pl_cover_url,
                                                 alt: pl.name.clone(),
                                                 svg_id_prefix: format!("home-pl-{}", pl.id),
-                                                icon_size: 20,
+                                                icon_size: 18,
                                             }
                                         }
                                         div { class: "min-w-0 flex-1",
-                                            p { class: "text-[14px] font-semibold text-beet-text-primary truncate",
+                                            p { class: "text-[13px] md:text-[14px] font-semibold text-beet-text-primary truncate leading-tight",
                                                 "{pl.name}"
                                             }
-                                            div { class: "flex items-center gap-1.5 mt-0.5",
-                                                span { class: "tabular-nums-mono text-[11px] text-beet-text-tertiary",
+                                            div { class: "flex items-center gap-1.5 mt-0.5 min-w-0",
+                                                span { class: "tabular-nums-mono text-[11px] text-beet-text-tertiary truncate leading-tight",
                                                     "{pl.song_count} {track_word}"
                                                 }
                                                 if let Some(tag) = category.badge_label() {
-                                                    span { class: "px-1.5 py-0.5 rounded-[6px] bg-beet-surface-high border border-beet-border-subtle tabular-nums-mono text-[11px] font-semibold tracking-wider text-beet-text-tertiary",
+                                                    span { class: "hidden md:inline-block px-1.5 py-0.5 rounded-[6px] bg-beet-surface-high border border-beet-border-subtle tabular-nums-mono text-[11px] font-semibold tracking-wider text-beet-text-tertiary shrink-0",
                                                         "{tag}"
                                                     }
                                                 }
@@ -764,7 +764,7 @@ pub fn HomePage() -> Element {
                                             r#type: "button",
                                             aria_label: format!("Play {}", pl.name),
                                             title: format!("Play {}", pl.name),
-                                            class: "min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-8 sm:h-8 rounded-full bg-beet-leaf-solid text-beet-leaf-ink flex items-center justify-center opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 hover:scale-105 transition-[opacity,transform] shrink-0 cursor-pointer",
+                                            class: "w-7 h-7 md:w-8 md:h-8 rounded-full text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high md:bg-beet-leaf-solid md:text-beet-leaf-ink md:hover:bg-beet-leaf-solid md:hover:text-beet-leaf-ink flex items-center justify-center opacity-100 md:opacity-0 md:[@media(hover:none)]:opacity-100 md:group-hover:opacity-100 md:focus-visible:opacity-100 md:hover:scale-105 transition-[opacity,transform,color,background-color] shrink-0 cursor-pointer",
                                             onclick: move |evt: MouseEvent| {
                                                 evt.stop_propagation();
                                                 play_playlist.call((pid_play.clone(), pname.clone()));
@@ -774,7 +774,7 @@ pub fn HomePage() -> Element {
                                                     evt.stop_propagation();
                                                 }
                                             },
-                                            IconPlay { size: 13, filled: true, class: "ml-0.5".to_string() }
+                                            IconPlay { size: 12, filled: true, class: "ml-0.5".to_string() }
                                         }
                                     }
                                 }

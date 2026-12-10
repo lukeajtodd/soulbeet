@@ -8,8 +8,8 @@ use ui::settings::{
     FolderAdminPanel, FolderManager, RemoteAccessPanel, SecurityStatusPanel, UserManager,
 };
 use ui::{
-    use_player, use_system_health, IconCloudCheck, IconInfinity, IconLibrary,
-    IconSlidersHorizontal, IconTrash2, OfflineTogglePill,
+    friendly_error, use_player, use_system_health, IconCloudCheck, IconInfinity, IconLibrary,
+    IconLogOut, IconSlidersHorizontal, IconTrash2, OfflineTogglePill,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
@@ -105,11 +105,13 @@ pub fn SsoLinkResultPage(code: String) -> Element {
 pub fn SettingsPage() -> Element {
     let mut active_tab = use_signal(SettingsTab::default);
     let mut tab_elements = use_hook(|| CopyValue::new([None::<Rc<MountedData>>, None, None]));
-    let auth = crate::auth::use_auth();
+    let mut auth = crate::auth::use_auth();
     let mut studio = crate::web_player::use_studio();
     let nav = use_navigator();
     let SettingsTabRequest(mut requested_tab) = use_context();
     let SsoLinkNotice(sso_notice) = use_context();
+    let mut sign_out_error = use_signal(|| None::<String>);
+    let mut signing_out = use_signal(|| false);
 
     use_effect(move || {
         if let Some(tab) = requested_tab() {
@@ -118,19 +120,57 @@ pub fn SettingsPage() -> Element {
         }
     });
 
+    let on_sign_out = move |_| {
+        if *signing_out.peek() {
+            return;
+        }
+        signing_out.set(true);
+        sign_out_error.set(None);
+        spawn(async move {
+            studio.flush_pending_drops_now(auth).await;
+            studio.clear_jam_session();
+            match auth.logout().await {
+                Ok(()) => {
+                    crate::web_player::clear_persisted_web_session();
+                }
+                Err(e) => {
+                    sign_out_error.set(Some(format!(
+                        "Sign-out failed, you are still signed in. {}",
+                        friendly_error(&e)
+                    )));
+                    signing_out.set(false);
+                }
+            }
+        });
+    };
+
     let active = active_tab();
     let tab_id = active.id();
 
     rsx! {
         div { class: "w-full max-w-4xl mx-auto space-y-6 text-beet-text-primary",
             header { class: "space-y-4",
-                div { class: "space-y-1",
-                    h1 { class: "text-[24px] font-bold tracking-[-0.02em] leading-[1.2] text-beet-text-primary",
-                        "Settings"
+                div { class: "flex items-start justify-between gap-3",
+                    div { class: "space-y-1 min-w-0",
+                        h1 { class: "text-[24px] font-bold tracking-[-0.02em] leading-[1.2] text-beet-text-primary",
+                            "Settings"
+                        }
+                        p { class: "text-[13px] leading-[1.4] text-beet-text-secondary",
+                            "Manage library folders, accounts, download backends, and server connections."
+                        }
                     }
-                    p { class: "text-[13px] leading-[1.4] text-beet-text-secondary",
-                        "Manage library folders, accounts, download backends, and server connections."
+                    button {
+                        r#type: "button",
+                        aria_label: "Sign out",
+                        disabled: signing_out(),
+                        class: "inline-flex items-center gap-1.5 h-[36px] px-3 rounded-full bg-beet-surface border border-beet-border-default text-[13px] font-medium text-beet-text-secondary hover:text-beet-crimson-text hover:bg-beet-crimson-surface hover:border-beet-crimson-text/30 transition-colors cursor-pointer shrink-0 disabled:opacity-50",
+                        onclick: on_sign_out,
+                        IconLogOut { size: 15 }
+                        span { if signing_out() { "Signing out..." } else { "Sign out" } }
                     }
+                }
+                if let Some(err) = sign_out_error() {
+                    p { class: "text-[13px] text-beet-crimson-text", "{err}" }
                 }
 
                 // WAI-ARIA Segmented Studio tab strip
