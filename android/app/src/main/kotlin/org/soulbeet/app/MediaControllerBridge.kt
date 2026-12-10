@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
@@ -16,6 +17,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.soulbeet.core.FfiTrack
 import org.soulbeet.media.AutoBrowseTree
 import org.soulbeet.media.CoverArtContentProvider
@@ -127,14 +130,21 @@ class MediaControllerBridge(
         }
     }
 
+    private fun isMainThread(): Boolean = Looper.myLooper() == Looper.getMainLooper()
+
     fun ensureConnected() {
         if (released) return
+        if (!isMainThread()) {
+            scope.launch(Dispatchers.Main.immediate) { ensureConnected() }
+            return
+        }
         val active = controller
-        if (active != null && active.isConnected) return
-        if (active != null && !active.isConnected) {
-            active.removeListener(playerListener)
+        val connected = active != null && runCatching { active.isConnected }.getOrDefault(false)
+        if (connected) return
+        if (active != null) {
+            runCatching { active.removeListener(playerListener) }
             controller = null
-            controllerFuture?.let { MediaController.releaseFuture(it) }
+            controllerFuture?.let { runCatching { MediaController.releaseFuture(it) } }
             controllerFuture = null
             _isConnected.value = false
         }
@@ -143,13 +153,22 @@ class MediaControllerBridge(
 
     fun connect() {
         if (released || controllerFuture != null) return
+        if (!isMainThread()) {
+            scope.launch(Dispatchers.Main.immediate) { connect() }
+            return
+        }
         val token = SessionToken(
             context,
             ComponentName(context, SoulbeetMediaLibraryService::class.java),
         )
-        val future = MediaController.Builder(context, token)
-            .setListener(controllerListener)
-            .buildAsync()
+        val future = runCatching {
+            MediaController.Builder(context, token)
+                .setListener(controllerListener)
+                .buildAsync()
+        }.getOrElse { err ->
+            android.util.Log.w("MediaControllerBridge", "Failed to build MediaController", err)
+            return
+        }
         controllerFuture = future
         future.addListener(
             {
@@ -159,43 +178,82 @@ class MediaControllerBridge(
                     return@addListener
                 }
                 if (released) {
-                    bound.release()
+                    runCatching { bound.release() }
                     return@addListener
                 }
                 controller = bound
-                bound.addListener(playerListener)
-                _isConnected.value = true
-                _shuffleEnabled.value = bound.shuffleModeEnabled
-                _repeatMode.value = bound.repeatMode
-                _playbackPositionMs.value = bound.currentPosition.coerceAtLeast(0L)
-                if (bound.isPlaying) {
-                    startPositionTicker()
+                runCatching {
+                    bound.addListener(playerListener)
+                    _isConnected.value = true
+                    _shuffleEnabled.value = bound.shuffleModeEnabled
+                    _repeatMode.value = bound.repeatMode
+                    _playbackPositionMs.value = bound.currentPosition.coerceAtLeast(0L)
+                    if (bound.isPlaying) {
+                        startPositionTicker()
+                    }
+                }.onFailure { err ->
+                    android.util.Log.w("MediaControllerBridge", "MediaController init failed", err)
                 }
             },
             ContextCompat.getMainExecutor(context),
         )
     }
 
-    private inline fun withConnectedController(block: (MediaController) -> Unit) {
+    private fun withConnectedController(block: (MediaController) -> Unit) {
         if (released) return
+        if (!isMainThread()) {
+            scope.launch(Dispatchers.Main.immediate) {
+                withConnectedController(block)
+            }
+            return
+        }
         val active = controller ?: return
-        if (!active.isConnected) return
+        val connected = runCatching { active.isConnected }.getOrDefault(false)
+        if (!connected) return
         runCatching { block(active) }.onFailure { err ->
             android.util.Log.w("MediaControllerBridge", "MediaController call failed", err)
         }
     }
 
     val currentMediaItemIndex: Int
-        get() = controller?.takeIf { !released && it.isConnected }?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0
+        get() {
+            if (released || !isMainThread()) {
+                return SoulbeetMediaRepository.shared.playbackState.value.currentIndex.coerceAtLeast(0)
+            }
+            return runCatching {
+                controller?.takeIf { it.isConnected }?.currentMediaItemIndex?.coerceAtLeast(0)
+            }.getOrNull() ?: SoulbeetMediaRepository.shared.playbackState.value.currentIndex.coerceAtLeast(0)
+        }
 
     val mediaItemCount: Int
-        get() = controller?.takeIf { !released && it.isConnected }?.mediaItemCount ?: 0
+        get() {
+            if (released || !isMainThread()) {
+                return SoulbeetMediaRepository.shared.playbackState.value.queueTrackIds.size
+            }
+            return runCatching {
+                controller?.takeIf { it.isConnected }?.mediaItemCount
+            }.getOrNull() ?: SoulbeetMediaRepository.shared.playbackState.value.queueTrackIds.size
+        }
 
     val currentPositionMs: Long
-        get() = controller?.takeIf { !released && it.isConnected }?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        get() {
+            if (released || !isMainThread()) {
+                return _playbackPositionMs.value.coerceAtLeast(0L)
+            }
+            return runCatching {
+                controller?.takeIf { it.isConnected }?.currentPosition?.coerceAtLeast(0L)
+            }.getOrNull() ?: _playbackPositionMs.value.coerceAtLeast(0L)
+        }
 
     val isPlaying: Boolean
-        get() = controller?.takeIf { !released && it.isConnected }?.isPlaying ?: false
+        get() {
+            if (released || !isMainThread()) {
+                return SoulbeetMediaRepository.shared.playbackState.value.isPlaying
+            }
+            return runCatching {
+                controller?.takeIf { it.isConnected }?.isPlaying
+            }.getOrNull() ?: SoulbeetMediaRepository.shared.playbackState.value.isPlaying
+        }
 
     data class JamPlayableItem(
         val songId: String,
@@ -498,16 +556,21 @@ class MediaControllerBridge(
      * Returns all track IDs currently in the active queue in playback order.
      */
     fun getQueueTrackIds(): List<String> {
-        if (released) return emptyList()
-        val active = controller?.takeIf { it.isConnected } ?: return emptyList()
-        val count = active.mediaItemCount
-        if (count <= 0) return emptyList()
-        return buildList(count) {
-            for (i in 0 until count) {
-                val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
-                if (id.isNotBlank()) add(id)
-            }
+        if (released || !isMainThread()) {
+            return SoulbeetMediaRepository.shared.playbackState.value.queueTrackIds
         }
+        return runCatching {
+            val active = controller?.takeIf { it.isConnected }
+                ?: return@runCatching SoulbeetMediaRepository.shared.playbackState.value.queueTrackIds
+            val count = active.mediaItemCount
+            if (count <= 0) return@runCatching emptyList()
+            buildList(count) {
+                for (i in 0 until count) {
+                    val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
+                    if (id.isNotBlank()) add(id)
+                }
+            }
+        }.getOrElse { SoulbeetMediaRepository.shared.playbackState.value.queueTrackIds }
     }
 
     /**
@@ -519,20 +582,22 @@ class MediaControllerBridge(
         offlineIds: Set<String> = emptySet(),
         sourceLabel: String? = null,
     ): Int {
-        if (released || tracks.isEmpty()) return 0
-        val active = controller?.takeIf { it.isConnected } ?: return 0
-        val existingIds = HashSet<String>(active.mediaItemCount)
-        for (i in 0 until active.mediaItemCount) {
-            val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
-            if (id.isNotBlank()) existingIds.add(id)
-        }
-        return appendDeduplicatedMediaItems(
-            active = active,
-            tracks = tracks,
-            existingIds = existingIds,
-            offlineIds = offlineIds,
-            sourceLabel = sourceLabel,
-        )
+        if (released || tracks.isEmpty() || !isMainThread()) return 0
+        return runCatching {
+            val active = controller?.takeIf { it.isConnected } ?: return@runCatching 0
+            val existingIds = HashSet<String>(active.mediaItemCount)
+            for (i in 0 until active.mediaItemCount) {
+                val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
+                if (id.isNotBlank()) existingIds.add(id)
+            }
+            appendDeduplicatedMediaItems(
+                active = active,
+                tracks = tracks,
+                existingIds = existingIds,
+                offlineIds = offlineIds,
+                sourceLabel = sourceLabel,
+            )
+        }.getOrDefault(0)
     }
 
     private fun appendDeduplicatedMediaItems(
@@ -566,16 +631,27 @@ class MediaControllerBridge(
      */
     fun getRemainingQueueTrackIds(): List<String> {
         if (released) return emptyList()
-        val active = controller?.takeIf { it.isConnected } ?: return emptyList()
-        val curIdx = active.currentMediaItemIndex.coerceAtLeast(0)
-        val count = active.mediaItemCount
-        if (curIdx + 1 >= count) return emptyList()
-        return buildList(count - curIdx - 1) {
-            for (i in (curIdx + 1) until count) {
-                val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
-                if (id.isNotBlank()) add(id)
+        if (!isMainThread()) {
+            val pb = SoulbeetMediaRepository.shared.playbackState.value
+            val curIdx = pb.currentIndex.coerceAtLeast(0)
+            return if (curIdx + 1 < pb.queueTrackIds.size) {
+                pb.queueTrackIds.subList(curIdx + 1, pb.queueTrackIds.size)
+            } else {
+                emptyList()
             }
         }
+        return runCatching {
+            val active = controller?.takeIf { it.isConnected } ?: return@runCatching emptyList()
+            val curIdx = active.currentMediaItemIndex.coerceAtLeast(0)
+            val count = active.mediaItemCount
+            if (curIdx + 1 >= count) return@runCatching emptyList()
+            buildList(count - curIdx - 1) {
+                for (i in (curIdx + 1) until count) {
+                    val id = AutoBrowseTree.resolveTrackId(active.getMediaItemAt(i))
+                    if (id.isNotBlank()) add(id)
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     /**
@@ -638,28 +714,46 @@ class MediaControllerBridge(
     }
 
     suspend fun persistSessionNowAndAwait(): Boolean {
-        val active = controller?.takeIf { !released && it.isConnected } ?: return false
-        val future = active.sendCustomCommand(
-            SessionCommand(SoulbeetMediaLibraryService.ACTION_PERSIST_SESSION, Bundle.EMPTY),
-            Bundle.EMPTY,
-        )
-        return runCatching {
+        val future = withContext(Dispatchers.Main.immediate) {
+            if (released) return@withContext null
+            runCatching {
+                val active = controller?.takeIf { it.isConnected } ?: return@runCatching null
+                active.sendCustomCommand(
+                    SessionCommand(SoulbeetMediaLibraryService.ACTION_PERSIST_SESSION, Bundle.EMPTY),
+                    Bundle.EMPTY,
+                )
+            }.getOrNull()
+        } ?: return false
+        return try {
             future.await().resultCode == SessionResult.RESULT_SUCCESS
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     suspend fun applyRestoredSession(force: Boolean = true): Boolean {
-        val active = controller?.takeIf { !released && it.isConnected } ?: return false
-        val args = Bundle().apply {
-            putBoolean(SoulbeetMediaLibraryService.EXTRA_FORCE_RESTORE, force)
-        }
-        val future = active.sendCustomCommand(
-            SessionCommand(SoulbeetMediaLibraryService.ACTION_APPLY_RESTORED_SESSION, Bundle.EMPTY),
-            args,
-        )
-        return runCatching {
+        val future = withContext(Dispatchers.Main.immediate) {
+            if (released) return@withContext null
+            runCatching {
+                val active = controller?.takeIf { it.isConnected } ?: return@runCatching null
+                val args = Bundle().apply {
+                    putBoolean(SoulbeetMediaLibraryService.EXTRA_FORCE_RESTORE, force)
+                }
+                active.sendCustomCommand(
+                    SessionCommand(SoulbeetMediaLibraryService.ACTION_APPLY_RESTORED_SESSION, Bundle.EMPTY),
+                    args,
+                )
+            }.getOrNull()
+        } ?: return false
+        return try {
             future.await().resultCode == SessionResult.RESULT_SUCCESS
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun toggleShuffle() = withConnectedController { active ->
@@ -698,8 +792,11 @@ class MediaControllerBridge(
     }
 
     fun sendCustomAction(action: String): ListenableFuture<SessionResult>? {
-        val active = controller ?: return null
-        return active.sendCustomCommand(SessionCommand(action, Bundle.EMPTY), Bundle.EMPTY)
+        if (released || !isMainThread()) return null
+        return runCatching {
+            val active = controller?.takeIf { it.isConnected } ?: return@runCatching null
+            active.sendCustomCommand(SessionCommand(action, Bundle.EMPTY), Bundle.EMPTY)
+        }.getOrNull()
     }
 
     /**
@@ -708,18 +805,24 @@ class MediaControllerBridge(
      * controller is connected or the command returned an error.
      */
     suspend fun sendCustomActionAndAwait(action: String): Boolean {
-        val future = sendCustomAction(action) ?: return false
-        return runCatching {
+        val future = withContext(Dispatchers.Main.immediate) {
+            sendCustomAction(action)
+        } ?: return false
+        return try {
             future.await().resultCode == SessionResult.RESULT_SUCCESS
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun release() {
         released = true
         stopPositionTicker()
-        controller?.removeListener(playerListener)
+        runCatching { controller?.removeListener(playerListener) }
         controller = null
-        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture?.let { runCatching { MediaController.releaseFuture(it) } }
         controllerFuture = null
         _isConnected.value = false
         scope.cancel()

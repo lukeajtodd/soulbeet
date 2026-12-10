@@ -7,6 +7,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -143,6 +144,8 @@ import java.security.SecureRandom
 import java.time.LocalTime
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 enum class AppTab(val label: String) {
@@ -638,10 +641,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val mediaBridge = MediaControllerBridge(appContext)
     private val playbackPrefs = appContext.getSharedPreferences(PLAYBACK_PREFS_NAME, Context.MODE_PRIVATE)
     private val navPrefs = appContext.getSharedPreferences(NAV_PREFS_NAME, Context.MODE_PRIVATE)
+    private val discoveryCachePrefs = appContext.getSharedPreferences(DISCOVERY_CACHE_PREFS_NAME, Context.MODE_PRIVATE)
     private val initialSavedContainerId: String? =
         navPrefs.getString(KEY_NAV_CONTAINER_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
     private val initialSavedContainerKind: ContainerKind? =
         parseSavedContainerKind(navPrefs.getString(KEY_NAV_CONTAINER_KIND, null))
+    private val hasRestoredInitialContainer = AtomicBoolean(false)
     val artAuthority: String = CoverArtContentProvider.authorityFor(appContext)
 
     private val _uiState = MutableStateFlow(
@@ -654,7 +659,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     private val hiddenTriageIds = MutableStateFlow<Set<String>>(emptySet())
-    private val inFlightTriageIds: MutableSet<String> = mutableSetOf()
+    private val inFlightTriageIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private var localSearchJob: Job? = null
     private var remoteSearchJob: Job? = null
     private val localSearchGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -706,7 +711,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastUpdateCheckMs: Long = 0L
     private val secureRandom = SecureRandom()
     private var pendingOidcLogin: PendingOidcLogin? = null
-    private val pinOperationJobs = mutableMapOf<FfiPinTarget, Job>()
+    private val pinOperationJobs = ConcurrentHashMap<FfiPinTarget, Job>()
     private var eventListenerAttachedCore: WeakReference<CoreClient>? = null
     private var radioPrefetchJob: Job? = null
     private val radioGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -728,9 +733,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var serverSessionPushJob: Job? = null
     private var serverSessionFetchJob: Job? = null
     private val serverSessionSyncGen = java.util.concurrent.atomic.AtomicLong(0L)
-    private var pendingServerSyncPayload: PersistedSessionSyncPayload? = null
+    private val pendingServerSyncPayload = AtomicReference<PersistedSessionSyncPayload?>(null)
     private var lastServerSessionFetchAtMs: Long = 0L
     private var lastRecordedHistoryPlaySeq: Long = -1L
+    @Volatile
+    private var lastResumeRefreshElapsedMs: Long = 0L
+    @Volatile
+    private var lastDiscoveryRefreshElapsedMs: Long = 0L
+    @Volatile
+    private var lastConnectCheckElapsedMs: Long = 0L
+    private val discoveryRefreshMutex = Mutex()
 
     private val shareController = ShareController(
         scope = viewModelScope,
@@ -777,7 +789,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 val core = SoulbeetCoreProvider.getOrNull()
                 core?.setOfflineOnly(cfg.offlineOnly)
-                if (cfg.isConfigured && !cfg.offlineOnly) {
+                if (cfg.isConfigured && !cfg.offlineOnly && !_uiState.value.isBooting) {
                     if (core != null && _uiState.value.connectState?.connected != true) {
                         connectWsIfOnline(core, cfg)
                     }
@@ -876,10 +888,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SoulbeetMediaRepository.shared.setSoulbeetAuthHeaders(
                 SoulbeetApiClient.buildAuthHeadersMap(snapshotCfg),
             )
-            _uiState.update {
-                it.copy(
+            val (cachedMixes, cachedProfile) = if (snapshotCfg.isConfigured) {
+                withContext(Dispatchers.IO) { loadCachedDiscoverySnapshot() }
+            } else {
+                emptyList<ContextualMixUi>() to null
+            }
+            _uiState.update { state ->
+                state.copy(
                     config = snapshotCfg,
                     liveWeatherLocationEnabled = snapshotCfg.liveWeatherLocationEnabled,
+                    contextualMixes = if (state.contextualMixes.isEmpty() && cachedMixes.isNotEmpty()) {
+                        cachedMixes
+                    } else {
+                        state.contextualMixes
+                    },
+                    cultureProfile = state.cultureProfile ?: cachedProfile,
                 )
             }
             val core = withContext(Dispatchers.IO) { SoulbeetCoreProvider.awaitOrNull() }
@@ -891,12 +914,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 attachCoreListener(core)
                 refreshLibrarySnapshot()
                 if (snapshotCfg.isConfigured &&
+                    hasRestoredInitialContainer.compareAndSet(false, true) &&
                     _uiState.value.selectedContainer == null &&
                     initialSavedContainerId != null &&
                     initialSavedContainerKind != null
                 ) {
                     restoreSavedContainerDetail(core, initialSavedContainerId, initialSavedContainerKind)
+                } else {
+                    hasRestoredInitialContainer.set(true)
                 }
+                lastResumeRefreshElapsedMs = SystemClock.elapsedRealtime()
                 refreshRemoteDiscoveryData(snapshotCfg)
                 connectWsIfOnline(core, snapshotCfg)
                 fetchAndRestoreServerSessionIfNewer(snapshotCfg, forceCheck = true)
@@ -1279,6 +1306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 PlaybackSessionStore.clearLocalFallback(appContext)
                 prefsStore.clearSession()
                 navPrefs.edit().clear().apply()
+                discoveryCachePrefs.edit().clear().apply()
             }
 
             transferSyncJob?.cancel()
@@ -1314,7 +1342,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTab(tab: AppTab) {
         navPrefs.edit().putString(KEY_NAV_TAB, tab.name).apply()
         _uiState.update { it.copy(selectedTab = tab) }
-        if (tab == AppTab.DISCOVER && _uiState.value.contextualMixes.isEmpty()) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (tab == AppTab.DISCOVER &&
+            (_uiState.value.contextualMixes.isEmpty() ||
+                nowElapsed - lastDiscoveryRefreshElapsedMs >= RESUME_REFRESH_THROTTLE_MS)
+        ) {
             viewModelScope.launch { refreshRemoteDiscoveryData() }
         }
     }
@@ -1833,12 +1865,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (force) showNotice("Disable Offline Only to reconnect")
             return
         }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!force &&
+            _uiState.value.connectState?.connected == true &&
+            lastConnectCheckElapsedMs > 0L &&
+            (nowElapsed - lastConnectCheckElapsedMs) < RESUME_REFRESH_THROTTLE_MS
+        ) {
+            return
+        }
+        lastConnectCheckElapsedMs = nowElapsed
         viewModelScope.launch {
             val core = SoulbeetCoreProvider.getOrNull() ?: return@launch
             val liveState = withContext(Dispatchers.IO) {
                 runCatching { core.connectState() }.getOrNull()
             }
-            if (liveState != null) {
+            if (liveState != null && liveState != _uiState.value.connectState) {
                 _uiState.update { it.copy(connectState = liveState) }
             }
             if (force || liveState?.connected != true) {
@@ -2213,7 +2254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         serverSessionSyncGen.incrementAndGet()
         serverSessionPushJob?.cancel()
         serverSessionPushJob = null
-        pendingServerSyncPayload = null
+        pendingServerSyncPayload.set(null)
         mediaBridge.clearQueue()
         _uiState.update {
             it.copy(
@@ -4218,7 +4259,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             hiddenTriageIds.update { it - keysToRelease }
         }
         if (enqueued && action.mode == PendingDropMode.DeleteFromLibrary && action.trackId.isNotBlank()) {
-            mediaBridge.removeTrackFromQueue(action.trackId)
+            withContext(Dispatchers.Main.immediate) {
+                mediaBridge.removeTrackFromQueue(action.trackId)
+            }
             val trackPinTarget = FfiPinTarget.Track(action.trackId)
             val activePinJob = pinOperationJobs.remove(trackPinTarget)
             activePinJob?.cancel()
@@ -4302,6 +4345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             selectedMixDetail = nextDetail,
                         )
                     }
+                    saveCachedDiscoverySnapshot(mixes = _uiState.value.contextualMixes)
                     if (shouldReloadDetail) {
                         openMixDetail(updated)
                     }
@@ -4365,12 +4409,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             apiClient.updateCultureProfile(cfg, homeCountry, localCultureRatio, weatherCity).fold(
                 onSuccess = { updated ->
                     _uiState.update { it.copy(cultureProfile = updated, showCultureEditor = false) }
+                    saveCachedDiscoverySnapshot(profile = updated)
                     showNotice("Updated Taste DNA")
                     val latestCfg = _uiState.value.config
                     val gen = contextualMixesGen.incrementAndGet()
                     fetchContextualMixesWithLocation(latestCfg)?.let { refreshedMixes ->
                         if (contextualMixesGen.get() == gen) {
                             _uiState.update { it.copy(contextualMixes = refreshedMixes) }
+                            saveCachedDiscoverySnapshot(mixes = refreshedMixes)
                         }
                     }
                 },
@@ -5701,7 +5747,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         checkForAppUpdateIfStale()
         val cfg = _uiState.value.config
         if (!cfg.isConfigured || cfg.offlineOnly) return
-        fetchAndRestoreServerSessionIfNewer(cfg, forceCheck = false)
+
         val hasQueued = _uiState.value.acquireStates.values.any { it is RemoteAcquireUiState.Queued }
         if (hasQueued || activeAcquireEntries.isNotEmpty()) {
             viewModelScope.launch {
@@ -5710,15 +5756,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshTransferSnapshotAsync()
             reconcilePendingAcquires()
         }
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val shouldRefresh = lastResumeRefreshElapsedMs == 0L ||
+            (nowElapsed - lastResumeRefreshElapsedMs) >= RESUME_REFRESH_THROTTLE_MS
+        if (!shouldRefresh) return
+
+        lastResumeRefreshElapsedMs = nowElapsed
+        fetchAndRestoreServerSessionIfNewer(cfg, forceCheck = false)
+        if (_uiState.value.selectedTab == AppTab.DISCOVER || _uiState.value.contextualMixes.isEmpty()) {
+            if (_uiState.value.contextualMixes.isEmpty() ||
+                (nowElapsed - lastDiscoveryRefreshElapsedMs) >= RESUME_REFRESH_THROTTLE_MS
+            ) {
+                viewModelScope.launch {
+                    refreshRemoteDiscoveryData(cfg)
+                }
+            }
+        }
     }
 
     fun onAppStopped() {
         persistCurrentNavState()
         serverSessionPushJob?.cancel()
         serverSessionPushJob = null
+        mediaBridge.persistSessionNow()
         appScope.launch {
-            mediaBridge.persistSessionNowAndAwait()
-            flushServerSessionPush(useAppScope = true)
+            runCatching {
+                mediaBridge.persistSessionNowAndAwait()
+                flushServerSessionPush(useAppScope = true)
+            }
         }
     }
 
@@ -7478,24 +7544,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cfg: PersistedAppConfig = _uiState.value.config,
     ) {
         if (!cfg.isConfigured || cfg.offlineOnly) return
-        val gen = contextualMixesGen.incrementAndGet()
-        coroutineScope {
-            val mixesDeferred = async { fetchContextualMixesWithLocation(cfg) }
-            val profileDeferred = async { apiClient.fetchCultureProfile(cfg).getOrNull() }
-            val mornyeDeferred = async { refreshMornyeSources(cfg) }
-            val mixes = mixesDeferred.await()
-            val profile = profileDeferred.await()
-            mornyeDeferred.await()
-            _uiState.update { state ->
-                state.copy(
-                    contextualMixes = if (mixes != null && contextualMixesGen.get() == gen) {
-                        mixes
+        discoveryRefreshMutex.withLock {
+            val gen = contextualMixesGen.incrementAndGet()
+            coroutineScope {
+                val mixesDeferred = async { fetchContextualMixesWithLocation(cfg) }
+                val profileDeferred = async { apiClient.fetchCultureProfile(cfg).getOrNull() }
+                val mornyeDeferred = async { refreshMornyeSources(cfg) }
+                val mixes = mixesDeferred.await()
+                val profile = profileDeferred.await()
+                mornyeDeferred.await()
+                lastDiscoveryRefreshElapsedMs = SystemClock.elapsedRealtime()
+                val acceptedMixes = if (mixes != null && contextualMixesGen.get() == gen) mixes else null
+                if (acceptedMixes != null || profile != null) {
+                    saveCachedDiscoverySnapshot(mixes = acceptedMixes, profile = profile)
+                }
+                _uiState.update { state ->
+                    val nextMixes = acceptedMixes ?: state.contextualMixes
+                    val nextProfile = profile ?: state.cultureProfile
+                    if (nextMixes == state.contextualMixes && nextProfile == state.cultureProfile) {
+                        state
                     } else {
-                        state.contextualMixes
-                    },
-                    cultureProfile = profile ?: state.cultureProfile,
-                )
+                        state.copy(
+                            contextualMixes = nextMixes,
+                            cultureProfile = nextProfile,
+                        )
+                    }
+                }
             }
+        }
+    }
+
+    private fun loadCachedDiscoverySnapshot(): Pair<List<ContextualMixUi>, UserCultureProfileUi?> {
+        val mixesRaw = discoveryCachePrefs.getString(KEY_CACHED_MIXES_JSON, null)
+        val profileRaw = discoveryCachePrefs.getString(KEY_CACHED_PROFILE_JSON, null)
+        val mixes = if (!mixesRaw.isNullOrBlank()) {
+            runCatching { SoulbeetApiClient.parseContextualMixesCache(mixesRaw, apiClient) }
+                .getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val profile = if (!profileRaw.isNullOrBlank()) {
+            runCatching { apiClient.parseCultureProfile(org.json.JSONObject(profileRaw)) }
+                .getOrNull()
+        } else {
+            null
+        }
+        return mixes to profile
+    }
+
+    private fun saveCachedDiscoverySnapshot(
+        mixes: List<ContextualMixUi>? = null,
+        profile: UserCultureProfileUi? = null,
+    ) {
+        if (mixes == null && profile == null) return
+        runCatching {
+            val editor = discoveryCachePrefs.edit()
+            if (mixes != null) {
+                editor.putString(KEY_CACHED_MIXES_JSON, SoulbeetApiClient.serializeContextualMixesCache(mixes))
+            }
+            if (profile != null) {
+                editor.putString(KEY_CACHED_PROFILE_JSON, SoulbeetApiClient.serializeCultureProfileCache(profile))
+            }
+            editor.apply()
         }
     }
 
@@ -7611,7 +7721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun scheduleServerSessionPush(payload: PersistedSessionSyncPayload) {
-        pendingServerSyncPayload = payload
+        pendingServerSyncPayload.set(payload)
         val cfg = _uiState.value.config
         if (!cfg.isConfigured || cfg.offlineOnly) return
         serverSessionPushJob?.cancel()
@@ -7622,8 +7732,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun flushServerSessionPush(useAppScope: Boolean = false) {
-        val payload = pendingServerSyncPayload ?: return
-        pendingServerSyncPayload = null
+        val payload = pendingServerSyncPayload.getAndSet(null) ?: return
         val cfg = _uiState.value.config
         if (!cfg.isConfigured || cfg.offlineOnly) return
 
@@ -7700,9 +7809,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = _uiState.value.config
         if (!cfg.isConfigured || cfg.offlineOnly) return
         if (artist.isBlank() || track.isBlank()) return
-        val remainingIds = mediaBridge.getRemainingQueueTrackIds()
         val sourceLabel = _uiState.value.playback.sourceLabel
         viewModelScope.launch {
+            val remainingIds = withContext(Dispatchers.Main.immediate) {
+                mediaBridge.getRemainingQueueTrackIds()
+            }
             val effectiveGenre = genre?.takeIf { it.isNotBlank() } ?: songId?.let { id ->
                 withContext(Dispatchers.IO) {
                     val core = SoulbeetCoreProvider.getOrNull()
@@ -7902,11 +8013,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val LOCAL_SEARCH_DEBOUNCE_MS = 60L
         private const val REMOTE_SEARCH_DEBOUNCE_MS = 250L
         private const val UPDATE_CHECK_STALE_MS = 15L * 60L * 1000L
+        private const val RESUME_REFRESH_THROTTLE_MS = 60_000L
         private const val SERVER_SESSION_PUSH_DEBOUNCE_MS = 1_500L
-        private const val SERVER_SESSION_FETCH_COOLDOWN_MS = 8_000L
+        private const val SERVER_SESSION_FETCH_COOLDOWN_MS = 60_000L
         private const val PLAYBACK_PREFS_NAME = "soulbeet_playback_prefs"
         private const val KEY_AUTO_CONTINUE_ENABLED = "auto_continue_enabled"
         private const val NAV_PREFS_NAME = "soulbeet_nav_state_v1"
+        private const val DISCOVERY_CACHE_PREFS_NAME = "soulbeet_discovery_cache_v1"
+        private const val KEY_CACHED_MIXES_JSON = "cached_mixes_json"
+        private const val KEY_CACHED_PROFILE_JSON = "cached_profile_json"
         private const val KEY_NAV_TAB = "selected_tab"
         private const val KEY_NAV_LIBRARY_CATEGORY = "library_category"
         private const val KEY_NAV_CONTAINER_ID = "container_id"

@@ -50,7 +50,7 @@ use crate::models::contextual::{
 use crate::models::discovery_playlist::DiscoveryTrackRow;
 use crate::models::folder::Folder;
 use crate::models::navidrome_library::NavidromeLibraryRow;
-use crate::models::playback::NegativeFeedbackPenalties;
+use crate::models::playback::{NegativeFeedbackPenalties, PlaybackSessionRow};
 use crate::models::user_settings::UserSettings;
 use crate::services::NavidromeLookupError;
 
@@ -3084,7 +3084,17 @@ pub(crate) async fn cleanup_disabled_seasonal_tracks_in(
     let mut cleaned_slugs: HashSet<String> = HashSet::new();
     let mut slug_dirs: HashSet<std::path::PathBuf> = HashSet::new();
     let mut seasonal_dirs: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut removed_ids: HashSet<String> = HashSet::new();
     let mut removed_any = false;
+
+    let mut record_removed_track = |track: &DiscoveryTrack| {
+        if !track.id.is_empty() {
+            removed_ids.insert(track.id.clone());
+        }
+        if let Some(sid) = track.song_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            removed_ids.insert(sid.to_string());
+        }
+    };
 
     for track in &seasonal_tracks {
         if let Some(slug) = track.pack_slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3096,6 +3106,7 @@ pub(crate) async fn cleanup_disabled_seasonal_tracks_in(
             match remove_staged_in(db, queue, track, folder, StagedOutcome::SeasonalDisabled).await {
                 Ok(()) => {
                     removed_any = true;
+                    record_removed_track(track);
                     slug_dirs.insert(slug_root);
                     seasonal_dirs.insert(seasonal_root);
                 }
@@ -3113,6 +3124,8 @@ pub(crate) async fn cleanup_disabled_seasonal_tracks_in(
                             .await
                     {
                         warn!("Could not mark disabled seasonal track '{}' removed: {e}", track.id);
+                    } else {
+                        record_removed_track(track);
                     }
                 }
             }
@@ -3120,6 +3133,14 @@ pub(crate) async fn cleanup_disabled_seasonal_tracks_in(
             DiscoveryTrackRow::update_status_in(db, &track.id, &DiscoveryStatus::Removed).await
         {
             warn!("Could not mark disabled seasonal track '{}' removed: {e}", track.id);
+        } else {
+            record_removed_track(track);
+        }
+    }
+
+    if !removed_ids.is_empty() {
+        if let Err(e) = PlaybackSessionRow::remove_song_ids_in(db, user_id, &removed_ids).await {
+            warn!("Could not scrub disabled seasonal tracks from playback session ({user_id}): {e}");
         }
     }
 

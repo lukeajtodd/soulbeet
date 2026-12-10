@@ -1,6 +1,6 @@
 //! Persistence models for `playback_feedback`, `user_playback_sessions`, and `user_play_history`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use shared::client::{
     FeedbackSignal, PlayHistoryEntry, PlaybackQueueTrack, PlaybackSessionPayload,
@@ -360,6 +360,117 @@ impl PlaybackSessionRow {
         saved.current_index = clamped_index;
         Ok((false, saved))
     }
+
+    /// Removes any queued tracks whose `id` is in `remove_ids` from the user's playback
+    /// session, adjusting `current_index` and bumping `updated_at` if anything changed.
+    pub async fn remove_song_ids_in(
+        db: &SqlitePool,
+        user_id: &str,
+        remove_ids: &HashSet<String>,
+    ) -> Result<Option<PlaybackSessionPayload>, String> {
+        if remove_ids.is_empty() {
+            return Self::get_in(db, user_id).await;
+        }
+
+        let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+        let Some(row) = sqlx::query_as::<_, Self>(
+            "SELECT * FROM user_playback_sessions WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+
+        let row_updated_at = row.updated_at;
+        let PlaybackSessionPayload {
+            queue,
+            current_index: old_index,
+            position_ms,
+            is_playing,
+            source_label,
+            device_name,
+            updated_at,
+        } = row.into_payload();
+
+        if queue.is_empty() {
+            return Ok(Some(PlaybackSessionPayload {
+                queue,
+                current_index: old_index,
+                position_ms,
+                is_playing,
+                source_label,
+                device_name,
+                updated_at,
+            }));
+        }
+
+        let mut removed_before: usize = 0;
+        let mut removed_any = false;
+        let mut filtered = Vec::with_capacity(queue.len());
+
+        for (idx, track) in queue.into_iter().enumerate() {
+            if remove_ids.contains(&track.id) {
+                removed_any = true;
+                if idx < old_index {
+                    removed_before += 1;
+                }
+            } else {
+                filtered.push(track);
+            }
+        }
+
+        if !removed_any {
+            return Ok(Some(PlaybackSessionPayload {
+                queue: filtered,
+                current_index: old_index,
+                position_ms,
+                is_playing,
+                source_label,
+                device_name,
+                updated_at,
+            }));
+        }
+
+        let new_index = if filtered.is_empty() {
+            0
+        } else {
+            old_index
+                .saturating_sub(removed_before)
+                .min(filtered.len() - 1)
+        };
+        let next_updated_at = chrono::Utc::now()
+            .timestamp_millis()
+            .max(row_updated_at.saturating_add(1));
+        let queue_json = serde_json::to_string(&filtered).map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "UPDATE user_playback_sessions \
+             SET queue_json = ?, current_index = ?, updated_at = ? \
+             WHERE user_id = ?",
+        )
+        .bind(&queue_json)
+        .bind(new_index as i64)
+        .bind(next_updated_at)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        Ok(Some(PlaybackSessionPayload {
+            queue: filtered,
+            current_index: new_index,
+            position_ms,
+            is_playing,
+            source_label,
+            device_name,
+            updated_at: next_updated_at,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -476,5 +587,108 @@ impl PlayHistoryRow {
 
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(row.into())
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+    use crate::core::folder_of;
+    use crate::db::test_db;
+
+    fn queue_track(id: &str) -> PlaybackQueueTrack {
+        PlaybackQueueTrack {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            album_id: Some("al-1".into()),
+            cover_art: Some("al-1".into()),
+            duration: 200,
+            genre: Some("Electronic".into()),
+            rating: None,
+            starred: false,
+        }
+    }
+
+    fn session_payload(ids: &[&str], current_index: usize, updated_at: i64) -> PlaybackSessionPayload {
+        PlaybackSessionPayload {
+            queue: ids.iter().map(|id| queue_track(id)).collect(),
+            current_index,
+            position_ms: 12_345,
+            is_playing: true,
+            source_label: Some("Mix".into()),
+            device_name: Some("Web".into()),
+            updated_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_song_ids_in_adjusts_index_and_handles_empty_queues() {
+        let db = test_db::migrated().await;
+        folder_of(&db, "alice").await;
+
+        let remove_a = HashSet::from(["t1".to_string()]);
+        assert!(
+            PlaybackSessionRow::remove_song_ids_in(&db, "alice", &remove_a)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Removing items before, at, and after current_index.
+        PlaybackSessionRow::upsert_in(&db, "alice", &session_payload(&["t1", "t2", "t3", "t4"], 2, 1000), true)
+            .await
+            .unwrap();
+
+        // Remove t1 (before index 2) -> index shifts from 2 to 1 (still t3).
+        let after_before = PlaybackSessionRow::remove_song_ids_in(&db, "alice", &HashSet::from(["t1".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = after_before.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t2", "t3", "t4"]);
+        assert_eq!(after_before.current_index, 1);
+        assert!(after_before.updated_at > 1000);
+
+        // Remove non-matching id -> no-op, updated_at unchanged.
+        let unchanged = PlaybackSessionRow::remove_song_ids_in(&db, "alice", &HashSet::from(["missing".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.updated_at, after_before.updated_at);
+        assert_eq!(unchanged.current_index, 1);
+
+        // Remove t3 (at index 1) and t4 (after index 1) -> clamps to 0 (t2).
+        let after_at_and_after = PlaybackSessionRow::remove_song_ids_in(
+            &db,
+            "alice",
+            &HashSet::from(["t3".into(), "t4".into()]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ids: Vec<&str> = after_at_and_after.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t2"]);
+        assert_eq!(after_at_and_after.current_index, 0);
+        assert!(after_at_and_after.updated_at > after_before.updated_at);
+
+        // Remove final track -> empty queue, current_index = 0.
+        let emptied = PlaybackSessionRow::remove_song_ids_in(&db, "alice", &HashSet::from(["t2".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(emptied.queue.is_empty());
+        assert_eq!(emptied.current_index, 0);
+        assert!(emptied.updated_at > after_at_and_after.updated_at);
+
+        // Subsequent call on empty queue is a no-op (updated_at unchanged).
+        let still_empty = PlaybackSessionRow::remove_song_ids_in(&db, "alice", &HashSet::from(["t2".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still_empty.queue.is_empty());
+        assert_eq!(still_empty.current_index, 0);
+        assert_eq!(still_empty.updated_at, emptied.updated_at);
     }
 }

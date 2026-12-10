@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -149,6 +150,7 @@ fun LibraryScreen(
     onPlayAllLibraryTracks: () -> Unit,
     onPlayShuffledLibraryTracks: () -> Unit,
     modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val colors = LocalSoulbeetColors.current
     val type = LocalSoulbeetTypography.current
@@ -158,7 +160,6 @@ fun LibraryScreen(
     val maxBytes = cacheStats?.maxAudioBytes?.toLong() ?: (4L * 1024L * 1024L * 1024L)
     val budgetFrac = FormattingUtils.cacheBudgetFraction(usedBytes, maxBytes)
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
     val currentState by rememberUpdatedState(state)
     val currentLoadMore by rememberUpdatedState(onLoadMoreLibraryTracks)
 

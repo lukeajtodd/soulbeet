@@ -1,4 +1,17 @@
 # Preserve UniFFI generated JNA interface & callback classes for R8/ProGuard.
+-keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
 -keep class org.soulbeet.core.** { *; }
+-keep class org.soulbeet.corebindings.** { *; }
+-keep class uniffi.** { *; }
 -keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
+-keep class * extends com.sun.jna.Structure { *; }
+-keep class * extends com.sun.jna.Structure$ByValue { *; }
+-keep class * extends com.sun.jna.Structure$ByReference { *; }
+-keep class * extends com.sun.jna.Union { *; }
+-keep class * extends com.sun.jna.PointerType { *; }
+-keep class * extends com.sun.jna.IntegerType { *; }
+-keepclassmembers class * extends com.sun.jna.Structure { *; }
+-keepclassmembers class * extends com.sun.jna.Union { *; }
+-keepclassmembers class * implements com.sun.jna.Callback { *; }
+-keepclassmembers class * implements com.sun.jna.Library { *; }

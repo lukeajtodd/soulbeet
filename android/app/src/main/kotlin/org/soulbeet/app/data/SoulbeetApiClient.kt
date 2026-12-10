@@ -2137,7 +2137,7 @@ class SoulbeetApiClient(
         )
     }
 
-    private fun parseCultureProfile(obj: JSONObject): UserCultureProfileUi {
+    internal fun parseCultureProfile(obj: JSONObject): UserCultureProfileUi {
         val langs = mutableListOf<String>()
         val langsArr = obj.optJSONArray("preferred_languages") ?: JSONArray()
         for (i in 0 until langsArr.length()) {
@@ -2894,6 +2894,57 @@ class SoulbeetApiClient(
                 seedSummary = obj.optNonNullString("seed_summary").orEmpty(),
             )
         }
+
+        internal fun serializeContextualMixesCache(mixes: List<ContextualMixUi>): String {
+            val arr = JSONArray()
+            for (m in mixes) {
+                arr.put(
+                    JSONObject().apply {
+                        put("slug", m.slug)
+                        put("kind", m.kind)
+                        put("i18n_key", m.i18nKey)
+                        put("custom_name", m.title)
+                        put("custom_description", m.subtitle)
+                        put("country_code", m.countryCode ?: JSONObject.NULL)
+                        put("local_pct", m.localPct ?: JSONObject.NULL)
+                        put("owned_pct", m.ownedPct)
+                        put("offline_priority", m.offlinePriority)
+                        put("exclude_from_core_taste", m.excludeFromCoreTaste)
+                        put("steering", m.steering.wireValue)
+                        put("active_from", m.activeFrom ?: JSONObject.NULL)
+                        put("active_until", m.activeUntil ?: JSONObject.NULL)
+                        put("expires_at", m.expiresAt ?: JSONObject.NULL)
+                        put("navidrome_playlist_id", m.navidromePlaylistId ?: JSONObject.NULL)
+                        put("track_count", m.trackCount)
+                        put("target_tracks", m.targetTracks)
+                    },
+                )
+            }
+            return arr.toString()
+        }
+
+        internal fun parseContextualMixesCache(raw: String, parser: SoulbeetApiClient): List<ContextualMixUi> {
+            val arr = JSONArray(raw)
+            return buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(parser.parseContextualMix(it)) }
+                }
+            }
+        }
+
+        internal fun serializeCultureProfileCache(profile: UserCultureProfileUi): String =
+            JSONObject().apply {
+                put("home_country", profile.homeCountry ?: JSONObject.NULL)
+                put("preferred_languages", JSONArray(profile.preferredLanguages))
+                val weightsArr = JSONArray()
+                for ((code, weight) in profile.inferredAreaWeights) {
+                    weightsArr.put(JSONArray().put(code).put(weight.toDouble()))
+                }
+                put("inferred_area_weights", weightsArr)
+                put("local_culture_ratio", profile.localCultureRatio.toDouble())
+                put("inferred_local_tags", JSONArray(profile.inferredLocalTags))
+                put("weather_city", profile.weatherCity ?: JSONObject.NULL)
+            }.toString()
     }
 }
 

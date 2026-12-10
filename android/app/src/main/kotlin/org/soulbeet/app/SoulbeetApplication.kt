@@ -1,6 +1,8 @@
 package org.soulbeet.app
 
 import android.app.Application
+import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,11 +19,15 @@ import org.soulbeet.media.SoulbeetWorkScheduler
  */
 class SoulbeetApplication : Application() {
 
+    private val appExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("SoulbeetApplication", "Uncaught background coroutine exception", throwable)
+    }
+
     /**
      * Process-wide IO scope surviving individual Activity/ViewModel lifecycles so deferred outbox
      * commits (e.g. 5-second Undo flushes) never leak ad-hoc scopes or cancel mid-write.
      */
-    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appExceptionHandler)
 
     lateinit var preferencesStore: AppPreferencesStore
         private set

@@ -359,6 +359,59 @@ async fn post_playback_feedback(
 }
 
 #[cfg(feature = "server")]
+async fn find_removed_discovery_ids_in(
+    db: &SqlitePool,
+    user_id: &str,
+    queue: &[PlaybackQueueTrack],
+) -> Result<HashSet<String>, String> {
+    let mut seen = HashSet::new();
+    let unique_ids: Vec<&str> = queue
+        .iter()
+        .map(|t| t.id.trim())
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let ids_json = serde_json::to_string(&unique_ids).map_err(|e| e.to_string())?;
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT matched_id FROM ( \
+            SELECT t.song_id AS matched_id \
+            FROM discovery_tracks t \
+            JOIN folders f ON f.id = t.folder_id \
+            WHERE f.user_id = ? \
+              AND t.status = 'Removed' \
+              AND t.song_id IS NOT NULL \
+              AND t.song_id IN (SELECT value FROM json_each(?)) \
+              AND NOT EXISTS ( \
+                  SELECT 1 FROM discovery_tracks d2 \
+                  JOIN folders f2 ON f2.id = d2.folder_id \
+                  WHERE f2.user_id = f.user_id \
+                    AND d2.song_id = t.song_id \
+                    AND d2.status IN ('Pending', 'Promoted') \
+              ) \
+            UNION ALL \
+            SELECT t.id AS matched_id \
+            FROM discovery_tracks t \
+            JOIN folders f ON f.id = t.folder_id \
+            WHERE f.user_id = ? \
+              AND t.status = 'Removed' \
+              AND t.id IN (SELECT value FROM json_each(?)) \
+        )",
+    )
+    .bind(user_id)
+    .bind(&ids_json)
+    .bind(user_id)
+    .bind(&ids_json)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(rows.into_iter().collect())
+}
+
+#[cfg(feature = "server")]
 pub(crate) async fn get_playback_session_in(
     db: &SqlitePool,
     user_id: &str,
@@ -366,6 +419,21 @@ pub(crate) async fn get_playback_session_in(
     let session = PlaybackSessionRow::get_in(db, user_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let session = match session {
+        Some(session) if !session.queue.is_empty() => {
+            let dead_ids = find_removed_discovery_ids_in(db, user_id, &session.queue)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if dead_ids.is_empty() {
+                Some(session)
+            } else {
+                PlaybackSessionRow::remove_song_ids_in(db, user_id, &dead_ids)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+            }
+        }
+        other => other,
+    };
     Ok(GetPlaybackSessionResponse { session })
 }
 
@@ -978,6 +1046,79 @@ mod tests {
         assert!(!forced.ignored);
         assert_eq!(forced.session.updated_at, 1500);
         assert_eq!(forced.session.queue[0].id, "s9");
+    }
+
+    #[tokio::test]
+    async fn get_playback_session_auto_scrubs_removed_discovery_tracks() {
+        let db = test_db::migrated().await;
+        let alice_folder = folder_of(&db, "alice").await;
+        let bob_folder = folder_of(&db, "bob").await;
+
+        sqlx::query(
+            "INSERT INTO discovery_tracks (id, song_id, title, artist, album, path, folder_id, status) \
+             VALUES \
+                ('dt-dead', 'dead-song', 'Dead Cut', 'Artist A', 'Album', '/tmp/dead.flac', ?, 'Removed'), \
+                ('dt-live', 'live-song', 'Live Cut', 'Artist B', 'Album', '/tmp/live.flac', ?, 'Pending'), \
+                ('dt-bob', 'bob-dead', 'Bob Dead', 'Artist C', 'Album', '/tmp/bob.flac', ?, 'Removed')",
+        )
+        .bind(&alice_folder)
+        .bind(&alice_folder)
+        .bind(&bob_folder)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let track = |id: &str| PlaybackQueueTrack {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            album_id: Some("al-1".into()),
+            cover_art: Some("al-1".into()),
+            duration: 210,
+            genre: Some("Rock".into()),
+            rating: None,
+            starred: false,
+        };
+
+        put_playback_session_in(
+            &db,
+            "alice",
+            PutPlaybackSessionRequest {
+                queue: vec![
+                    track("dead-song"),
+                    track("live-song"),
+                    track("bob-dead"),
+                    track("lib-song"),
+                ],
+                current_index: 2,
+                position_ms: 15_000,
+                is_playing: true,
+                source_label: Some("Discovery Mix".into()),
+                device_name: Some("Phone".into()),
+                updated_at: Some(5000),
+                force: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let resp = get_playback_session_in(&db, "alice").await.unwrap();
+        let cleaned = resp.session.expect("session should still exist");
+        let ids: Vec<&str> = cleaned.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["live-song", "bob-dead", "lib-song"]);
+        assert_eq!(cleaned.current_index, 1);
+        assert!(cleaned.updated_at > 5000);
+
+        // Verify the scrubbed queue was persisted back to SQLite.
+        let persisted = PlaybackSessionRow::get_in(&db, "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted_ids: Vec<&str> = persisted.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(persisted_ids, vec!["live-song", "bob-dead", "lib-song"]);
+        assert_eq!(persisted.current_index, 1);
+        assert_eq!(persisted.updated_at, cleaned.updated_at);
     }
 
     #[tokio::test]

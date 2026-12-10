@@ -1,5 +1,8 @@
 package org.soulbeet.app
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -17,12 +20,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.soulbeet.app.data.ContextualMixUi
+import org.soulbeet.app.data.CultureSteeringOption
 import org.soulbeet.app.data.PersistedAppConfig
 import org.soulbeet.app.data.PlaybackFeedbackSignal
 import org.soulbeet.app.data.PlaybackQueueTrackDto
 import org.soulbeet.app.data.SoulbeetApiClient
 import org.soulbeet.app.data.StoredAuthKind
+import org.soulbeet.app.data.UserCultureProfileUi
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
@@ -253,5 +260,100 @@ class PlaybackSyncAndFeedbackApiTest {
         assertEquals(1, resp.replacementTracks.size)
         assertEquals("s9", resp.replacementTracks[0].id)
         assertEquals("Fresh Track", resp.replacementTracks[0].title)
+    }
+
+    @Test
+    fun discoverySnapshotCacheRoundTripsMixesAndCultureProfile() {
+        val client = SoulbeetApiClient()
+        val mixes = listOf(
+            ContextualMixUi(
+                slug = "mix.seasonal.winter_holiday",
+                kind = "seasonal",
+                i18nKey = "winter_holiday",
+                title = "Winter Holiday",
+                subtitle = "Warm seasonal tracks",
+                countryCode = "FR",
+                localPct = 40,
+                ownedPct = 65,
+                offlinePriority = true,
+                excludeFromCoreTaste = false,
+                steering = CultureSteeringOption.MORE_LOCAL,
+                activeFrom = "2026-12-01",
+                activeUntil = "2027-01-05",
+                expiresAt = null,
+                navidromePlaylistId = "pl-season",
+                trackCount = 24,
+                targetTracks = 25,
+            ),
+            ContextualMixUi(
+                slug = "mix.moment.drive",
+                kind = "moment",
+                i18nKey = "drive",
+                title = "Drive Mix",
+                subtitle = "Steady road rhythm",
+                countryCode = null,
+                localPct = null,
+                ownedPct = 80,
+                offlinePriority = false,
+                excludeFromCoreTaste = true,
+                steering = CultureSteeringOption.BALANCED,
+                activeFrom = null,
+                activeUntil = null,
+                expiresAt = "2026-12-11T00:00:00Z",
+                navidromePlaylistId = null,
+                trackCount = 18,
+                targetTracks = 20,
+            ),
+        )
+        val profile = UserCultureProfileUi(
+            homeCountry = "FR",
+            preferredLanguages = listOf("fr", "en"),
+            localCultureRatio = 0.55f,
+            inferredAreaWeights = listOf("FR" to 0.55f, "GB" to 0.30f),
+            inferredLocalTags = listOf("french electro", "synthpop"),
+            weatherCity = "Lyon",
+        )
+
+        val rawMixes = SoulbeetApiClient.serializeContextualMixesCache(mixes)
+        val parsedMixes = SoulbeetApiClient.parseContextualMixesCache(rawMixes, client)
+        assertEquals(mixes, parsedMixes)
+
+        val rawProfile = SoulbeetApiClient.serializeCultureProfileCache(profile)
+        val parsedProfile = client.parseCultureProfile(JSONObject(rawProfile))
+        assertEquals(profile.homeCountry, parsedProfile.homeCountry)
+        assertEquals(profile.preferredLanguages, parsedProfile.preferredLanguages)
+        assertEquals(profile.localCultureRatio, parsedProfile.localCultureRatio, 0.001f)
+        assertEquals(profile.inferredAreaWeights, parsedProfile.inferredAreaWeights)
+        assertEquals(profile.inferredLocalTags, parsedProfile.inferredLocalTags)
+        assertEquals(profile.weatherCity, parsedProfile.weatherCity)
+    }
+
+    @Test
+    fun mediaControllerBridgeOffMainThreadCallsDoNotThrow() {
+        val bridge = MediaControllerBridge(RuntimeEnvironment.getApplication())
+        try {
+            val deferred = CoroutineScope(Dispatchers.IO).async {
+                assertFalse(bridge.persistSessionNowAndAwait())
+                assertFalse(bridge.applyRestoredSession(force = true))
+                assertFalse(bridge.sendCustomActionAndAwait("org.soulbeet.media.TEST"))
+                assertTrue(bridge.getQueueTrackIds().isEmpty())
+                assertTrue(bridge.getRemainingQueueTrackIds().isEmpty())
+                assertEquals(0, bridge.currentMediaItemIndex)
+                assertEquals(0, bridge.mediaItemCount)
+                assertEquals(0L, bridge.currentPositionMs)
+                assertFalse(bridge.isPlaying)
+                bridge.persistSessionNow()
+                bridge.removeTrackFromQueue("s1")
+            }
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (!deferred.isCompleted && System.currentTimeMillis() < deadline) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(10L)
+            }
+            assertTrue("Off-main MediaControllerBridge calls timed out", deferred.isCompleted)
+            runBlocking { deferred.await() }
+        } finally {
+            bridge.release()
+        }
     }
 }

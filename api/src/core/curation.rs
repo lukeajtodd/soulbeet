@@ -1,6 +1,7 @@
 //! Unified track curation (Keep, Star, Rate, Drop) and Multi-Listener Delete Guard previews
 //! shared by Web, Desktop, and Android clients.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -29,7 +30,7 @@ use crate::core::library::{album_not_found, navidrome_failure, navidrome_for};
 use crate::import_queue::ImportQueue;
 use crate::models::contextual::DiscoveryRejectionRow;
 use crate::models::discovery_playlist::DiscoveryTrackRow;
-use crate::models::playback::PlaybackFeedbackRow;
+use crate::models::playback::{PlaybackFeedbackRow, PlaybackSessionRow};
 use crate::models::user_settings::UserSettings;
 
 /// Navidrome annotation operations used by curation, abstracted for unit tests.
@@ -782,6 +783,29 @@ pub(crate) async fn drop_track_in(
         .map(|outcome| outcome.result)
 }
 
+async fn scrub_dropped_tracks_from_session(
+    db: &sqlx::SqlitePool,
+    user_id: &str,
+    ids: &[&str],
+    label: &str,
+) {
+    let remove_ids: HashSet<String> = ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if remove_ids.is_empty() {
+        return;
+    }
+    if let Err(e) = PlaybackSessionRow::remove_song_ids_in(db, user_id, &remove_ids).await {
+        warn!(
+            "Failed to scrub dropped track '{}' from playback session: {e}",
+            label
+        );
+    }
+}
+
 /// Like `drop_track_in`, returning `DropOutcome` so callers can trigger server-side follow-ups
 /// (such as debounced seasonal pack refill) when a seasonal discovery track is freshly dropped.
 pub(crate) async fn drop_track_with_outcome_in(
@@ -805,6 +829,13 @@ pub(crate) async fn drop_track_with_outcome_in(
                 DiscoveryStatus::Removed | DiscoveryStatus::Removing
             ) {
                 let song_id = effective_song_id(&req.song_id, &track);
+                scrub_dropped_tracks_from_session(
+                    guard.db,
+                    &ctx.user_id,
+                    &[&song_id, &track.id, track.song_id.as_deref().unwrap_or("")],
+                    &track.title,
+                )
+                .await;
                 return Ok(DropOutcome {
                     result: dropped_discovery_result(&song_id, &track, None),
                     dropped_seasonal_pack_slug: None,
@@ -896,6 +927,13 @@ pub(crate) async fn drop_track_with_outcome_in(
                     dropped_title
                 );
             }
+            scrub_dropped_tracks_from_session(
+                guard.db,
+                &ctx.user_id,
+                &[&dropped_song_id, &req.song_id],
+                &dropped_title,
+            )
+            .await;
             crate::core::contextual::invalidate_library_snapshot_cache(&ctx.user_id);
 
             Ok(DropOutcome {
@@ -990,6 +1028,13 @@ pub(crate) async fn drop_track_with_outcome_in(
                     );
                 }
             }
+            scrub_dropped_tracks_from_session(
+                guard.db,
+                &ctx.user_id,
+                &[&req.song_id],
+                &req.song_id,
+            )
+            .await;
             crate::core::contextual::invalidate_library_snapshot_cache(&ctx.user_id);
 
             Ok(DropOutcome {
@@ -1032,6 +1077,13 @@ async fn drop_pending_discovery(
                     existing.status,
                     DiscoveryStatus::Removed | DiscoveryStatus::Removing
                 ) {
+                    scrub_dropped_tracks_from_session(
+                        guard.db,
+                        &ctx.user_id,
+                        &[song_id, &existing.id, existing.song_id.as_deref().unwrap_or("")],
+                        &existing.title,
+                    )
+                    .await;
                     return Ok(DropOutcome {
                         result: dropped_discovery_result(song_id, &existing, None),
                         dropped_seasonal_pack_slug: None,
@@ -1074,6 +1126,13 @@ async fn drop_pending_discovery(
         );
     }
 
+    scrub_dropped_tracks_from_session(
+        guard.db,
+        &ctx.user_id,
+        &[song_id, &track.id, track.song_id.as_deref().unwrap_or("")],
+        &track.title,
+    )
+    .await;
     crate::core::contextual::invalidate_library_snapshot_cache(&ctx.user_id);
     let dropped_seasonal_pack_slug = track
         .pack_slug

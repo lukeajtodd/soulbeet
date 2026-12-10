@@ -20,12 +20,14 @@ import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -756,7 +758,10 @@ internal object MediaLibraryResolver {
 @OptIn(UnstableApi::class)
 class SoulbeetMediaLibraryService : MediaLibraryService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("SoulbeetMediaService", "Uncaught service coroutine exception", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + serviceExceptionHandler)
     private val repository: SoulbeetMediaRepository = SoulbeetMediaRepository.shared
     private val scrobbleTracker = ScrobbleTracker()
     private val searchResultCache = BoundedSearchCache()
@@ -779,6 +784,16 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
     private val activePrefetchParents = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val lastNotifyChangedByParentMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
+    private val mediaServiceListener = object : MediaSessionService.Listener {
+        override fun onForegroundServiceStartNotAllowedException() {
+            android.util.Log.w(
+                "SoulbeetMediaService",
+                "Foreground service start blocked by OS background restriction; pausing playback",
+            )
+            player?.playWhenReady = false
+        }
+    }
+
     private val artAuthority: String
         get() = CoverArtContentProvider.authorityFor(applicationContext)
 
@@ -788,6 +803,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        setListener(mediaServiceListener)
 
         val dataSourceFactory = SoulbeetDataSourceFactory(
             coreProvider = { coreOrNull() },
@@ -819,9 +835,11 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { secondaryAction ->
-                    mediaLibrarySession?.setCustomLayout(
-                        AutoCustomActions.buildCustomLayout(currentTrackContext, secondaryAction),
-                    )
+                    runCatching {
+                        mediaLibrarySession?.setCustomLayout(
+                            AutoCustomActions.buildCustomLayout(currentTrackContext, secondaryAction),
+                        )
+                    }
                 }
         }
 
@@ -855,6 +873,7 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        clearListener()
         startupRestoreJob?.cancel()
         startupRestoreJob = null
         progressPollingJob?.cancel()
@@ -863,28 +882,30 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
         trackRefreshJob = null
 
         val currentPlayer = player
-        val snapshot = captureSessionSnapshot(currentPlayer)?.copy(isPlaying = false)
+        val snapshot = runCatching { captureSessionSnapshot(currentPlayer)?.copy(isPlaying = false) }.getOrNull()
         if (snapshot != null) {
-            PlaybackSessionStore.saveLocalFallbackSync(
-                context = applicationContext,
-                queueTrackIds = snapshot.queueTrackIds,
-                currentIndex = snapshot.currentIndex,
-                positionMs = snapshot.positionMs,
-                isPlaying = snapshot.isPlaying,
-                sourceLabel = snapshot.sourceLabel,
-                nowUnixMs = snapshot.updatedAtMs,
-                fallbackTracks = snapshot.fallbackTracks,
-            )
+            runCatching {
+                PlaybackSessionStore.saveLocalFallbackSync(
+                    context = applicationContext,
+                    queueTrackIds = snapshot.queueTrackIds,
+                    currentIndex = snapshot.currentIndex,
+                    positionMs = snapshot.positionMs,
+                    isPlaying = snapshot.isPlaying,
+                    sourceLabel = snapshot.sourceLabel,
+                    nowUnixMs = snapshot.updatedAtMs,
+                    fallbackTracks = snapshot.fallbackTracks,
+                )
+            }
             persistSessionDetached(coreOrNull(), applicationContext, snapshot)
         }
 
         // Release MediaLibrarySession BEFORE releasing ExoPlayer per Media3 lifecycle contract.
-        mediaLibrarySession?.release()
+        runCatching { mediaLibrarySession?.release() }
         mediaLibrarySession = null
 
         if (currentPlayer != null) {
-            currentPlayer.removeListener(playerListener)
-            currentPlayer.release()
+            runCatching { currentPlayer.removeListener(playerListener) }
+            runCatching { currentPlayer.release() }
         }
         player = null
         searchResultCache.clear()
@@ -1336,12 +1357,14 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
 
         val baseContext = AutoCustomActions.contextFromMediaItem(mediaItem)
         currentTrackContext = baseContext
-        mediaLibrarySession?.setCustomLayout(
-            AutoCustomActions.buildCustomLayout(
-                trackContext = baseContext,
-                secondaryLibraryAction = repository.playbackState.value.librarySecondaryAction,
-            ),
-        )
+        runCatching {
+            mediaLibrarySession?.setCustomLayout(
+                AutoCustomActions.buildCustomLayout(
+                    trackContext = baseContext,
+                    secondaryLibraryAction = repository.playbackState.value.librarySecondaryAction,
+                ),
+            )
+        }
 
         if (mediaItem == null || baseContext == null) {
             scrobbleTracker.reset()
@@ -1423,12 +1446,14 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                             scrobbleTracker.markPendingDiscovery(refreshedContext.trackId)
                         }
                         repository.updateTrackContext(refreshedContext)
-                        mediaLibrarySession?.setCustomLayout(
-                            AutoCustomActions.buildCustomLayout(
-                                trackContext = refreshedContext,
-                                secondaryLibraryAction = repository.playbackState.value.librarySecondaryAction,
-                            ),
-                        )
+                        runCatching {
+                            mediaLibrarySession?.setCustomLayout(
+                                AutoCustomActions.buildCustomLayout(
+                                    trackContext = refreshedContext,
+                                    secondaryLibraryAction = repository.playbackState.value.librarySecondaryAction,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -1600,11 +1625,13 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
                     if (nowMs - lastMs >= PREFETCH_NOTIFY_COOLDOWN_MS) {
                         lastNotifyChangedByParentMs[parentKey] = nowMs
                         withContext(Dispatchers.Main.immediate) {
-                            mediaLibrarySession?.notifyChildrenChanged(
-                                parentKey,
-                                notifyItemCount,
-                                notifyParams,
-                            )
+                            runCatching {
+                                mediaLibrarySession?.notifyChildrenChanged(
+                                    parentKey,
+                                    notifyItemCount,
+                                    notifyParams,
+                                )
+                            }
                         }
                     }
                 }
@@ -1724,20 +1751,27 @@ class SoulbeetMediaLibraryService : MediaLibraryService() {
         restored: RestoredPlaybackSession,
     ) {
         if (restored.items.isEmpty()) return
+        val safeIndex = restored.startIndex.coerceIn(0, restored.items.lastIndex)
+        val safePositionMs = restored.startPositionMs.coerceAtLeast(0L)
         isApplyingRestoredSession = true
         try {
-            currentPlayer.playWhenReady = false
-            currentPlayer.setMediaItems(restored.items, restored.startIndex, restored.startPositionMs)
-            currentPlayer.prepare()
+            runCatching {
+                currentPlayer.playWhenReady = false
+                currentPlayer.setMediaItems(restored.items, safeIndex, safePositionMs)
+                currentPlayer.prepare()
+            }.onFailure { err ->
+                android.util.Log.w("SoulbeetMediaService", "Failed to apply restored playback session", err)
+                return
+            }
             hadNonEmptyQueue = true
-            val targetItem = restored.items.getOrNull(restored.startIndex)
+            val targetItem = restored.items.getOrNull(safeIndex)
             val durMs = targetItem?.mediaMetadata?.durationMs
                 ?: currentPlayer.duration.takeIf { it > 0L }
                 ?: 0L
             repository.updatePlaybackStatus(
                 isPlaying = false,
                 isBuffering = false,
-                positionMs = restored.startPositionMs,
+                positionMs = safePositionMs,
                 durationMs = durMs,
             )
             repository.setSessionUpdatedAtMs(restored.updatedAtMs)

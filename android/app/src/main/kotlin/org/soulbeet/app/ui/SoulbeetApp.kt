@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -201,6 +202,10 @@ private fun MainStudioShell(
     val colors = LocalSoulbeetColors.current
     val type = LocalSoulbeetTypography.current
     val hasActiveTrack = state.playback.currentTrackId != null
+    val homeListState = rememberLazyListState()
+    val discoverListState = rememberLazyListState()
+    val searchListState = rememberLazyListState()
+    val libraryListState = rememberLazyListState()
 
     Scaffold(
         containerColor = colors.canvas,
@@ -353,6 +358,7 @@ private fun MainStudioShell(
                     onGoToAlbum = viewModel::openAlbumForTrack,
                     onGoToArtist = viewModel::openArtistForTrack,
                     onTriggerSync = { viewModel.triggerManualSync() },
+                    listState = homeListState,
                 )
 
                 AppTab.DISCOVER -> DiscoverScreen(
@@ -388,6 +394,7 @@ private fun MainStudioShell(
                     liveWeatherLocationEnabled = state.liveWeatherLocationEnabled,
                     onToggleLiveWeatherLocation = viewModel::setLiveWeatherLocationEnabled,
                     onShowMessage = viewModel::showMessage,
+                    listState = discoverListState,
                 )
 
                 AppTab.SEARCH -> SearchScreen(
@@ -421,6 +428,7 @@ private fun MainStudioShell(
                     onOpenMornyePlaylist = viewModel::openMornyePlaylist,
                     onRetryMornyeResolve = viewModel::retryMornyeResolve,
                     onReopenMornyePreview = viewModel::reopenMornyePreview,
+                    listState = searchListState,
                 )
 
                 AppTab.LIBRARY -> LibraryScreen(
@@ -463,6 +471,7 @@ private fun MainStudioShell(
                     onRetryLibraryTracks = viewModel::retryLibraryTracks,
                     onPlayAllLibraryTracks = viewModel::playAllLibraryTracks,
                     onPlayShuffledLibraryTracks = viewModel::playShuffledLibraryTracks,
+                    listState = libraryListState,
                 )
             }
         }
