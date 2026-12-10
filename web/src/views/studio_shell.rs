@@ -89,6 +89,83 @@ fn StudioShellContent() -> Element {
     if *route_sig.peek() != route {
         route_sig.set(route.clone());
     }
+
+    // Embedded iframe Back/Forward navigation bridge (generic postMessage protocol; no host URLs).
+    #[cfg(feature = "web")]
+    {
+        let mut embed_nav_stack = use_signal(|| (vec![route.clone()], 0usize));
+        let mut embed_nav_stepping = use_signal(|| false);
+
+        use_effect(move || {
+            let current_route = route_sig();
+            let (can_back, can_forward) = if *embed_nav_stepping.peek() {
+                embed_nav_stepping.set(false);
+                let guard = embed_nav_stack.peek();
+                (guard.1 > 0, guard.1 + 1 < guard.0.len())
+            } else {
+                let mut guard = embed_nav_stack.write();
+                let cur_idx = guard.1;
+                if guard.0.get(cur_idx) != Some(&current_route) {
+                    guard.0.truncate(cur_idx + 1);
+                    guard.0.push(current_route);
+                    if guard.0.len() > 50 {
+                        guard.0.remove(0);
+                    }
+                    guard.1 = guard.0.len().saturating_sub(1);
+                }
+                (guard.1 > 0, guard.1 + 1 < guard.0.len())
+            };
+            let js = format!(
+                "try {{ if (window.parent && window.parent !== window) {{ window.parent.postMessage({{ type: 'soulbeet-embed-nav-state', canBack: {}, canForward: {} }}, '*'); }} }} catch (_) {{}}",
+                if can_back { "true" } else { "false" },
+                if can_forward { "true" } else { "false" }
+            );
+            let _ = document::eval(&js);
+        });
+
+        use_future(move || async move {
+            let mut eval = document::eval(
+                r#"
+                if (window.parent && window.parent !== window) {
+                    if (window.__soulbeetEmbedNavListener) {
+                        window.removeEventListener('message', window.__soulbeetEmbedNavListener);
+                    }
+                    window.__soulbeetEmbedNavListener = function (ev) {
+                        if (!ev || !ev.data || ev.data.type !== 'soulbeet-embed-nav') return;
+                        if (ev.data.dir === 'back' || ev.data.dir === 'forward') {
+                            dioxus.send(ev.data.dir);
+                        }
+                    };
+                    window.addEventListener('message', window.__soulbeetEmbedNavListener);
+                }
+                "#,
+            );
+            while let Ok(dir) = eval.recv::<String>().await {
+                let target = {
+                    let mut guard = embed_nav_stack.write();
+                    if dir == "back" && guard.1 > 0 {
+                        guard.1 -= 1;
+                        Some((guard.0[guard.1].clone(), guard.1 > 0, guard.1 + 1 < guard.0.len()))
+                    } else if dir == "forward" && guard.1 + 1 < guard.0.len() {
+                        guard.1 += 1;
+                        Some((guard.0[guard.1].clone(), guard.1 > 0, guard.1 + 1 < guard.0.len()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((next_route, can_back, can_forward)) = target {
+                    embed_nav_stepping.set(true);
+                    nav.replace(next_route);
+                    let js = format!(
+                        "try {{ if (window.parent && window.parent !== window) {{ window.parent.postMessage({{ type: 'soulbeet-embed-nav-state', canBack: {}, canForward: {} }}, '*'); }} }} catch (_) {{}}",
+                        if can_back { "true" } else { "false" },
+                        if can_forward { "true" } else { "false" }
+                    );
+                    let _ = document::eval(&js);
+                }
+            }
+        });
+    }
     #[cfg_attr(not(feature = "web"), allow(unused_mut))]
     let mut restored_initial_route = use_signal(|| false);
     use_effect(move || {
