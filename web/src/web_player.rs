@@ -3908,6 +3908,85 @@ impl WebStudioContext {
         (*position_secs.peek() * 1000.0).max(0.0) as u64
     }
 
+    /// Prompts the browser's native AirPlay (`webkitShowPlaybackTargetPicker`) or
+    /// W3C Remote Playback (`audio.remote.prompt()`) output picker for the active `<audio>` element.
+    pub fn prompt_cast(&mut self) {
+        #[cfg(feature = "web")]
+        {
+            use wasm_bindgen::{JsCast, JsValue};
+
+            let slot = self.jam_audio_slot.peek().borrow().clone();
+            let Some(engine) = slot.as_ref() else {
+                self.show_toast("Audio player is not ready yet.");
+                return;
+            };
+
+            let audio = engine.audio.clone();
+            enable_remote_playback(&audio);
+
+            let has_audio = engine.loaded_track_id.borrow().is_some()
+                || !audio.current_src().is_empty()
+                || !audio.src().is_empty();
+            if !has_audio {
+                self.show_toast("Play a track first to cast or AirPlay.");
+                return;
+            }
+
+            // Safari / iPadOS / iOS AirPlay picker
+            if let Ok(picker_val) = js_sys::Reflect::get(
+                audio.as_ref(),
+                &JsValue::from_str("webkitShowPlaybackTargetPicker"),
+            ) {
+                if let Some(picker_fn) = picker_val.dyn_ref::<js_sys::Function>() {
+                    if let Err(err) = picker_fn.call0(audio.as_ref()) {
+                        if let Some(msg) = cast_error_toast_message(&err) {
+                            self.show_toast(msg);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // Chrome / Edge / Android / Helium W3C Remote Playback API
+            if let Ok(remote_val) =
+                js_sys::Reflect::get(audio.as_ref(), &JsValue::from_str("remote"))
+            {
+                if remote_val.is_object() && !remote_val.is_null() {
+                    if let Ok(prompt_val) =
+                        js_sys::Reflect::get(&remote_val, &JsValue::from_str("prompt"))
+                    {
+                        if let Some(prompt_fn) = prompt_val.dyn_ref::<js_sys::Function>() {
+                            match prompt_fn.call0(&remote_val) {
+                                Ok(ret) => {
+                                    if let Ok(promise) = ret.dyn_into::<js_sys::Promise>() {
+                                        let mut studio_ref = *self;
+                                        spawn(async move {
+                                            if let Err(err) =
+                                                wasm_bindgen_futures::JsFuture::from(promise).await
+                                            {
+                                                if let Some(msg) = cast_error_toast_message(&err) {
+                                                    studio_ref.show_toast(msg);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(msg) = cast_error_toast_message(&err) {
+                                        self.show_toast(msg);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
+            self.show_toast("Cast / AirPlay is not supported in this browser.");
+        }
+    }
+
     pub fn clear_jam_session(&mut self) {
         self.jam_gen.peek().fetch_add(1, Ordering::SeqCst);
         self.jam_outbound_tx.set(None);
@@ -4559,6 +4638,32 @@ const EMBED_PLAYER_CMD_EVENT_TYPE: &str = "soulbeet-embed-player-cmd";
 #[cfg(target_arch = "wasm32")]
 const EMBED_TIMEUPDATE_INTERVAL_MS: f64 = 1_000.0;
 
+#[cfg(feature = "web")]
+fn enable_remote_playback(audio: &web_sys::HtmlAudioElement) {
+    let _ = audio.set_attribute("x-webkit-airplay", "allow");
+    let _ = js_sys::Reflect::set(
+        audio.as_ref(),
+        &wasm_bindgen::JsValue::from_str("disableRemotePlayback"),
+        &wasm_bindgen::JsValue::FALSE,
+    );
+}
+
+#[cfg(feature = "web")]
+fn cast_error_toast_message(err: &wasm_bindgen::JsValue) -> Option<&'static str> {
+    let err_name = js_sys::Reflect::get(err, &wasm_bindgen::JsValue::from_str("name"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    match err_name.as_str() {
+        "AbortError" => None,
+        "NotFoundError" => Some("No Cast or remote playback devices found."),
+        "InvalidStateError" => Some("Start playing audio before casting."),
+        "NotSupportedError" => Some("Remote playback is not supported in this browser."),
+        "NotAllowedError" => Some("Use the Cast button inside the player to open the device picker."),
+        _ => Some("Could not open Cast / AirPlay device picker."),
+    }
+}
+
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbedPlayerCmd {
@@ -4567,6 +4672,7 @@ pub(crate) enum EmbedPlayerCmd {
     Pause,
     Next,
     Prev,
+    Cast,
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -4577,6 +4683,7 @@ pub(crate) fn parse_embed_player_cmd(raw: &str) -> Option<EmbedPlayerCmd> {
         "pause" => Some(EmbedPlayerCmd::Pause),
         "next" => Some(EmbedPlayerCmd::Next),
         "prev" => Some(EmbedPlayerCmd::Prev),
+        "cast" => Some(EmbedPlayerCmd::Cast),
         _ => None,
     }
 }
@@ -5035,6 +5142,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
             return Rc::new(None);
         };
         audio.set_preload("auto");
+        enable_remote_playback(&audio);
         {
             let init_st = player_state.peek();
             audio.set_volume(f64::from(sanitize_volume(init_st.volume)));
@@ -6361,6 +6469,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
             let Some(embed_cmd) = parse_embed_player_cmd(&cmd_str) else {
                 return;
             };
+            let mut studio_for_embed = studio;
             runtime.in_scope(scope_id, || match embed_cmd {
                 EmbedPlayerCmd::Toggle => dispatcher.call(PlayerCommand::TogglePlayPause),
                 EmbedPlayerCmd::Play => {
@@ -6375,6 +6484,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
                 }
                 EmbedPlayerCmd::Next => dispatcher.call(PlayerCommand::Next),
                 EmbedPlayerCmd::Prev => dispatcher.call(PlayerCommand::Previous),
+                EmbedPlayerCmd::Cast => studio_for_embed.prompt_cast(),
             });
         });
         let _ = window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref());
@@ -8824,6 +8934,7 @@ mod tests {
         assert_eq!(parse_embed_player_cmd("pause"), Some(EmbedPlayerCmd::Pause));
         assert_eq!(parse_embed_player_cmd("next"), Some(EmbedPlayerCmd::Next));
         assert_eq!(parse_embed_player_cmd("prev"), Some(EmbedPlayerCmd::Prev));
+        assert_eq!(parse_embed_player_cmd("cast"), Some(EmbedPlayerCmd::Cast));
         assert_eq!(parse_embed_player_cmd("seek"), None);
     }
 }

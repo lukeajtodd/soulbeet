@@ -486,6 +486,28 @@ pub fn IconLaptop(#[props(default = 18)] size: u32, #[props(default)] class: Str
 }
 
 #[component]
+pub fn IconCast(#[props(default = 18)] size: u32, #[props(default)] class: String) -> Element {
+    rsx! {
+        svg {
+            width: "{size}",
+            height: "{size}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            "aria-hidden": "true",
+            class: "shrink-0 {class}",
+            path { d: "M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6" }
+            path { d: "M2 12a9 9 0 0 1 8 8" }
+            path { d: "M2 16a5 5 0 0 1 4 4" }
+            line { x1: "2", x2: "2.01", y1: "20", y2: "20" }
+        }
+    }
+}
+
+#[component]
 pub fn IconMinimize2(#[props(default = 18)] size: u32, #[props(default)] class: String) -> Element {
     rsx! {
         svg {

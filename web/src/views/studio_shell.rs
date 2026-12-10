@@ -574,6 +574,9 @@ fn StudioShellContent() -> Element {
                         studio.show_toast("Switched active device");
                     }
                 },
+                on_cast: Some(EventHandler::new(move |_| {
+                    studio.prompt_cast();
+                })),
             }
 
             // Mobile Bottom Navigation (< lg)

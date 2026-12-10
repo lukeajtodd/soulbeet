@@ -8,11 +8,11 @@ use dioxus::prelude::*;
 use shared::client::{ConnectDevice, DevicePlatform};
 
 use crate::{
-    format_duration, use_player, IconCar, IconCheck, IconChevronDown, IconHeart, IconInfo,
-    IconLaptop, IconListMusic, IconListPlus, IconLoader, IconMic2, IconMonitor, IconMusic, IconPause,
-    IconPictureInPicture2, IconPlay, IconRadio, IconRepeat, IconRepeatOne, IconShare2, IconShuffle,
-    IconSkipBack, IconSkipForward, IconSmartphone, IconSparkles, IconStar, IconThumbsDown,
-    IconTrash2, IconVolume1, IconVolume2, IconVolumeX, PlayerTrack, RepeatMode,
+    format_duration, use_player, IconCar, IconCast, IconCheck, IconChevronDown, IconHeart,
+    IconInfo, IconLaptop, IconListMusic, IconListPlus, IconLoader, IconMic2, IconMonitor,
+    IconMusic, IconPause, IconPictureInPicture2, IconPlay, IconRadio, IconRepeat, IconRepeatOne,
+    IconShare2, IconShuffle, IconSkipBack, IconSkipForward, IconSmartphone, IconSparkles, IconStar,
+    IconThumbsDown, IconTrash2, IconVolume1, IconVolume2, IconVolumeX, PlayerTrack, RepeatMode,
     AUTOPLAY_BLOCKED_RESUME_LABEL, AUTOPLAY_BLOCKED_RESUME_TOOLTIP, DISCOVERY_PREVIEW_BADGE_LABEL,
     DISCOVERY_PREVIEW_BADGE_TOOLTIP,
 };
@@ -503,6 +503,7 @@ pub fn StudioPlayerBar(
     #[props(default)] on_add_to_jam: Option<EventHandler<PlayerTrack>>,
     #[props(default)] on_claim_active_device: Option<EventHandler<()>>,
     #[props(default)] on_transfer_to_device: Option<EventHandler<String>>,
+    #[props(default)] on_cast: Option<EventHandler<()>>,
     #[props(default)] mini_player_open: bool,
     #[props(default)] on_toggle_mini_player: Option<EventHandler<()>>,
     #[props(default)] on_inspect_current: Option<EventHandler<()>>,
@@ -630,8 +631,8 @@ pub fn StudioPlayerBar(
                     }
                 }
 
-                // Quick mobile curation + 44x44px Play/Pause (Drop LEFT, Keep MIDDLE, Play/Pause RIGHT)
-                div { class: "flex items-center gap-3 shrink-0",
+                // Quick mobile curation + Cast + 44x44px Play/Pause
+                div { class: "flex items-center gap-1.5 shrink-0",
                     if let Some(track) = current.clone() {
                         {
                             let t_drop = track.clone();
@@ -673,6 +674,19 @@ pub fn StudioPlayerBar(
                                         IconHeart { size: 18, filled: is_starred }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if has_track {
+                        if let Some(cast_cb) = on_cast {
+                            button {
+                                r#type: "button",
+                                title: "Cast / AirPlay",
+                                aria_label: "Cast or AirPlay",
+                                class: "min-w-[44px] min-h-[44px] w-11 h-11 rounded-full inline-flex items-center justify-center text-beet-text-secondary hover:text-beet-text-primary hover:bg-beet-surface-high active:scale-95 transition-[color,background-color,transform] cursor-pointer",
+                                onclick: move |_| cast_cb.call(()),
+                                IconCast { size: 18 }
                             }
                         }
                     }
@@ -1104,6 +1118,20 @@ pub fn StudioPlayerBar(
                     class: drawer_toggle_class(active_drawer_tab == Some(DrawerTab::Inspector), "hidden sm:inline-flex"),
                     onclick: move |_| on_toggle_drawer.call(DrawerTab::Inspector),
                     IconInfo { size: 16 }
+                }
+
+                // Cast / AirPlay Output Picker
+                if has_track {
+                    if let Some(cast_cb) = on_cast {
+                        button {
+                            r#type: "button",
+                            title: "Cast / AirPlay",
+                            aria_label: "Cast or AirPlay",
+                            class: "w-8 h-8 rounded-[8px] inline-flex items-center justify-center text-beet-text-tertiary hover:text-beet-text-primary hover:bg-beet-surface-high cursor-pointer transition-colors",
+                            onclick: move |_| cast_cb.call(()),
+                            IconCast { size: 16 }
+                        }
+                    }
                 }
 
                 // Connect Device Switcher
@@ -1624,8 +1652,13 @@ pub fn StudioPlayerBar(
                             }
                         }
 
-                        // Sheet Utility Row (Lyrics, Queue, Radio, Share/Inspector)
-                        div { class: "grid grid-cols-4 gap-2 pt-2 border-t border-beet-border-subtle",
+                        // Sheet Utility Row (Lyrics, Queue, Radio, Share/Inspector, Cast)
+                        div {
+                            class: if has_track && on_cast.is_some() {
+                                "grid grid-cols-5 gap-2 pt-2 border-t border-beet-border-subtle"
+                            } else {
+                                "grid grid-cols-4 gap-2 pt-2 border-t border-beet-border-subtle"
+                            },
                             button {
                                 r#type: "button",
                                 aria_label: "Open Lyrics",
@@ -1701,6 +1734,23 @@ pub fn StudioPlayerBar(
                                     },
                                     IconInfo { size: 16 }
                                     span { class: "text-[11px] font-medium", "Inspect" }
+                                }
+                            }
+
+                            if has_track {
+                                if let Some(cast_cb) = on_cast {
+                                    button {
+                                        r#type: "button",
+                                        title: "Cast / AirPlay",
+                                        aria_label: "Cast or AirPlay",
+                                        class: "min-h-[44px] rounded-[8px] bg-beet-surface hover:bg-beet-surface-high border border-beet-border-subtle flex flex-col items-center justify-center gap-1 py-1.5 text-beet-text-secondary hover:text-beet-text-primary cursor-pointer transition-colors",
+                                        onclick: move |_| {
+                                            now_playing_open.set(false);
+                                            cast_cb.call(());
+                                        },
+                                        IconCast { size: 16 }
+                                        span { class: "text-[11px] font-medium", "Cast" }
+                                    }
                                 }
                             }
                         }
@@ -1918,5 +1968,63 @@ mod tests {
         assert!(html.contains("reach the Connect hub (retrying...)"), "{html}");
         assert!(html.contains("enable WebSocket support"), "{html}");
         assert!(html.contains("PUBLIC_URL"), "{html}");
+    }
+
+    #[test]
+    fn cast_button_renders_only_when_on_cast_and_track_are_present() {
+        #[derive(Props, PartialEq, Clone)]
+        struct Harness {
+            with_track: bool,
+            with_cast: bool,
+        }
+        let render = |with_track: bool, with_cast: bool| -> String {
+            let mut dom = VirtualDom::new_with_props(
+                |h: Harness| {
+                    let state = use_signal(move || {
+                        let mut s = crate::PlayerState::default();
+                        if h.with_track {
+                            s.current_track = Some(PlayerTrack {
+                                id: "t-cast".into(),
+                                title: "Airwaves".into(),
+                                artist: "Signal".into(),
+                                ..Default::default()
+                            });
+                            s.status = crate::PlaybackStatus::Playing;
+                        }
+                        s
+                    });
+                    let pos = use_signal(|| 10.0f64);
+                    let dur = use_signal(|| 120.0f64);
+                    let dispatcher = Callback::new(|_| {});
+                    use_context_provider(|| crate::PlayerContext::new(state, pos, dur, dispatcher));
+
+                    rsx! {
+                        StudioPlayerBar {
+                            active_drawer_tab: None,
+                            on_toggle_drawer: |_| {},
+                            on_keep: |_| {},
+                            on_drop: |_| {},
+                            on_star: |_| {},
+                            on_rate: |_| {},
+                            on_start_radio: |_| {},
+                            on_cast: h.with_cast.then(|| EventHandler::new(|_| {})),
+                        }
+                    }
+                },
+                Harness { with_track, with_cast },
+            );
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        };
+
+        let html_both = render(true, true);
+        assert!(html_both.contains("aria-label=\"Cast or AirPlay\""), "{html_both}");
+        assert!(html_both.contains("title=\"Cast / AirPlay\""), "{html_both}");
+
+        let html_no_cast = render(true, false);
+        assert!(!html_no_cast.contains("aria-label=\"Cast or AirPlay\""), "{html_no_cast}");
+
+        let html_no_track = render(false, true);
+        assert!(!html_no_track.contains("aria-label=\"Cast or AirPlay\""), "{html_no_track}");
     }
 }
