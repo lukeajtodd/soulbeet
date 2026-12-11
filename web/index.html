@@ -9,6 +9,72 @@
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
         <meta charset="UTF-8" />
+        <script>
+            (function () {
+                var KEY = 'hawkz_embed_theme';
+                var ALLOWED = {
+                    '--beet-canvas': 1, '--beet-sunken': 1, '--beet-surface-low': 1, '--beet-surface': 1,
+                    '--beet-surface-high': 1, '--beet-surface-highest': 1, '--beet-scrim': 1,
+                    '--beet-border-subtle': 1, '--beet-border-default': 1, '--beet-border-strong': 1,
+                    '--beet-text-primary': 1, '--beet-text-secondary': 1, '--beet-text-tertiary': 1,
+                    '--beet-accent-solid': 1, '--beet-accent-text': 1, '--beet-accent-glow': 1, '--beet-accent-surface': 1,
+                    '--beet-leaf-solid': 1, '--beet-leaf-text': 1, '--beet-leaf-glow': 1, '--beet-leaf-ink': 1, '--beet-leaf-surface': 1,
+                    '--beet-font-sans': 1, '--beet-font-display': 1, '--font-sans': 1, '--font-display': 1,
+                    '--color-beet-canvas': 1, '--color-beet-sunken': 1, '--color-beet-surface-low': 1, '--color-beet-surface': 1,
+                    '--color-beet-surface-high': 1, '--color-beet-surface-highest': 1, '--color-beet-panel': 1, '--color-beet-dark': 1,
+                    '--color-beet-border-subtle': 1, '--color-beet-border-default': 1, '--color-beet-border-strong': 1,
+                    '--color-beet-text-primary': 1, '--color-beet-text-secondary': 1, '--color-beet-text-tertiary': 1,
+                    '--color-beet-accent': 1, '--color-beet-accent-glow': 1, '--color-beet-accent-solid': 1, '--color-beet-accent-text': 1, '--color-beet-accent-surface': 1,
+                    '--color-beet-leaf': 1, '--color-beet-leaf-glow': 1, '--color-beet-leaf-solid': 1, '--color-beet-leaf-text': 1, '--color-beet-leaf-surface': 1,
+                    '--color-beet-dim': 1
+                };
+                function apply(tokens) {
+                    if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) return;
+                    var st = document.documentElement && document.documentElement.style;
+                    if (!st) return;
+                    for (var k in tokens) {
+                        if (!Object.prototype.hasOwnProperty.call(tokens, k) || !ALLOWED[k]) continue;
+                        var v = tokens[k];
+                        if (typeof v !== 'string') continue;
+                        v = v.trim();
+                        if (!v || v.length > 256 || /[;{}<>]/.test(v) || /url\s*\(/i.test(v)) continue;
+                        st.setProperty(k, v);
+                    }
+                    var bg = tokens['--beet-canvas'] || tokens['--color-beet-canvas'];
+                    if (bg && !/[;{}<>]/.test(bg)) {
+                        st.backgroundColor = bg;
+                        var m = document.querySelector('meta[name="theme-color"]');
+                        if (m) m.setAttribute('content', bg);
+                    }
+                }
+                function reset() {
+                    var st = document.documentElement && document.documentElement.style;
+                    if (!st) return;
+                    for (var k in ALLOWED) st.removeProperty(k);
+                    st.removeProperty('background-color');
+                }
+                try {
+                    var raw = window.localStorage.getItem(KEY) || window.sessionStorage.getItem(KEY);
+                    if (raw) apply(JSON.parse(raw));
+                } catch (_) {}
+                window.addEventListener('message', function (ev) {
+                    if (!ev || ev.source !== window.parent || !ev.data || ev.data.type !== 'hawkz-theme-sync') return;
+                    if (ev.data.reset === true) {
+                        reset();
+                        try { window.localStorage.removeItem(KEY); window.sessionStorage.removeItem(KEY); } catch (_) {}
+                        return;
+                    }
+                    if (ev.data.tokens && typeof ev.data.tokens === 'object') {
+                        apply(ev.data.tokens);
+                        try {
+                            var s = JSON.stringify(ev.data.tokens);
+                            window.localStorage.setItem(KEY, s);
+                            window.sessionStorage.setItem(KEY, s);
+                        } catch (_) {}
+                    }
+                });
+            })();
+        </script>
     </head>
     <body>
         <div id="main"></div>

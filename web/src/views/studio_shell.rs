@@ -215,7 +215,7 @@ fn StudioShellContent() -> Element {
                         return applied;
                     };
                     try {
-                        var savedTheme = window.sessionStorage.getItem(THEME_STORAGE_KEY);
+                        var savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY) || window.sessionStorage.getItem(THEME_STORAGE_KEY);
                         if (savedTheme) {
                             applyThemeTokens(JSON.parse(savedTheme));
                         }
@@ -234,14 +234,14 @@ fn StudioShellContent() -> Element {
                         if (ev.data.type === 'hawkz-theme-sync') {
                             if (ev.data.reset === true) {
                                 resetThemeTokens();
-                                try { window.sessionStorage.removeItem(THEME_STORAGE_KEY); } catch (_) {}
+                                try { window.localStorage.removeItem(THEME_STORAGE_KEY); window.sessionStorage.removeItem(THEME_STORAGE_KEY); } catch (_) {}
                                 return;
                             }
                             var applied = applyThemeTokens(ev.data.tokens);
                             if (applied) {
                                 try {
                                     var merged = {};
-                                    var prevRaw = window.sessionStorage.getItem(THEME_STORAGE_KEY);
+                                    var prevRaw = window.localStorage.getItem(THEME_STORAGE_KEY) || window.sessionStorage.getItem(THEME_STORAGE_KEY);
                                     if (prevRaw) {
                                         var prevObj = JSON.parse(prevRaw);
                                         if (prevObj && typeof prevObj === 'object' && !Array.isArray(prevObj)) {
@@ -253,7 +253,9 @@ fn StudioShellContent() -> Element {
                                             merged[k] = applied[k];
                                         }
                                     }
-                                    window.sessionStorage.setItem(THEME_STORAGE_KEY, JSON.stringify(merged));
+                                    var serialized = JSON.stringify(merged);
+                                    window.localStorage.setItem(THEME_STORAGE_KEY, serialized);
+                                    window.sessionStorage.setItem(THEME_STORAGE_KEY, serialized);
                                 } catch (_) {}
                             }
                         }
