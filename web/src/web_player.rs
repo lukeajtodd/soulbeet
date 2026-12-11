@@ -4876,6 +4876,211 @@ impl Drop for EmbedBridgeGuard {
     }
 }
 
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn format_document_title(track: Option<&PlayerTrack>, playing: bool) -> String {
+    if !playing {
+        return "Soulbeet".to_string();
+    }
+    let Some(track) = track else {
+        return "Soulbeet".to_string();
+    };
+    let title = track.title.trim();
+    let artist = track.artist.trim();
+    if title.is_empty() {
+        return "Soulbeet".to_string();
+    }
+    if artist.is_empty() {
+        format!("{title} · Soulbeet")
+    } else {
+        format!("{title} — {artist} · Soulbeet")
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct MediaSessionSnapshot {
+    active: bool,
+    playing: bool,
+    track_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    cover_url: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_media_session_snapshot(state: &PlayerState, origin: Option<&str>) -> MediaSessionSnapshot {
+    let Some(track) = state.current_track.as_ref() else {
+        return MediaSessionSnapshot::default();
+    };
+    MediaSessionSnapshot {
+        active: true,
+        playing: state.status.is_playing(),
+        track_id: track.id.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.as_deref().map(str::trim).unwrap_or("").to_string(),
+        cover_url: resolve_embed_cover_url(track, origin),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_browser_media_session(state: &PlayerState, snapshot: &MediaSessionSnapshot) {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let doc_title = format_document_title(state.current_track.as_ref(), snapshot.playing);
+    if let Some(doc) = window.document() {
+        doc.set_title(&doc_title);
+    }
+
+    let navigator = window.navigator();
+    let Ok(media_session) =
+        js_sys::Reflect::get(navigator.as_ref(), &JsValue::from_str("mediaSession"))
+    else {
+        return;
+    };
+    if media_session.is_undefined() || media_session.is_null() {
+        return;
+    }
+
+    if !snapshot.active {
+        let _ = js_sys::Reflect::set(
+            &media_session,
+            &JsValue::from_str("metadata"),
+            &JsValue::NULL,
+        );
+        let _ = js_sys::Reflect::set(
+            &media_session,
+            &JsValue::from_str("playbackState"),
+            &JsValue::from_str("none"),
+        );
+        return;
+    }
+
+    if let Ok(ctor_val) = js_sys::Reflect::get(&window, &JsValue::from_str("MediaMetadata")) {
+        if let Some(ctor_fn) = ctor_val.dyn_ref::<js_sys::Function>() {
+            let init = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(
+                &init,
+                &JsValue::from_str("title"),
+                &JsValue::from_str(&snapshot.title),
+            );
+            let _ = js_sys::Reflect::set(
+                &init,
+                &JsValue::from_str("artist"),
+                &JsValue::from_str(&snapshot.artist),
+            );
+            let _ = js_sys::Reflect::set(
+                &init,
+                &JsValue::from_str("album"),
+                &JsValue::from_str(&snapshot.album),
+            );
+            let artwork = js_sys::Array::new();
+            if let Some(ref cover) = snapshot.cover_url {
+                let entry = js_sys::Object::new();
+                let _ = js_sys::Reflect::set(
+                    &entry,
+                    &JsValue::from_str("src"),
+                    &JsValue::from_str(cover),
+                );
+                let _ = js_sys::Reflect::set(
+                    &entry,
+                    &JsValue::from_str("sizes"),
+                    &JsValue::from_str("512x512"),
+                );
+                let _ = js_sys::Reflect::set(
+                    &entry,
+                    &JsValue::from_str("type"),
+                    &JsValue::from_str("image/jpeg"),
+                );
+                artwork.push(&entry);
+            }
+            let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artwork"), &artwork);
+            if let Ok(meta) = js_sys::Reflect::construct(ctor_fn, &js_sys::Array::of1(&init)) {
+                let _ = js_sys::Reflect::set(
+                    &media_session,
+                    &JsValue::from_str("metadata"),
+                    &meta,
+                );
+            }
+        }
+    }
+
+    let playback_state = if snapshot.playing { "playing" } else { "paused" };
+    let _ = js_sys::Reflect::set(
+        &media_session,
+        &JsValue::from_str("playbackState"),
+        &JsValue::from_str(playback_state),
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_browser_media_session(
+    state: &PlayerState,
+    last_snapshot: &std::cell::RefCell<Option<MediaSessionSnapshot>>,
+) {
+    let next = build_media_session_snapshot(state, embed_window_origin().as_deref());
+    {
+        let prev = last_snapshot.borrow();
+        if prev.as_ref() == Some(&next) {
+            return;
+        }
+    }
+    apply_browser_media_session(state, &next);
+    *last_snapshot.borrow_mut() = Some(next);
+}
+
+#[cfg(target_arch = "wasm32")]
+struct MediaSessionGuard {
+    actions: Vec<&'static str>,
+    _no_arg_cbs: Vec<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    _seek_cb: Option<wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for MediaSessionGuard {
+    fn drop(&mut self) {
+        use wasm_bindgen::{JsCast, JsValue};
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        if let Some(doc) = window.document() {
+            doc.set_title("Soulbeet");
+        }
+        let navigator = window.navigator();
+        let Ok(media_session) =
+            js_sys::Reflect::get(navigator.as_ref(), &JsValue::from_str("mediaSession"))
+        else {
+            return;
+        };
+        if media_session.is_undefined() || media_session.is_null() {
+            return;
+        }
+        if let Ok(set_fn_val) =
+            js_sys::Reflect::get(&media_session, &JsValue::from_str("setActionHandler"))
+        {
+            if let Some(set_fn) = set_fn_val.dyn_ref::<js_sys::Function>() {
+                for action in &self.actions {
+                    let _ = set_fn.call2(&media_session, &JsValue::from_str(action), &JsValue::NULL);
+                }
+            }
+        }
+        let _ = js_sys::Reflect::set(
+            &media_session,
+            &JsValue::from_str("metadata"),
+            &JsValue::NULL,
+        );
+        let _ = js_sys::Reflect::set(
+            &media_session,
+            &JsValue::from_str("playbackState"),
+            &JsValue::from_str("none"),
+        );
+    }
+}
+
 /// Host provider mounting `PlayerContext`, `WebStudioContext`, HTML5 `<audio>`,
 /// `WS /api/downloads/updates`, `WS /api/ws/connect`, and initial bootstrap/discovery data.
 #[component]
@@ -6492,13 +6697,167 @@ pub fn WebStudioProvider(children: Element) -> Element {
     });
 
     #[cfg(target_arch = "wasm32")]
+    let last_media_session_snapshot =
+        use_hook(|| Rc::new(std::cell::RefCell::new(None::<MediaSessionSnapshot>)));
+
+    // Register OS / Bluetooth MediaSession transport action handlers directly in this audio context.
+    #[cfg(target_arch = "wasm32")]
+    let _media_session_guard = use_hook(move || {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::{JsCast, JsValue};
+
+        let mut actions = Vec::new();
+        let mut no_arg_cbs = Vec::new();
+        let mut seek_cb = None;
+
+        let Some(window) = web_sys::window() else {
+            return Rc::new(MediaSessionGuard {
+                actions,
+                _no_arg_cbs: no_arg_cbs,
+                _seek_cb: seek_cb,
+            });
+        };
+        let navigator = window.navigator();
+        let Ok(media_session) =
+            js_sys::Reflect::get(navigator.as_ref(), &JsValue::from_str("mediaSession"))
+        else {
+            return Rc::new(MediaSessionGuard {
+                actions,
+                _no_arg_cbs: no_arg_cbs,
+                _seek_cb: seek_cb,
+            });
+        };
+        if media_session.is_undefined() || media_session.is_null() {
+            return Rc::new(MediaSessionGuard {
+                actions,
+                _no_arg_cbs: no_arg_cbs,
+                _seek_cb: seek_cb,
+            });
+        }
+        let Ok(set_fn_val) =
+            js_sys::Reflect::get(&media_session, &JsValue::from_str("setActionHandler"))
+        else {
+            return Rc::new(MediaSessionGuard {
+                actions,
+                _no_arg_cbs: no_arg_cbs,
+                _seek_cb: seek_cb,
+            });
+        };
+        let Some(set_fn) = set_fn_val.dyn_ref::<js_sys::Function>() else {
+            return Rc::new(MediaSessionGuard {
+                actions,
+                _no_arg_cbs: no_arg_cbs,
+                _seek_cb: seek_cb,
+            });
+        };
+
+        let runtime = dioxus::core::Runtime::current();
+        let scope_id = dioxus::core::current_scope_id();
+
+        let register_no_arg = |action: &'static str,
+                               cb: Closure<dyn FnMut()>,
+                               actions: &mut Vec<&'static str>,
+                               cbs: &mut Vec<Closure<dyn FnMut()>>| {
+            if set_fn
+                .call2(
+                    &media_session,
+                    &JsValue::from_str(action),
+                    cb.as_ref().unchecked_ref(),
+                )
+                .is_ok()
+            {
+                actions.push(action);
+                cbs.push(cb);
+            }
+        };
+
+        {
+            let rt = Rc::clone(&runtime);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                rt.in_scope(scope_id, || {
+                    if !player_state.peek().status.is_active() {
+                        dispatcher.call(PlayerCommand::TogglePlayPause);
+                    }
+                });
+            });
+            register_no_arg("play", cb, &mut actions, &mut no_arg_cbs);
+        }
+        {
+            let rt = Rc::clone(&runtime);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                rt.in_scope(scope_id, || {
+                    if player_state.peek().status.is_active() {
+                        dispatcher.call(PlayerCommand::TogglePlayPause);
+                    }
+                });
+            });
+            register_no_arg("pause", cb, &mut actions, &mut no_arg_cbs);
+        }
+        {
+            let rt = Rc::clone(&runtime);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                rt.in_scope(scope_id, || {
+                    dispatcher.call(PlayerCommand::Previous);
+                });
+            });
+            register_no_arg("previoustrack", cb, &mut actions, &mut no_arg_cbs);
+        }
+        {
+            let rt = Rc::clone(&runtime);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                rt.in_scope(scope_id, || {
+                    dispatcher.call(PlayerCommand::Next);
+                });
+            });
+            register_no_arg("nexttrack", cb, &mut actions, &mut no_arg_cbs);
+        }
+        {
+            let rt = Rc::clone(&runtime);
+            let cb = Closure::<dyn FnMut(JsValue)>::new(move |details: JsValue| {
+                if !details.is_object() || details.is_null() {
+                    return;
+                }
+                if let Ok(seek_val) = js_sys::Reflect::get(&details, &JsValue::from_str("seekTime"))
+                {
+                    if let Some(secs) = seek_val.as_f64() {
+                        if secs.is_finite() && secs >= 0.0 {
+                            rt.in_scope(scope_id, || {
+                                dispatcher.call(PlayerCommand::Seek(secs));
+                            });
+                        }
+                    }
+                }
+            });
+            if set_fn
+                .call2(
+                    &media_session,
+                    &JsValue::from_str("seekto"),
+                    cb.as_ref().unchecked_ref(),
+                )
+                .is_ok()
+            {
+                actions.push("seekto");
+                seek_cb = Some(cb);
+            }
+        }
+
+        Rc::new(MediaSessionGuard {
+            actions,
+            _no_arg_cbs: no_arg_cbs,
+            _seek_cb: seek_cb,
+        })
+    });
+
+    #[cfg(target_arch = "wasm32")]
     {
         let last_embed_for_effect = Rc::clone(&last_embed_broadcast_ms);
+        let last_media_for_effect = Rc::clone(&last_media_session_snapshot);
         use_effect(move || {
             let state = player_state.read();
             let pos = *position_secs.peek();
             let dur = *duration_secs.peek();
             broadcast_embed_player_state(&state, pos, dur, &last_embed_for_effect);
+            sync_browser_media_session(&state, &last_media_for_effect);
         });
     }
 
@@ -8936,5 +9295,15 @@ mod tests {
         assert_eq!(parse_embed_player_cmd("prev"), Some(EmbedPlayerCmd::Prev));
         assert_eq!(parse_embed_player_cmd("cast"), Some(EmbedPlayerCmd::Cast));
         assert_eq!(parse_embed_player_cmd("seek"), None);
+
+        assert_eq!(
+            format_document_title(active_state.current_track.as_ref(), true),
+            "Midnight Signal — Test Artist · Soulbeet"
+        );
+        assert_eq!(
+            format_document_title(active_state.current_track.as_ref(), false),
+            "Soulbeet"
+        );
+        assert_eq!(format_document_title(None, true), "Soulbeet");
     }
 }

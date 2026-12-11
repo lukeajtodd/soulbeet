@@ -127,13 +127,106 @@ fn StudioShellContent() -> Element {
             let mut eval = document::eval(
                 r#"
                 if (window.parent && window.parent !== window) {
+                    var THEME_STORAGE_KEY = 'hawkz_embed_theme';
+                    var ALLOWED_THEME_TOKENS = {
+                        '--beet-canvas': true,
+                        '--beet-sunken': true,
+                        '--beet-surface-low': true,
+                        '--beet-surface': true,
+                        '--beet-surface-high': true,
+                        '--beet-surface-highest': true,
+                        '--beet-border-strong': true,
+                        '--beet-accent-solid': true,
+                        '--beet-accent-text': true,
+                        '--beet-accent-glow': true,
+                        '--beet-leaf-solid': true,
+                        '--beet-leaf-text': true,
+                        '--beet-leaf-glow': true,
+                        '--beet-leaf-ink': true,
+                        '--beet-font-sans': true,
+                        '--beet-font-display': true,
+                        '--color-beet-canvas': true,
+                        '--color-beet-dark': true,
+                        '--color-beet-accent': true,
+                        '--color-beet-accent-solid': true,
+                        '--color-beet-accent-text': true,
+                        '--color-beet-dim': true
+                    };
+                    var isSafeCssValue = function (val) {
+                        if (typeof val !== 'string') return false;
+                        var trimmed = val.trim();
+                        if (!trimmed || trimmed.length > 256) return false;
+                        if (/[;{}<>]/.test(trimmed)) return false;
+                        if (/url\s*\(/i.test(trimmed)) return false;
+                        return true;
+                    };
+                    var resetThemeTokens = function () {
+                        var rootStyle = document.documentElement && document.documentElement.style;
+                        if (!rootStyle) return;
+                        for (var k in ALLOWED_THEME_TOKENS) {
+                            if (Object.prototype.hasOwnProperty.call(ALLOWED_THEME_TOKENS, k)) {
+                                rootStyle.removeProperty(k);
+                            }
+                        }
+                    };
+                    var applyThemeTokens = function (tokens) {
+                        if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) return null;
+                        var rootStyle = document.documentElement && document.documentElement.style;
+                        if (!rootStyle) return null;
+                        var applied = {};
+                        for (var k in tokens) {
+                            if (!Object.prototype.hasOwnProperty.call(tokens, k)) continue;
+                            if (!Object.prototype.hasOwnProperty.call(ALLOWED_THEME_TOKENS, k)) continue;
+                            var raw = tokens[k];
+                            if (!isSafeCssValue(raw)) continue;
+                            var clean = raw.trim();
+                            rootStyle.setProperty(k, clean);
+                            applied[k] = clean;
+                        }
+                        return applied;
+                    };
+                    try {
+                        var savedTheme = window.sessionStorage.getItem(THEME_STORAGE_KEY);
+                        if (savedTheme) {
+                            applyThemeTokens(JSON.parse(savedTheme));
+                        }
+                    } catch (_) {}
                     if (window.__soulbeetEmbedNavListener) {
                         window.removeEventListener('message', window.__soulbeetEmbedNavListener);
                     }
                     window.__soulbeetEmbedNavListener = function (ev) {
-                        if (!ev || !ev.data || ev.data.type !== 'soulbeet-embed-nav') return;
-                        if (ev.data.dir === 'back' || ev.data.dir === 'forward') {
-                            dioxus.send(ev.data.dir);
+                        if (!ev || ev.source !== window.parent || !ev.data) return;
+                        if (ev.data.type === 'soulbeet-embed-nav') {
+                            if (ev.data.dir === 'back' || ev.data.dir === 'forward') {
+                                dioxus.send(ev.data.dir);
+                            }
+                            return;
+                        }
+                        if (ev.data.type === 'hawkz-theme-sync') {
+                            if (ev.data.reset === true) {
+                                resetThemeTokens();
+                                try { window.sessionStorage.removeItem(THEME_STORAGE_KEY); } catch (_) {}
+                                return;
+                            }
+                            var applied = applyThemeTokens(ev.data.tokens);
+                            if (applied) {
+                                try {
+                                    var merged = {};
+                                    var prevRaw = window.sessionStorage.getItem(THEME_STORAGE_KEY);
+                                    if (prevRaw) {
+                                        var prevObj = JSON.parse(prevRaw);
+                                        if (prevObj && typeof prevObj === 'object' && !Array.isArray(prevObj)) {
+                                            merged = prevObj;
+                                        }
+                                    }
+                                    for (var k in applied) {
+                                        if (Object.prototype.hasOwnProperty.call(applied, k)) {
+                                            merged[k] = applied[k];
+                                        }
+                                    }
+                                    window.sessionStorage.setItem(THEME_STORAGE_KEY, JSON.stringify(merged));
+                                } catch (_) {}
+                            }
                         }
                     };
                     window.addEventListener('message', window.__soulbeetEmbedNavListener);
