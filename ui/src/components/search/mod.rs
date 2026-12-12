@@ -857,7 +857,6 @@ pub fn Search() -> Element {
                     }
                 }
                 AutoDownloadEvent::PickedSource { .. } | AutoDownloadEvent::Downloading { .. } => {
-                    let item_id_timer = item_id.clone();
                     download_states
                         .write()
                         .insert(item_id.clone(), DownloadRowState::Done);
@@ -867,15 +866,6 @@ pub fn Search() -> Element {
                             states.insert(track.id.clone(), DownloadRowState::Done);
                         }
                     }
-                    spawn(async move {
-                        crate::sleep_ms(5000).await;
-                        let current = download_states.peek().get(&item_id_timer).cloned();
-                        if matches!(current, Some(DownloadRowState::Done)) {
-                            download_states
-                                .write()
-                                .insert(item_id_timer, DownloadRowState::Idle);
-                        }
-                    });
                 }
                 AutoDownloadEvent::FallbackToManual {
                     batch_id,
@@ -949,7 +939,6 @@ pub fn Search() -> Element {
                     }
                 }
                 AutoDownloadEvent::PickedSource { .. } | AutoDownloadEvent::Downloading { .. } => {
-                    let item_id_timer = item_id.clone();
                     download_states
                         .write()
                         .insert(item_id.clone(), DownloadRowState::Done);
@@ -959,15 +948,6 @@ pub fn Search() -> Element {
                             states.insert(track.id.clone(), DownloadRowState::Done);
                         }
                     }
-                    spawn(async move {
-                        crate::sleep_ms(5000).await;
-                        let current = download_states.peek().get(&item_id_timer).cloned();
-                        if matches!(current, Some(DownloadRowState::Done)) {
-                            download_states
-                                .write()
-                                .insert(item_id_timer, DownloadRowState::Idle);
-                        }
-                    });
                 }
                 AutoDownloadEvent::FallbackToManual {
                     batch_id,

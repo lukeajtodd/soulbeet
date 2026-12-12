@@ -471,11 +471,21 @@ pub fn MornyeDownloadOptionsModal(
     }
 }
 
+/// Normalized key matching a Mornye track across search, preview, and active transfers.
+pub fn mornye_track_key(title: &str, artist: &str) -> String {
+    format!(
+        "{}|{}",
+        title.trim().to_ascii_lowercase(),
+        artist.trim().to_ascii_lowercase()
+    )
+}
+
 #[component]
 pub fn MornyeResolvePreviewCard(
     preview: MornyeResolveResponse,
     on_close: EventHandler<()>,
     on_open_options: EventHandler<MornyeDownloadOptionsState>,
+    #[props(default)] queued_keys: HashSet<String>,
 ) -> Element {
     let mut selected = use_signal(|| {
         (0..preview.tracks.len()).collect::<HashSet<usize>>()
@@ -692,21 +702,38 @@ pub fn MornyeResolvePreviewCard(
                                         "Missing"
                                     }
                                 }
-                                button {
-                                    r#type: "button",
-                                    title: "Acquire track",
-                                    aria_label: "Acquire {track.title}",
-                                    class: "inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-beet-surface-high hover:bg-beet-leaf-surface border border-beet-border-subtle hover:border-beet-leaf/40 text-[11px] font-medium text-beet-text-primary transition-colors cursor-pointer shrink-0",
-                                    onclick: move |_| {
-                                        on_open_options.call(MornyeDownloadOptionsState {
-                                            title: single_title.clone(),
-                                            tracks: vec![single_track.clone()],
-                                            default_create_playlist: false,
-                                            suggested_playlist_name: single_title.clone(),
-                                        });
-                                    },
-                                    IconDownload { size: 12 }
-                                    span { class: "hidden sm:inline", "Acquire" }
+                                {
+                                    let track_key = mornye_track_key(&track.title, &track.artist);
+                                    let is_queued = queued_keys.contains(&track_key);
+                                    if is_queued {
+                                        rsx! {
+                                            span {
+                                                class: "inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/30 text-[11px] font-medium text-beet-leaf-text shrink-0",
+                                                title: "Queued in Transfers",
+                                                IconCheck { size: 11 }
+                                                span { class: "hidden sm:inline", "Queued" }
+                                            }
+                                        }
+                                    } else {
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                title: "Acquire track",
+                                                aria_label: "Acquire {track.title}",
+                                                class: "inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-beet-surface-high hover:bg-beet-leaf-surface border border-beet-border-subtle hover:border-beet-leaf/40 text-[11px] font-medium text-beet-text-primary transition-colors cursor-pointer shrink-0",
+                                                onclick: move |_| {
+                                                    on_open_options.call(MornyeDownloadOptionsState {
+                                                        title: single_title.clone(),
+                                                        tracks: vec![single_track.clone()],
+                                                        default_create_playlist: false,
+                                                        suggested_playlist_name: single_title.clone(),
+                                                    });
+                                                },
+                                                IconDownload { size: 12 }
+                                                span { class: "hidden sm:inline", "Acquire" }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

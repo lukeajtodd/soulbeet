@@ -40,8 +40,8 @@ use ui::{
 use crate::auth::use_auth;
 use crate::mornye_web::{
     acquire_mornye_batch, fetch_mornye_search, fetch_mornye_sources, load_saved_providers,
-    resolve_mornye_url, save_providers, MornyeDownloadOptionsModal, MornyeDownloadOptionsState,
-    MornyeResolvePreviewCard, SourceBadge, DEFAULT_PROVIDER_CHIPS,
+    mornye_track_key, resolve_mornye_url, save_providers, MornyeDownloadOptionsModal,
+    MornyeDownloadOptionsState, MornyeResolvePreviewCard, SourceBadge, DEFAULT_PROVIDER_CHIPS,
 };
 use crate::navidrome_web::{
     fetch_album_tracks, search_navidrome, NavidromeSearchHits, SubsonicAlbumSummary,
@@ -446,6 +446,7 @@ pub fn SearchPage() -> Element {
     let mut mornye_dl_options = use_signal(|| None::<MornyeDownloadOptionsState>);
     let mut mornye_dl_submitting = use_signal(|| false);
     let mut mornye_dl_error = use_signal(|| None::<String>);
+    let mut mornye_queued_keys = use_signal::<HashSet<String>>(HashSet::new);
 
     // Fetch available Mornye search providers on mount
     use_future(move || async move {
@@ -602,7 +603,6 @@ pub fn SearchPage() -> Element {
             track_count,
             ..
         } => {
-            let item_id_timer = item_id.clone();
             set_album_and_tracks_download_state(&item_id, DownloadRowState::Done);
             if queued_toast_batches.write().insert(batch_id.clone()) {
                 let label = batch_to_name
@@ -621,26 +621,8 @@ pub fn SearchPage() -> Element {
                 };
                 show_queued_notice(format!("Queued \"{label}\" for download"), detail);
             }
-            spawn(async move {
-                sleep_ms(5000).await;
-                let cached_track_ids: Vec<String> = album_cache
-                    .peek()
-                    .get(&item_id_timer)
-                    .map(|c| c.tracks.iter().map(|t| t.id.clone()).collect())
-                    .unwrap_or_default();
-                let mut states = download_states.write();
-                if matches!(states.get(&item_id_timer), Some(DownloadRowState::Done)) {
-                    states.insert(item_id_timer, DownloadRowState::Idle);
-                }
-                for tid in cached_track_ids {
-                    if matches!(states.get(&tid), Some(DownloadRowState::Done)) {
-                        states.insert(tid, DownloadRowState::Idle);
-                    }
-                }
-            });
         }
         AutoDownloadEvent::Downloading { batch_id } => {
-            let item_id_timer = item_id.clone();
             set_album_and_tracks_download_state(&item_id, DownloadRowState::Done);
             if queued_toast_batches.write().insert(batch_id.clone()) {
                 let label = batch_to_name
@@ -650,23 +632,6 @@ pub fn SearchPage() -> Element {
                     .unwrap_or_else(|| "Download".to_string());
                 show_queued_notice(format!("Queued \"{label}\" for download"), None);
             }
-            spawn(async move {
-                sleep_ms(5000).await;
-                let cached_track_ids: Vec<String> = album_cache
-                    .peek()
-                    .get(&item_id_timer)
-                    .map(|c| c.tracks.iter().map(|t| t.id.clone()).collect())
-                    .unwrap_or_default();
-                let mut states = download_states.write();
-                if matches!(states.get(&item_id_timer), Some(DownloadRowState::Done)) {
-                    states.insert(item_id_timer, DownloadRowState::Idle);
-                }
-                for tid in cached_track_ids {
-                    if matches!(states.get(&tid), Some(DownloadRowState::Done)) {
-                        states.insert(tid, DownloadRowState::Idle);
-                    }
-                }
-            });
         }
         AutoDownloadEvent::FallbackToManual {
             batch_id,
@@ -2988,6 +2953,7 @@ pub fn SearchPage() -> Element {
                 } else if let Some(preview) = resolved_snapshot {
                     MornyeResolvePreviewCard {
                         preview,
+                        queued_keys: mornye_queued_keys.read().clone(),
                         on_close: move |_| {
                             mornye_resolved.set(None);
                             mornye_resolve_error.set(None);
@@ -3521,21 +3487,44 @@ pub fn SearchPage() -> Element {
                                                                     "{d}"
                                                                 }
                                                             }
-                                                            button {
-                                                                r#type: "button",
-                                                                disabled: !has_folder,
-                                                                class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-beet-surface-high hover:bg-beet-leaf-surface border border-beet-border-subtle hover:border-beet-leaf/40 text-[12px] font-medium text-beet-text-primary transition-colors cursor-pointer disabled:opacity-50 shrink-0",
-                                                                onclick: move |_| {
-                                                                    mornye_dl_error.set(None);
-                                                                    mornye_dl_options.set(Some(MornyeDownloadOptionsState {
-                                                                        title: trk_title.clone(),
-                                                                        tracks: vec![acq.clone()],
-                                                                        default_create_playlist: false,
-                                                                        suggested_playlist_name: trk_title.clone(),
-                                                                    }));
-                                                                },
-                                                                IconDownload { size: 13 }
-                                                                span { "Acquire" }
+                                                            {
+                                                                let m_key = mornye_track_key(&trk.title, &trk.artist);
+                                                                let in_transfers = mornye_queued_keys.read().contains(&m_key)
+                                                                    || studio.downloads.read().values().any(|d| {
+                                                                        d.in_flight()
+                                                                            && d.item
+                                                                                .to_ascii_lowercase()
+                                                                                .contains(&trk.title.trim().to_ascii_lowercase())
+                                                                    });
+                                                                if in_transfers {
+                                                                    rsx! {
+                                                                        span {
+                                                                            class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-beet-leaf-surface border border-beet-leaf-solid/30 text-[12px] font-medium text-beet-leaf-text shrink-0",
+                                                                            title: "In Transfers",
+                                                                            IconCheck { size: 13 }
+                                                                            span { "Queued" }
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    rsx! {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            disabled: !has_folder,
+                                                                            class: "inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-beet-surface-high hover:bg-beet-leaf-surface border border-beet-border-subtle hover:border-beet-leaf/40 text-[12px] font-medium text-beet-text-primary transition-colors cursor-pointer disabled:opacity-50 shrink-0",
+                                                                            onclick: move |_| {
+                                                                                mornye_dl_error.set(None);
+                                                                                mornye_dl_options.set(Some(MornyeDownloadOptionsState {
+                                                                                    title: trk_title.clone(),
+                                                                                    tracks: vec![acq.clone()],
+                                                                                    default_create_playlist: false,
+                                                                                    suggested_playlist_name: trk_title.clone(),
+                                                                                }));
+                                                                            },
+                                                                            IconDownload { size: 13 }
+                                                                            span { "Acquire" }
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -3928,6 +3917,12 @@ pub fn SearchPage() -> Element {
                                 Ok(resp) => {
                                     mornye_dl_submitting.set(false);
                                     mornye_dl_options.set(None);
+                                    {
+                                        let mut qk = mornye_queued_keys.write();
+                                        for t in &req.tracks {
+                                            qk.insert(mornye_track_key(&t.title, &t.artist));
+                                        }
+                                    }
                                     let count = resp.queued_count;
                                     let msg = if count == 1 {
                                         "Added 1 track to queue".to_string()
