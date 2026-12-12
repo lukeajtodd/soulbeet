@@ -7176,6 +7176,10 @@ pub fn WebStudioProvider(children: Element) -> Element {
                     DownloadEvent::Progress(data) => {
                         let mut map = dl_sig.write();
                         for file in data {
+                            if let Some(ref bid) = file.batch_id {
+                                let placeholder_id = format!("retry:{bid}");
+                                map.retain(|_, v| v.id != placeholder_id);
+                            }
                             map.insert(file.item.clone(), file);
                         }
                     }
@@ -7191,6 +7195,61 @@ pub fn WebStudioProvider(children: Element) -> Element {
                         map.insert(entry.item.clone(), *entry);
                     }
                     DownloadEvent::AutoDownload(auto_event) => {
+                        match &auto_event {
+                            shared::download::AutoDownloadEvent::PickedSource {
+                                batch_id,
+                                source,
+                                ..
+                            } => {
+                                let placeholder_id = format!("retry:{batch_id}");
+                                let mut map = dl_sig.write();
+                                if let Some(row) = map.values_mut().find(|r| r.id == placeholder_id)
+                                {
+                                    row.source = source.clone();
+                                }
+                            }
+                            shared::download::AutoDownloadEvent::FallbackToManual {
+                                batch_id,
+                                reason,
+                                ..
+                            } => {
+                                let placeholder_id = format!("retry:{batch_id}");
+                                let mut map = dl_sig.write();
+                                if let Some(row) = map.values_mut().find(|r| r.id == placeholder_id)
+                                {
+                                    let msg = match reason {
+                                        shared::download::ManualReason::NoConfidentMatch => {
+                                            "No confident match found — try another source or tweak the title".to_string()
+                                        }
+                                        shared::download::ManualReason::LossyOnly { backend } => {
+                                            format!(
+                                                "Only lossy results on {} — enable Allow lossy fallback or pick {} directly",
+                                                shared::backends::name(backend),
+                                                shared::backends::name(backend)
+                                            )
+                                        }
+                                        shared::download::ManualReason::IncompleteAlbum { found, expected } => {
+                                            format!("Only found {found}/{expected} tracks — try another source")
+                                        }
+                                    };
+                                    row.state = shared::download::DownloadState::Failed(msg.clone());
+                                    row.error = Some(msg);
+                                }
+                            }
+                            shared::download::AutoDownloadEvent::Failed { batch_id, failure } => {
+                                let placeholder_id = format!("retry:{batch_id}");
+                                let mut map = dl_sig.write();
+                                if let Some(row) = map.values_mut().find(|r| r.id == placeholder_id)
+                                {
+                                    row.state = shared::download::DownloadState::Failed(
+                                        failure.message.clone(),
+                                    );
+                                    row.error = Some(failure.message.clone());
+                                    row.failure = Some(failure.clone());
+                                }
+                            }
+                            _ => {}
+                        }
                         auto_download_signal.set(Some(auto_event));
                     }
                     DownloadEvent::AcquireAndPlay(acquire_event) => {

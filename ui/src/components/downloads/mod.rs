@@ -273,12 +273,35 @@ fn use_transfer_actions(mut downloads_signal: Signal<HashMap<String, DownloadPro
     let retry_download: item::RetryDownloadHandler = use_callback(
         move |req: api::RetryDownloadRequest| -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
             let failed_item = req.failed_item.clone();
+            let display_item = if req.artist.trim().is_empty() {
+                req.title.trim().to_string()
+            } else {
+                format!("{} - {}", req.artist.trim(), req.title.trim())
+            };
+            let source_label = req
+                .backend
+                .as_deref()
+                .map(|b| format!("Searching {}", shared::backends::name(b)))
+                .unwrap_or_else(|| "Searching other sources".to_string());
+            let target_backend = req.backend.clone();
+            let target_album = req.album.clone();
             Box::pin(async move {
                 match call_with_auth(auth, api::retry_failed_download(req)).await {
-                    Ok(api::AutoDownloadResult::Accepted { .. }) => {
+                    Ok(api::AutoDownloadResult::Accepted { batch_id }) => {
+                        let mut map = downloads_signal.write();
                         if !failed_item.is_empty() {
-                            downloads_signal.write().remove(&failed_item);
+                            map.remove(&failed_item);
                         }
+                        let mut placeholder = DownloadProgress::queued(
+                            format!("retry:{batch_id}"),
+                            source_label,
+                            display_item.clone(),
+                            0,
+                        );
+                        placeholder.backend = target_backend;
+                        placeholder.batch_id = Some(batch_id);
+                        placeholder.batch_label = target_album;
+                        map.insert(display_item, placeholder);
                         Ok(())
                     }
                     Ok(api::AutoDownloadResult::Error(failure)) => Err(failure.message),
