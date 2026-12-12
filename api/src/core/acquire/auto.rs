@@ -102,14 +102,32 @@ pub async fn auto_download(
     folder: Folder,
     query: DownloadQuery,
 ) -> Result<String, Failure> {
+    let only_backend = query.backend.clone();
+    auto_download_with_options(ctx, folder, query, only_backend, None, false).await
+}
+
+/// Like `auto_download`, with optional per-request backend targeting, exclusion, and lossy opt-in
+/// so a user can retry a failed transfer from another source without changing global settings.
+pub async fn auto_download_with_options(
+    ctx: &UserCtx,
+    folder: Folder,
+    query: DownloadQuery,
+    only_backend: Option<String>,
+    exclude_backend: Option<String>,
+    allow_lossy: bool,
+) -> Result<String, Failure> {
     if let Some(failure) = crate::importer_health::blocking_failure().await {
         return Err(failure);
     }
 
-    // Search every configured backend (per D-06), the lossy-only ones as the user allows.
+    // Search configured backends, honoring per-request target/exclude and lossy opt-in.
     let usable = async {
-        let lossy = settings::get(ctx).await?.lossy_fallback;
-        sources::usable_backends(lossy).await
+        let mut lossy = settings::get(ctx).await?.lossy_fallback;
+        if allow_lossy && lossy == LossyFallback::Never {
+            lossy = LossyFallback::Auto;
+        }
+        sources::usable_backends_for(lossy, only_backend.as_deref(), exclude_backend.as_deref())
+            .await
     };
     let backends = match usable.await {
         Ok(backends) => backends,

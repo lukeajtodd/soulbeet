@@ -192,10 +192,17 @@ struct TransferActions {
     import_again: item::ImportHandler,
     load_choices: ChoicesLoader,
     discard_import: DiscardHandler,
+    retry_download: item::RetryDownloadHandler,
+    enabled_backends: Resource<Vec<shared::backends::BackendMeta>>,
 }
 
 fn use_transfer_actions(mut downloads_signal: Signal<HashMap<String, DownloadProgress>>) -> TransferActions {
     let auth = try_use_context::<Auth>();
+    let enabled_backends = use_resource(move || async move {
+        call_with_auth(auth, api::get_enabled_download_backends())
+            .await
+            .unwrap_or_default()
+    });
 
     let cancel_download = use_callback(
         move |file: DownloadProgress| -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
@@ -263,11 +270,31 @@ fn use_transfer_actions(mut downloads_signal: Signal<HashMap<String, DownloadPro
         },
     );
 
+    let retry_download: item::RetryDownloadHandler = use_callback(
+        move |req: api::RetryDownloadRequest| -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
+            let failed_item = req.failed_item.clone();
+            Box::pin(async move {
+                match call_with_auth(auth, api::retry_failed_download(req)).await {
+                    Ok(api::AutoDownloadResult::Accepted { .. }) => {
+                        if !failed_item.is_empty() {
+                            downloads_signal.write().remove(&failed_item);
+                        }
+                        Ok(())
+                    }
+                    Ok(api::AutoDownloadResult::Error(failure)) => Err(failure.message),
+                    Err(e) => Err(friendly_error(&e)),
+                }
+            })
+        },
+    );
+
     TransferActions {
         cancel_download,
         import_again,
         load_choices,
         discard_import,
+        retry_download,
+        enabled_backends,
     }
 }
 
@@ -505,6 +532,8 @@ pub fn Downloads(mut props: DownloadsProps) -> Element {
                     on_import: actions.import_again,
                     on_load_choices: actions.load_choices,
                     on_discard: Some(actions.discard_import),
+                    on_retry_download: Some(actions.retry_download),
+                    enabled_backends: actions.enabled_backends.read().clone().unwrap_or_default(),
                   }
                 },
                 DownloadEntry::Single(file) => rsx! {
@@ -515,6 +544,8 @@ pub fn Downloads(mut props: DownloadsProps) -> Element {
                     on_import: actions.import_again,
                     on_load_choices: actions.load_choices,
                     on_discard: Some(actions.discard_import),
+                    on_retry_download: Some(actions.retry_download),
+                    enabled_backends: actions.enabled_backends.read().clone().unwrap_or_default(),
                   }
                 },
               }
@@ -610,6 +641,8 @@ pub fn InlineTransfers(
                                     on_import: actions.import_again,
                                     on_load_choices: actions.load_choices,
                                     on_discard: Some(actions.discard_import),
+                                    on_retry_download: Some(actions.retry_download),
+                                    enabled_backends: actions.enabled_backends.read().clone().unwrap_or_default(),
                                 }
                             },
                             DownloadEntry::Single(file) => rsx! {
@@ -620,6 +653,8 @@ pub fn InlineTransfers(
                                     on_import: actions.import_again,
                                     on_load_choices: actions.load_choices,
                                     on_discard: Some(actions.discard_import),
+                                    on_retry_download: Some(actions.retry_download),
+                                    enabled_backends: actions.enabled_backends.read().clone().unwrap_or_default(),
                                 }
                             },
                         }

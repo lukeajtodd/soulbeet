@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use dioxus::prelude::*;
+use shared::backends::BackendMeta;
 use shared::download::{DownloadProgress, DownloadState, ImportChoice, IndexState, SkipKind};
 
 use super::diagnostics::JobDiagnosticsPanel;
@@ -168,6 +169,10 @@ pub type ImportHandler =
 pub type DiscardHandler =
     Callback<(String, bool), Pin<Box<dyn Future<Output = Result<(), Failure>>>>>;
 
+/// Retries a failed/cancelled download with user-edited options (source, query, lossy opt-in).
+pub type RetryDownloadHandler =
+    Callback<api::RetryDownloadRequest, Pin<Box<dyn Future<Output = Result<(), String>>>>>;
+
 fn waiting_text(ahead: u32) -> String {
     format!("Waiting for library ({ahead} ahead)")
 }
@@ -180,6 +185,123 @@ pub(crate) fn shows_retry(row: &DownloadProgress) -> bool {
         DownloadState::ImportSkipped | DownloadState::Failed(_)
     ) && !is_already_in_library(row)
         && row.retryable
+}
+
+/// Failed or cancelled downloads that never reached import can be retried with
+/// editable query/source options so the user can pull the track from elsewhere.
+pub(crate) fn shows_download_retry(row: &DownloadProgress) -> bool {
+    matches!(
+        row.state,
+        DownloadState::Failed(_) | DownloadState::Cancelled
+    ) && !row.retryable
+        && !is_already_in_library(row)
+}
+
+fn strip_audio_extension(name: &str) -> &str {
+    const EXTS: &[&str] = &[
+        ".flac", ".mp3", ".m4a", ".opus", ".ogg", ".wav", ".alac", ".aac", ".aiff", ".aif", ".wma",
+    ];
+    let lower = name.to_ascii_lowercase();
+    for ext in EXTS {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+fn strip_leading_track_number(s: &str) -> &str {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    // Match optional disc prefix like "1-01" or "01"
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'-' {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > i + 1 {
+            i = j;
+        }
+    }
+    if i == 0 || i > 5 {
+        return trimmed;
+    }
+    let rest = &trimmed[i..];
+    if let Some(after) = rest
+        .strip_prefix(" - ")
+        .or_else(|| rest.strip_prefix(". "))
+        .or_else(|| rest.strip_prefix(".- "))
+        .or_else(|| rest.strip_prefix(") "))
+        .or_else(|| rest.strip_prefix(' '))
+    {
+        let cleaned = after.trim();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    trimmed
+}
+
+/// Best-effort pre-fill of `(title, artist, album)` from a failed transfer's path and batch label.
+pub(crate) fn parse_retry_defaults(row: &DownloadProgress) -> (String, String, Option<String>) {
+    let normalized = row.item.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let raw_file = parts.last().copied().unwrap_or(row.item.as_str());
+    let stem = strip_leading_track_number(strip_audio_extension(raw_file));
+
+    let (mut artist, mut title) = if let Some((left, right)) = stem.split_once(" - ") {
+        (left.trim().to_string(), right.trim().to_string())
+    } else {
+        (String::new(), stem.trim().to_string())
+    };
+    if title.is_empty() {
+        title = raw_file.to_string();
+    }
+
+    let mut album = row
+        .batch_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(alb) = album.clone() {
+        if artist.is_empty() {
+            if let Some((a, b)) = alb.split_once(" - ") {
+                artist = a.trim().to_string();
+                album = Some(b.trim().to_string());
+            }
+        }
+    }
+
+    if parts.len() >= 2 {
+        let parent = parts[parts.len() - 2];
+        if artist.is_empty() {
+            if let Some((a, b)) = parent.split_once(" - ") {
+                artist = a.trim().to_string();
+                if album.is_none() {
+                    album = Some(b.trim().to_string());
+                }
+            } else if parts.len() >= 3 {
+                artist = parts[parts.len() - 3].to_string();
+                if album.is_none() {
+                    album = Some(parent.to_string());
+                }
+            }
+        } else if album.is_none() && !parent.eq_ignore_ascii_case(&artist) {
+            album = Some(parent.to_string());
+        }
+    }
+
+    (title, artist, album)
 }
 
 /// Aggregate progress and status breakdown for a grouped multi-track album batch.
@@ -429,6 +551,213 @@ fn DiscardControl(
 }
 
 #[component]
+fn RetryDownloadPanel(
+    file: DownloadProgress,
+    enabled_backends: Vec<BackendMeta>,
+    on_retry: RetryDownloadHandler,
+) -> Element {
+    let failed_backend = file.backend.clone().unwrap_or_default();
+    let has_other_backend = enabled_backends
+        .iter()
+        .any(|m| !failed_backend.is_empty() && m.id != failed_backend);
+    let default_source = if has_other_backend {
+        "auto_other".to_string()
+    } else {
+        "auto_all".to_string()
+    };
+
+    let (init_title, init_artist, init_album) = parse_retry_defaults(&file);
+    let mut open = use_signal(|| false);
+    let mut title = use_signal(|| init_title);
+    let mut artist = use_signal(|| init_artist);
+    let mut album = use_signal(|| init_album.unwrap_or_default());
+    let mut selected_source = use_signal(|| default_source);
+    let mut allow_lossy = use_signal(|| false);
+    let mut submitting = use_signal(|| false);
+    let mut error_msg = use_signal(|| None::<String>);
+
+    let failed_item = file.item.clone();
+    let failed_backend_for_submit = failed_backend.clone();
+
+    let submit = move |_| {
+        if submitting() {
+            return;
+        }
+        let clean_title = title().trim().to_string();
+        if clean_title.is_empty() {
+            error_msg.set(Some("Enter a track title to retry.".to_string()));
+            return;
+        }
+        submitting.set(true);
+        error_msg.set(None);
+        let src = selected_source();
+        let (backend, exclude_backend) = match src.as_str() {
+            "auto_other" => (
+                None,
+                (!failed_backend_for_submit.is_empty()).then(|| failed_backend_for_submit.clone()),
+            ),
+            "auto_all" => (None, None),
+            specific => (Some(specific.to_string()), None),
+        };
+        let clean_album = album().trim().to_string();
+        let req = api::RetryDownloadRequest {
+            failed_item: failed_item.clone(),
+            title: clean_title,
+            artist: artist().trim().to_string(),
+            album: (!clean_album.is_empty()).then_some(clean_album),
+            backend,
+            exclude_backend,
+            allow_lossy: allow_lossy(),
+        };
+        spawn(async move {
+            match on_retry.call(req).await {
+                Ok(()) => {
+                    submitting.set(false);
+                    open.set(false);
+                }
+                Err(msg) => {
+                    submitting.set(false);
+                    error_msg.set(Some(msg));
+                }
+            }
+        });
+    };
+
+    let source_is_auto = matches!(selected_source().as_str(), "auto_other" | "auto_all");
+
+    rsx! {
+        div { class: "pt-0.5 space-y-2",
+            if !open() {
+                div { class: "flex flex-wrap items-center gap-2",
+                    RowAction {
+                        busy: submitting(),
+                        variant: RowActionVariant::Primary,
+                        onclick: move |_| {
+                            error_msg.set(None);
+                            open.set(true);
+                        },
+                        "Retry with options"
+                    }
+                }
+            } else {
+                div { class: "rounded-[10px] bg-beet-sunken/75 border border-beet-border-default p-3 space-y-2.5",
+                    div { class: "flex items-center justify-between gap-2",
+                        span { class: "text-[12px] font-semibold text-beet-text-primary",
+                            "Retry download from another source"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "text-[11px] font-medium text-beet-text-tertiary hover:text-beet-text-primary cursor-pointer",
+                            onclick: move |_| open.set(false),
+                            "Close"
+                        }
+                    }
+
+                    div { class: "space-y-1",
+                        label { class: "block text-[11px] font-medium text-beet-text-secondary",
+                            "Download source"
+                        }
+                        select {
+                            class: "w-full h-9 px-2.5 rounded-[8px] bg-beet-surface border border-beet-border-default text-[12px] text-beet-text-primary focus:outline-none focus:ring-2 focus:ring-beet-leaf-solid",
+                            value: "{selected_source}",
+                            onchange: move |e| selected_source.set(e.value()),
+                            if has_other_backend {
+                                option { value: "auto_other",
+                                    "Any other enabled source (skip {shared::backends::name(&failed_backend)})"
+                                }
+                            }
+                            option { value: "auto_all", "Any enabled source (Auto)" }
+                            for meta in enabled_backends.iter() {
+                                option {
+                                    key: "{meta.id}",
+                                    value: "{meta.id}",
+                                    if meta.id == failed_backend {
+                                        "{meta.name} (failed)"
+                                    } else {
+                                        "{meta.name}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                        div { class: "space-y-1",
+                            label { class: "block text-[11px] font-medium text-beet-text-secondary",
+                                "Track title"
+                            }
+                            input {
+                                r#type: "text",
+                                class: "w-full h-9 px-2.5 rounded-[8px] bg-beet-surface border border-beet-border-default text-[12px] text-beet-text-primary placeholder:text-beet-text-disabled focus:outline-none focus:ring-2 focus:ring-beet-leaf-solid",
+                                placeholder: "Track title",
+                                value: "{title}",
+                                oninput: move |e| title.set(e.value()),
+                            }
+                        }
+                        div { class: "space-y-1",
+                            label { class: "block text-[11px] font-medium text-beet-text-secondary",
+                                "Artist"
+                            }
+                            input {
+                                r#type: "text",
+                                class: "w-full h-9 px-2.5 rounded-[8px] bg-beet-surface border border-beet-border-default text-[12px] text-beet-text-primary placeholder:text-beet-text-disabled focus:outline-none focus:ring-2 focus:ring-beet-leaf-solid",
+                                placeholder: "Artist (optional)",
+                                value: "{artist}",
+                                oninput: move |e| artist.set(e.value()),
+                            }
+                        }
+                    }
+
+                    div { class: "space-y-1",
+                        label { class: "block text-[11px] font-medium text-beet-text-secondary",
+                            "Album (optional)"
+                        }
+                        input {
+                            r#type: "text",
+                            class: "w-full h-9 px-2.5 rounded-[8px] bg-beet-surface border border-beet-border-default text-[12px] text-beet-text-primary placeholder:text-beet-text-disabled focus:outline-none focus:ring-2 focus:ring-beet-leaf-solid",
+                            placeholder: "Leave blank for broader results",
+                            value: "{album}",
+                            oninput: move |e| album.set(e.value()),
+                        }
+                    }
+
+                    if source_is_auto {
+                        label { class: "inline-flex items-center gap-2 text-[12px] text-beet-text-secondary cursor-pointer select-none",
+                            input {
+                                r#type: "checkbox",
+                                class: "rounded border-beet-border-default accent-beet-leaf-solid",
+                                checked: allow_lossy(),
+                                onchange: move |e| allow_lossy.set(e.checked()),
+                            }
+                            span { "Allow lossy fallback (e.g. YouTube Music)" }
+                        }
+                    }
+
+                    if let Some(err) = error_msg() {
+                        div { class: "text-[12px] text-beet-crimson-text leading-snug", "{err}" }
+                    }
+
+                    div { class: "flex flex-wrap items-center gap-2 pt-0.5",
+                        RowAction {
+                            busy: submitting(),
+                            variant: RowActionVariant::Primary,
+                            onclick: submit,
+                            if submitting() { "Retrying..." } else { "Retry download" }
+                        }
+                        RowAction {
+                            busy: submitting(),
+                            variant: RowActionVariant::Secondary,
+                            onclick: move |_| open.set(false),
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn TechnicalDetailsSection(
     backend_name: Option<String>,
     source: String,
@@ -510,6 +839,8 @@ pub fn DownloadAlbumCard(
     on_import: ImportHandler,
     on_load_choices: ChoicesLoader,
     #[props(default)] on_discard: Option<DiscardHandler>,
+    #[props(default)] on_retry_download: Option<RetryDownloadHandler>,
+    #[props(default)] enabled_backends: Vec<BackendMeta>,
 ) -> Element {
     let mut expanded = use_signal(|| false);
     let mut busy = use_signal(|| false);
@@ -813,6 +1144,8 @@ pub fn DownloadAlbumCard(
                                 on_import,
                                 on_load_choices,
                                 on_discard,
+                                on_retry_download,
+                                enabled_backends: enabled_backends.clone(),
                                 suppress_shared_import_actions: shared_retry_row.is_some(),
                                 nested: true,
                             }
@@ -831,6 +1164,8 @@ pub fn DownloadItem(
     on_import: ImportHandler,
     on_load_choices: ChoicesLoader,
     #[props(default)] on_discard: Option<DiscardHandler>,
+    #[props(default)] on_retry_download: Option<RetryDownloadHandler>,
+    #[props(default)] enabled_backends: Vec<BackendMeta>,
     #[props(default)] suppress_shared_import_actions: bool,
     #[props(default)] nested: bool,
 ) -> Element {
@@ -1068,6 +1403,15 @@ pub fn DownloadItem(
                   on_discard: handler,
                 }
               }
+            }
+          }
+        }
+        if shows_download_retry(&file) {
+          if let Some(retry_handler) = on_retry_download {
+            RetryDownloadPanel {
+              file: file.clone(),
+              enabled_backends: enabled_backends.clone(),
+              on_retry: retry_handler,
             }
           }
         }
@@ -1430,5 +1774,38 @@ mod tests {
             assert!(!html.contains("100%"), "{html}");
             assert!(!html.contains("width: 100%"), "{html}");
         }
+    }
+
+    #[test]
+    fn shows_download_retry_only_for_failed_or_cancelled_non_import_rows() {
+        let failed = row(DownloadState::Failed("peer offline".into()), None);
+        assert!(shows_download_retry(&failed));
+
+        let cancelled = row(DownloadState::Cancelled, None);
+        assert!(shows_download_retry(&cancelled));
+
+        let mut import_failed = row(DownloadState::Failed("beets exited".into()), None);
+        import_failed.retryable = true;
+        assert!(!shows_download_retry(&import_failed));
+
+        let active = row(DownloadState::InProgress, None);
+        assert!(!shows_download_retry(&active));
+    }
+
+    #[test]
+    fn parse_retry_defaults_extracts_title_artist_and_album_from_path() {
+        let mut r = row(DownloadState::Failed("peer offline".into()), None);
+        r.item = "Music\\Daft Punk - Discovery\\01 - One More Time.flac".into();
+        let (title, artist, album) = parse_retry_defaults(&r);
+        assert_eq!(title, "One More Time");
+        assert_eq!(artist, "Daft Punk");
+        assert_eq!(album.as_deref(), Some("Discovery"));
+
+        let mut r2 = row(DownloadState::Failed("timeout".into()), None);
+        r2.item = "03. Radiohead - Paranoid Android.mp3".into();
+        let (t2, a2, alb2) = parse_retry_defaults(&r2);
+        assert_eq!(t2, "Paranoid Android");
+        assert_eq!(a2, "Radiohead");
+        assert_eq!(alb2, None);
     }
 }

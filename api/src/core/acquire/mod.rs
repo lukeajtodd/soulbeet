@@ -8,7 +8,7 @@ mod manual;
 #[cfg(test)]
 mod test_support;
 
-pub use auto::auto_download;
+pub use auto::{auto_download, auto_download_with_options};
 pub(crate) use auto::{fail_job, run_search, AutoRun, AUTO_SELECT_SCORE_THRESHOLD};
 pub use cancel::cancel;
 pub use manual::download;

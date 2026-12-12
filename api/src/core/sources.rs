@@ -325,6 +325,75 @@ pub async fn usable_backends(lossy: LossyFallback) -> Result<Usable, Failure> {
     usable_from(&Registry, &enabled_download_backends().await, lossy).await
 }
 
+/// Like `usable_backends`, with optional per-request backend targeting (`only_backend`) or
+/// exclusion (`exclude_backend`) for retrying a failed download from another source.
+pub async fn usable_backends_for(
+    lossy: LossyFallback,
+    only_backend: Option<&str>,
+    exclude_backend: Option<&str>,
+) -> Result<Usable, Failure> {
+    usable_from_filtered(
+        &Registry,
+        &enabled_download_backends().await,
+        lossy,
+        only_backend,
+        exclude_backend,
+    )
+    .await
+}
+
+pub(crate) async fn usable_from_filtered(
+    backends: &dyn Backends,
+    enabled: &[&BackendMeta],
+    lossy: LossyFallback,
+    only_backend: Option<&str>,
+    exclude_backend: Option<&str>,
+) -> Result<Usable, Failure> {
+    if let Some(target_id) = only_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        if shared::backends::meta(target_id).is_none() {
+            return Err(Failure::new(
+                FailureCode::InvalidInput,
+                Stage::Input,
+                RetryAdvice::NotRetryable,
+                format!("Unknown download backend: {target_id}"),
+            ));
+        }
+        let backend = backends
+            .get(target_id)
+            .await
+            .map_err(|e| backend_unavailable(Stage::SourceSearch, &e))?;
+        let effective_lossy = if delivery(target_id) == Delivery::LossyOnly {
+            LossyFallback::Auto
+        } else {
+            lossy
+        };
+        return Ok(Usable {
+            primary: vec![(target_id.to_string(), backend)],
+            last_resort: Vec::new(),
+            lossy: effective_lossy,
+        });
+    }
+
+    let mut usable = usable_from(backends, enabled, lossy).await?;
+    if let Some(excluded) = exclude_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        usable.primary.retain(|(id, _)| id != excluded);
+        usable.last_resort.retain(|(id, _)| id != excluded);
+        if usable.primary.is_empty() && usable.last_resort.is_empty() {
+            return Err(Failure::new(
+                FailureCode::BackendUnreachable,
+                Stage::SourceSearch,
+                RetryAdvice::NeedsUser,
+                format!(
+                    "No other download sources are enabled besides {}. Enable another source in Settings or retry with {}.",
+                    shared::backends::name(excluded),
+                    shared::backends::name(excluded)
+                ),
+            ));
+        }
+    }
+    Ok(usable)
+}
+
 /// `usable_backends` of the backends `enabled` lists, looked up in `backends`, each in the tier
 /// its delivery puts it in. One turned off since the list was read is left out quietly: being
 /// off is no fault. A lossy-only backend is not looked up for a user who never takes its files.
