@@ -10,7 +10,7 @@ use views::{
     leave_login, ActivityPage, AlbumDetailPage, ArtistDetailPage, DashboardPage, DiscoverPage,
     HomePage, LibraryPage, LoginErrorPage, LoginErrorReturnPage, LoginPage, LoginReturnPage,
     MixDetailPage, PlaylistDetailPage, ReturnTo, SearchPage, SettingsPage, SsoLinkResultPage,
-    StudioShell,
+    StudioShell, TrackDetailPage,
 };
 
 mod auth;
@@ -57,6 +57,8 @@ pub enum Route {
             AlbumDetailPage { id: String },
             #[route("/artist/:id")]
             ArtistDetailPage { id: String },
+            #[route("/track/:id")]
+            TrackDetailPage { id: String },
             #[route("/activity")]
             ActivityPage {},
             #[route("/dashboard")]
@@ -337,6 +339,12 @@ mod tests {
             ("/activity", Route::ActivityPage {}),
             ("/dashboard", Route::DashboardPage {}),
             ("/settings", Route::SettingsPage {}),
+            (
+                "/track/trk-42",
+                Route::TrackDetailPage {
+                    id: "trk-42".into(),
+                },
+            ),
         ] {
             let parsed: Route = path.parse().unwrap();
             assert_eq!(parsed, expected);

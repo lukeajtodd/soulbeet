@@ -90,6 +90,17 @@ fn StudioShellContent() -> Element {
         route_sig.set(route.clone());
     }
 
+    // Contexts expected by existing Search & Settings views
+    let search_reset = use_signal(|| 0);
+    #[cfg_attr(not(feature = "web"), allow(unused_mut))]
+    let mut search_prefill = use_signal(|| None::<(String, String)>);
+    let settings_tab_request = use_signal(|| None::<SettingsTab>);
+    let sso_link_notice = use_signal(|| None::<api::auth::SsoLinkResult>);
+    use_context_provider(|| SearchReset(search_reset));
+    use_context_provider(|| SearchPrefill(search_prefill));
+    use_context_provider(|| SettingsTabRequest(settings_tab_request));
+    use_context_provider(|| SsoLinkNotice(sso_link_notice));
+
     // Embedded iframe Back/Forward navigation bridge (generic postMessage protocol; no host URLs).
     #[cfg(feature = "web")]
     {
@@ -225,6 +236,15 @@ fn StudioShellContent() -> Element {
                     }
                     window.__soulbeetEmbedNavListener = function (ev) {
                         if (!ev || ev.source !== window.parent || !ev.data) return;
+                        if (ev.data.type === 'soulbeet-embed-search') {
+                            if (typeof ev.data.q === 'string') {
+                                var q = ev.data.q.trim();
+                                if (q) {
+                                    dioxus.send('search:' + q);
+                                }
+                            }
+                            return;
+                        }
                         if (ev.data.type === 'soulbeet-embed-nav') {
                             if (ev.data.dir === 'back' || ev.data.dir === 'forward') {
                                 dioxus.send(ev.data.dir);
@@ -264,7 +284,18 @@ fn StudioShellContent() -> Element {
                 }
                 "#,
             );
-            while let Ok(dir) = eval.recv::<String>().await {
+            while let Ok(msg) = eval.recv::<String>().await {
+                if let Some(q) = msg.strip_prefix("search:") {
+                    let trimmed = q.trim().to_string();
+                    if !trimmed.is_empty() {
+                        search_prefill.set(Some((String::new(), trimmed)));
+                        if !matches!(*route_sig.peek(), Route::SearchPage {}) {
+                            nav.push(Route::SearchPage {});
+                        }
+                    }
+                    continue;
+                }
+                let dir = msg;
                 let target = {
                     let mut guard = embed_nav_stack.write();
                     if dir == "back" && guard.1 > 0 {
@@ -385,16 +416,6 @@ fn StudioShellContent() -> Element {
             }
         });
     });
-
-    // Contexts expected by existing Search & Settings views
-    let search_reset = use_signal(|| 0);
-    let search_prefill = use_signal(|| None::<(String, String)>);
-    let settings_tab_request = use_signal(|| None::<SettingsTab>);
-    let sso_link_notice = use_signal(|| None::<api::auth::SsoLinkResult>);
-    use_context_provider(|| SearchReset(search_reset));
-    use_context_provider(|| SearchPrefill(search_prefill));
-    use_context_provider(|| SettingsTabRequest(settings_tab_request));
-    use_context_provider(|| SsoLinkNotice(sso_link_notice));
 
     // Changelog / "What's new" check (preserved from ui::Layout)
     let seen = use_resource(move || async move { auth.call(api::get_changelog_seen()).await });
@@ -1066,7 +1087,8 @@ fn route_to_section(route: &Route) -> StudioNavSection {
         | Route::DashboardPage {}
         | Route::PlaylistDetailPage { .. }
         | Route::AlbumDetailPage { .. }
-        | Route::ArtistDetailPage { .. } => StudioNavSection::Library,
+        | Route::ArtistDetailPage { .. }
+        | Route::TrackDetailPage { .. } => StudioNavSection::Library,
         Route::ActivityPage {} => StudioNavSection::Activity,
         Route::SettingsPage {} | Route::SsoLinkResultPage { .. } => StudioNavSection::Settings,
         _ => StudioNavSection::Home,
@@ -1746,6 +1768,12 @@ mod tests {
             parse_restorable_route("/album/alb-42?view=full"),
             Some(Route::AlbumDetailPage {
                 id: "alb-42".to_string()
+            })
+        );
+        assert_eq!(
+            parse_restorable_route("/track/trk-42"),
+            Some(Route::TrackDetailPage {
+                id: "trk-42".to_string()
             })
         );
     }

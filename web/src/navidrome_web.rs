@@ -94,6 +94,20 @@ pub struct SubsonicTrackLinks {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubsonicSongDetail {
+    pub track: PlayerTrack,
+    pub links: SubsonicTrackLinks,
+    pub suffix: Option<String>,
+    pub bit_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub sampling_rate: Option<u32>,
+    pub year: Option<u32>,
+    pub play_count: Option<u32>,
+    pub track_number: Option<u32>,
+    pub hero_cover_art_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NavidromeSearchHits {
     pub songs: Vec<PlayerTrack>,
     pub albums: Vec<SubsonicAlbumSummary>,
@@ -352,10 +366,46 @@ mod wire {
         #[serde(rename = "samplingRate", default)]
         pub(super) sampling_rate: Option<u32>,
         #[serde(default)]
+        pub(super) year: Option<u32>,
+        #[serde(rename = "playCount", default)]
+        pub(super) play_count: Option<u32>,
+        #[serde(default)]
+        pub(super) track: Option<u32>,
+        #[serde(default)]
         pub(super) path: Option<String>,
     }
 
     impl RawSong {
+        pub(super) fn into_song_detail(self, info: &NavidromeSessionInfo) -> SubsonicSongDetail {
+            let cover_id = self.cover_art.clone().unwrap_or_else(|| self.id.clone());
+            let hero_cover_art_url = Some(web_cover_art_url(&cover_id, 400));
+            let suffix = self
+                .suffix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase());
+            let bit_rate = self.bit_rate.filter(|&b| b > 0);
+            let bit_depth = self.bit_depth.filter(|&d| d > 0);
+            let sampling_rate = self.sampling_rate.filter(|&r| r > 0);
+            let year = self.year.filter(|&y| y > 0);
+            let play_count = self.play_count;
+            let track_number = self.track.filter(|&n| n > 0);
+            let (track, links) = self.into_track_with_links(info);
+            SubsonicSongDetail {
+                track,
+                links,
+                suffix,
+                bit_rate,
+                bit_depth,
+                sampling_rate,
+                year,
+                play_count,
+                track_number,
+                hero_cover_art_url,
+            }
+        }
+
         pub(super) fn into_track_with_links(
             self,
             info: &NavidromeSessionInfo,
@@ -568,6 +618,23 @@ pub async fn fetch_song(
 ) -> Result<Option<PlayerTrack>, String> {
     let data: SongDetailData = fetch_subsonic(info, "getSong", &[("id", song_id)]).await?;
     Ok(data.song.map(|s| s.into_player_track(info)))
+}
+
+#[cfg(feature = "web")]
+pub async fn fetch_song_detail(
+    info: &NavidromeSessionInfo,
+    song_id: &str,
+) -> Result<Option<SubsonicSongDetail>, String> {
+    let data: SongDetailData = fetch_subsonic(info, "getSong", &[("id", song_id)]).await?;
+    Ok(data.song.map(|s| s.into_song_detail(info)))
+}
+
+#[cfg(not(feature = "web"))]
+pub async fn fetch_song_detail(
+    _info: &NavidromeSessionInfo,
+    _song_id: &str,
+) -> Result<Option<SubsonicSongDetail>, String> {
+    Ok(None)
 }
 
 #[cfg(feature = "web")]

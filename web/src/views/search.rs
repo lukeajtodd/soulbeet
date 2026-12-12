@@ -306,6 +306,53 @@ async fn sleep_ms(ms: u32) {
     }
 }
 
+#[cfg(feature = "web")]
+fn read_search_query_param() -> Option<String> {
+    let window = web_sys::window()?;
+    let search = window.location().search().ok()?;
+    if search.is_empty() {
+        return None;
+    }
+    let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
+    let q = params.get("q")?;
+    let trimmed = q.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[cfg(feature = "web")]
+fn clear_search_query_param() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(search) = window.location().search() else {
+        return;
+    };
+    if search.is_empty() {
+        return;
+    }
+    let Ok(params) = web_sys::UrlSearchParams::new_with_str(&search) else {
+        return;
+    };
+    if !params.has("q") {
+        return;
+    }
+    params.delete("q");
+    let pathname = window
+        .location()
+        .pathname()
+        .unwrap_or_else(|_| "/search".to_string());
+    let remaining: String = params.to_string().into();
+    let hash = window.location().hash().unwrap_or_default();
+    let next_url = if remaining.is_empty() {
+        format!("{pathname}{hash}")
+    } else {
+        format!("{pathname}?{remaining}{hash}")
+    };
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&next_url));
+    }
+}
+
 #[component]
 pub fn SearchPage() -> Element {
     let auth = use_auth();
@@ -329,6 +376,7 @@ pub fn SearchPage() -> Element {
     let mut remote_debounce = use_signal(|| None::<Task>);
 
     let mut local_loading = use_signal(|| false);
+    let mut local_searched_query = use_signal(|| None::<String>);
     let mut remote_loading = use_signal(|| false);
     let mut search_error = use_signal(String::new);
 
@@ -388,6 +436,7 @@ pub fn SearchPage() -> Element {
     });
     let mut mornye_search_results = use_signal(|| None::<MornyeSearchResponse>);
     let mut mornye_search_loading = use_signal(|| false);
+    let mut mornye_searched_query = use_signal(|| None::<String>);
     let mut mornye_req_id = use_signal(|| 0u64);
     let mut mornye_debounce = use_signal(|| None::<Task>);
     let mut mornye_resolve_loading = use_signal(|| false);
@@ -471,6 +520,7 @@ pub fn SearchPage() -> Element {
         filter_tab.set(SearchFilter::All);
         has_searched.set(false);
         local_loading.set(false);
+        local_searched_query.set(None);
         remote_loading.set(false);
         local_hits.set(NavidromeSearchHits::default());
         remote_results.set(None);
@@ -478,6 +528,7 @@ pub fn SearchPage() -> Element {
         search_error.set(String::new());
         mornye_search_results.set(None);
         mornye_search_loading.set(false);
+        mornye_searched_query.set(None);
         let next_mornye = mornye_req_id.peek().wrapping_add(1);
         mornye_req_id.set(next_mornye);
         let next_resolve = mornye_resolve_gen.peek().wrapping_add(1);
@@ -713,15 +764,18 @@ pub fn SearchPage() -> Element {
         if trimmed.is_empty() || player.offline_only() {
             local_hits.set(NavidromeSearchHits::default());
             local_loading.set(false);
+            local_searched_query.set(None);
             return;
         }
 
         let Some(info) = studio.navidrome_info() else {
             local_hits.set(NavidromeSearchHits::default());
             local_loading.set(false);
+            local_searched_query.set(None);
             return;
         };
 
+        local_searched_query.set(Some(trimmed.clone()));
         local_loading.set(true);
         spawn(async move {
             match search_navidrome(&info, &trimmed).await {
@@ -936,6 +990,7 @@ pub fn SearchPage() -> Element {
             let m_id = mornye_req_id.peek().wrapping_add(1);
             mornye_req_id.set(m_id);
             let providers = selected_providers.peek().clone();
+            mornye_searched_query.set(Some(trimmed.clone()));
             mornye_search_loading.set(true);
             spawn(async move {
                 let res = fetch_mornye_search(&trimmed, &providers, 15).await;
@@ -947,6 +1002,7 @@ pub fn SearchPage() -> Element {
                 }
             });
         } else {
+            mornye_searched_query.set(None);
             mornye_search_results.set(None);
             mornye_search_loading.set(false);
         }
@@ -1143,6 +1199,71 @@ pub fn SearchPage() -> Element {
                 trigger_immediate_search(combined);
             }
         }
+    });
+
+    // Auto-run search / instant paste-a-link URL resolution from `?q=` on mount
+    #[cfg(feature = "web")]
+    {
+        let mut consumed_url_q = use_signal(|| false);
+        use_effect(move || {
+            if *consumed_url_q.peek() {
+                return;
+            }
+            consumed_url_q.set(true);
+            if let Some(q) = read_search_query_param() {
+                clear_search_query_param();
+                filter_tab.set(SearchFilter::All);
+                search.set(q.clone());
+                trigger_immediate_search(q);
+            }
+        });
+    }
+
+    // Complete local Navidrome & Mornye searches if bootstrap/sources resolve right after a cold deep-link
+    use_effect(move || {
+        let has_nav = studio.bootstrap.read().as_ref().and_then(|b| b.navidrome.as_ref()).is_some();
+        if !has_nav || !has_searched() || player.offline_only() || *direct_mode.peek() {
+            return;
+        }
+        let q = search.peek().trim().to_string();
+        if q.is_empty() || looks_like_music_url(&q) {
+            return;
+        }
+        if local_searched_query.peek().as_deref() != Some(q.as_str()) {
+            run_local_search(q);
+        }
+    });
+
+    use_effect(move || {
+        let srcs_ready = mornye_sources
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.available);
+        if !srcs_ready || !has_searched() || player.offline_only() || *direct_mode.peek() {
+            return;
+        }
+        let q = search.peek().trim().to_string();
+        if q.is_empty()
+            || looks_like_music_url(&q)
+            || selected_providers.peek().is_empty()
+            || mornye_searched_query.peek().as_deref() == Some(q.as_str())
+        {
+            return;
+        }
+        let m_id = mornye_req_id.peek().wrapping_add(1);
+        mornye_req_id.set(m_id);
+        let providers = selected_providers.peek().clone();
+        mornye_searched_query.set(Some(q.clone()));
+        mornye_search_loading.set(true);
+        spawn(async move {
+            let res = fetch_mornye_search(&q, &providers, 15).await;
+            if *mornye_req_id.peek() == m_id {
+                if let Ok(data) = res {
+                    mornye_search_results.set(Some(data));
+                }
+                mornye_search_loading.set(false);
+            }
+        });
     });
 
     let mut open_catalog_artist = move |artist_id: String, artist_name: String| {

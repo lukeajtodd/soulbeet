@@ -12,7 +12,7 @@ mod studio_shell;
 
 pub use activity::ActivityPage;
 pub use dashboard::DashboardPage;
-pub use detail_views::{AlbumDetailPage, ArtistDetailPage, PlaylistDetailPage};
+pub use detail_views::{AlbumDetailPage, ArtistDetailPage, PlaylistDetailPage, TrackDetailPage};
 pub use discover::DiscoverPage;
 pub use home::HomePage;
 pub use library::LibraryPage;
