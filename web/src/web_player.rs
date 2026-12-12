@@ -4636,6 +4636,8 @@ const EMBED_PLAYER_STATE_EVENT_TYPE: &str = "soulbeet-embed-player-state";
 #[cfg(target_arch = "wasm32")]
 const EMBED_PLAYER_CMD_EVENT_TYPE: &str = "soulbeet-embed-player-cmd";
 #[cfg(target_arch = "wasm32")]
+const EMBED_PLAYER_READY_EVENT_TYPE: &str = "soulbeet-embed-ready";
+#[cfg(target_arch = "wasm32")]
 const EMBED_TIMEUPDATE_INTERVAL_MS: f64 = 1_000.0;
 
 #[cfg(feature = "web")]
@@ -4673,6 +4675,9 @@ pub(crate) enum EmbedPlayerCmd {
     Next,
     Prev,
     Cast,
+    PlayTrack,
+    Seek,
+    Favorite,
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -4684,8 +4689,45 @@ pub(crate) fn parse_embed_player_cmd(raw: &str) -> Option<EmbedPlayerCmd> {
         "next" => Some(EmbedPlayerCmd::Next),
         "prev" => Some(EmbedPlayerCmd::Prev),
         "cast" => Some(EmbedPlayerCmd::Cast),
+        "play-track" => Some(EmbedPlayerCmd::PlayTrack),
+        "seek" => Some(EmbedPlayerCmd::Seek),
+        "favorite" | "toggle-favorite" => Some(EmbedPlayerCmd::Favorite),
         _ => None,
     }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn effective_track_starred(
+    track: &PlayerTrack,
+    overrides: &HashMap<String, TrackCurationOverride>,
+    starred_tracks: &[PlayerTrack],
+) -> bool {
+    if !track.id.is_empty() {
+        if let Some(ov) = overrides.get(&track.id).and_then(|o| o.starred) {
+            return ov;
+        }
+        if starred_tracks.iter().any(|t| t.id == track.id) {
+            return true;
+        }
+    }
+    track.starred
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn resolve_embed_seek_secs(
+    position_secs: Option<f64>,
+    ratio: Option<f64>,
+    duration_secs: f64,
+) -> Option<f64> {
+    if let Some(secs) = position_secs.filter(|s| s.is_finite()) {
+        return Some(secs.max(0.0));
+    }
+    if let Some(val) = ratio.filter(|v| v.is_finite()) {
+        if duration_secs.is_finite() && duration_secs > 0.0 {
+            return Some(val.clamp(0.0, 1.0) * duration_secs);
+        }
+    }
+    None
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -4695,6 +4737,8 @@ pub(crate) struct EmbedPlayerStatePayload {
     pub kind: &'static str,
     pub active: bool,
     pub playing: bool,
+    pub track_id: String,
+    pub starred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4716,6 +4760,8 @@ impl EmbedPlayerStatePayload {
             kind: EMBED_PLAYER_STATE_EVENT_TYPE,
             active: false,
             playing: false,
+            track_id: String::new(),
+            starred: false,
             title: None,
             artist: None,
             album: None,
@@ -4776,6 +4822,7 @@ pub(crate) fn build_embed_player_state_payload(
     position_secs: f64,
     duration_secs: f64,
     origin: Option<&str>,
+    starred_override: Option<bool>,
 ) -> EmbedPlayerStatePayload {
     let Some(track) = state.current_track.as_ref() else {
         return EmbedPlayerStatePayload::inactive();
@@ -4794,6 +4841,8 @@ pub(crate) fn build_embed_player_state_payload(
         kind: EMBED_PLAYER_STATE_EVENT_TYPE,
         active: true,
         playing: state.status.is_playing(),
+        track_id: track.id.clone(),
+        starred: starred_override.unwrap_or(track.starred),
         title: Some(track.title.clone()),
         artist: Some(track.artist.clone()),
         album: track
@@ -4824,6 +4873,37 @@ fn embed_window_origin() -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn embed_js_string(obj: &wasm_bindgen::JsValue, key: &str) -> Option<String> {
+    js_sys::Reflect::get(obj, &wasm_bindgen::JsValue::from_str(key))
+        .ok()
+        .and_then(|v| v.as_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn embed_js_f64(obj: &wasm_bindgen::JsValue, key: &str) -> Option<f64> {
+    js_sys::Reflect::get(obj, &wasm_bindgen::JsValue::from_str(key))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn post_embed_ready() {
+    let Some(parent) = embed_parent_window() else {
+        return;
+    };
+    let obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &wasm_bindgen::JsValue::from_str("type"),
+        &wasm_bindgen::JsValue::from_str(EMBED_PLAYER_READY_EVENT_TYPE),
+    );
+    let _ = parent.post_message(obj.as_ref(), "*");
+}
+
+#[cfg(target_arch = "wasm32")]
 fn post_embed_player_state(payload: &EmbedPlayerStatePayload) {
     let Some(parent) = embed_parent_window() else {
         return;
@@ -4842,6 +4922,7 @@ fn broadcast_embed_player_state(
     state: &PlayerState,
     position_secs: f64,
     duration_secs: f64,
+    starred_override: Option<bool>,
     last_broadcast_ms: &std::cell::Cell<f64>,
 ) {
     if embed_parent_window().is_none() {
@@ -4852,6 +4933,7 @@ fn broadcast_embed_player_state(
         position_secs,
         duration_secs,
         embed_window_origin().as_deref(),
+        starred_override,
     );
     post_embed_player_state(&payload);
     last_broadcast_ms.set(js_sys::Date::now());
@@ -5411,7 +5493,14 @@ pub fn WebStudioProvider(children: Element) -> Element {
                             let st = state_sig.peek();
                             let pos = *pos_sig.peek();
                             let d = *dur_sig.peek();
-                            broadcast_embed_player_state(&st, pos, d, &last_embed_ref);
+                            let starred = st.current_track.as_ref().map(|t| {
+                                effective_track_starred(
+                                    t,
+                                    &studio_ref.curation_overrides.peek(),
+                                    &studio_ref.starred_tracks.peek(),
+                                )
+                            });
+                            broadcast_embed_player_state(&st, pos, d, starred, &last_embed_ref);
                         }
                     }
 
@@ -5518,7 +5607,14 @@ pub fn WebStudioProvider(children: Element) -> Element {
                         let st = state_sig.peek();
                         let pos = *pos_sig.peek();
                         let d = *dur_sig.peek();
-                        broadcast_embed_player_state(&st, pos, d, &last_embed_ref);
+                        let starred = st.current_track.as_ref().map(|t| {
+                            effective_track_starred(
+                                t,
+                                &studio_ref.curation_overrides.peek(),
+                                &studio_ref.starred_tracks.peek(),
+                            )
+                        });
+                        broadcast_embed_player_state(&st, pos, d, starred, &last_embed_ref);
                     }
 
                     if should_auto_resume {
@@ -6635,6 +6731,8 @@ pub fn WebStudioProvider(children: Element) -> Element {
 
     // Embedded iframe player bridge: listen for parent transport commands and broadcast playback state.
     #[cfg(target_arch = "wasm32")]
+    let last_embed_for_bridge = Rc::clone(&last_embed_broadcast_ms);
+    #[cfg(target_arch = "wasm32")]
     let _embed_bridge_guard = use_hook(move || {
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
@@ -6646,6 +6744,7 @@ pub fn WebStudioProvider(children: Element) -> Element {
         };
         let runtime = dioxus::core::Runtime::current();
         let scope_id = dioxus::core::current_scope_id();
+        let last_embed_for_bridge = Rc::clone(&last_embed_for_bridge);
         let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
             let Ok(data) =
                 js_sys::Reflect::get(ev.as_ref(), &wasm_bindgen::JsValue::from_str("data"))
@@ -6690,9 +6789,94 @@ pub fn WebStudioProvider(children: Element) -> Element {
                 EmbedPlayerCmd::Next => dispatcher.call(PlayerCommand::Next),
                 EmbedPlayerCmd::Prev => dispatcher.call(PlayerCommand::Previous),
                 EmbedPlayerCmd::Cast => studio_for_embed.prompt_cast(),
+                EmbedPlayerCmd::PlayTrack => {
+                    let Some(track_id) = embed_js_string(&data, "trackId") else {
+                        return;
+                    };
+                    let is_same_track = player_state
+                        .peek()
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|t| t.id == track_id);
+                    if is_same_track {
+                        dispatcher.call(PlayerCommand::TogglePlayPause);
+                        return;
+                    }
+                    let track_duration_secs = embed_js_f64(&data, "durationSecs")
+                        .filter(|&d| d > 0.0)
+                        .map(|d| d.round().min(u32::MAX as f64) as u32);
+                    let mut track = PlayerTrack {
+                        id: track_id.clone(),
+                        title: embed_js_string(&data, "title").unwrap_or_default(),
+                        artist: embed_js_string(&data, "artist").unwrap_or_default(),
+                        album: embed_js_string(&data, "album"),
+                        cover_art_url: Some(web_cover_art_url(&track_id, 256)),
+                        cover_art_id: Some(track_id.clone()),
+                        duration_secs: track_duration_secs,
+                        starred: studio_for_embed
+                            .starred_tracks
+                            .peek()
+                            .iter()
+                            .any(|t| t.id == track_id),
+                        ..Default::default()
+                    };
+                    studio_for_embed.apply_curation_overrides(&mut track);
+                    player_ctx.play_track(track);
+                }
+                EmbedPlayerCmd::Seek => {
+                    let pos_arg = embed_js_f64(&data, "positionSecs");
+                    let ratio_arg = embed_js_f64(&data, "value");
+                    let effective_dur = {
+                        let d = *duration_secs.peek();
+                        if d.is_finite() && d > 0.0 {
+                            d
+                        } else {
+                            player_state
+                                .peek()
+                                .current_track
+                                .as_ref()
+                                .and_then(|t| t.duration_secs)
+                                .map(f64::from)
+                                .unwrap_or(0.0)
+                        }
+                    };
+                    if let Some(target_secs) =
+                        resolve_embed_seek_secs(pos_arg, ratio_arg, effective_dur)
+                    {
+                        dispatcher.call(PlayerCommand::Seek(target_secs));
+                        let st = player_state.peek();
+                        let pos = *position_secs.peek();
+                        let dur = *duration_secs.peek();
+                        let starred = st.current_track.as_ref().map(|t| {
+                            effective_track_starred(
+                                t,
+                                &studio_for_embed.curation_overrides.peek(),
+                                &studio_for_embed.starred_tracks.peek(),
+                            )
+                        });
+                        broadcast_embed_player_state(
+                            &st,
+                            pos,
+                            dur,
+                            starred,
+                            &last_embed_for_bridge,
+                        );
+                    }
+                }
+                EmbedPlayerCmd::Favorite => {
+                    if let Some(track) = player_state.peek().current_track.clone() {
+                        let is_starred = effective_track_starred(
+                            &track,
+                            &studio_for_embed.curation_overrides.peek(),
+                            &studio_for_embed.starred_tracks.peek(),
+                        );
+                        studio_for_embed.star_track(auth, player_ctx, track, !is_starred);
+                    }
+                }
             });
         });
         let _ = window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref());
+        post_embed_ready();
         Rc::new(EmbedBridgeGuard { cb: Some(cb) })
     });
 
@@ -6854,9 +7038,15 @@ pub fn WebStudioProvider(children: Element) -> Element {
         let last_media_for_effect = Rc::clone(&last_media_session_snapshot);
         use_effect(move || {
             let state = player_state.read();
+            let overrides = studio.curation_overrides.read();
+            let starred_list = studio.starred_tracks.read();
             let pos = *position_secs.peek();
             let dur = *duration_secs.peek();
-            broadcast_embed_player_state(&state, pos, dur, &last_embed_for_effect);
+            let starred = state
+                .current_track
+                .as_ref()
+                .map(|t| effective_track_starred(t, &overrides, &starred_list));
+            broadcast_embed_player_state(&state, pos, dur, starred, &last_embed_for_effect);
             sync_browser_media_session(&state, &last_media_for_effect);
         });
     }
@@ -9300,6 +9490,7 @@ mod tests {
             12.0,
             180.0,
             Some("https://music.example.test"),
+            None,
         );
         let inactive_json: serde_json::Value =
             serde_json::to_value(&inactive).expect("serialize inactive payload");
@@ -9309,6 +9500,8 @@ mod tests {
                 "type": "soulbeet-embed-player-state",
                 "active": false,
                 "playing": false,
+                "track_id": "",
+                "starred": false,
             })
         );
 
@@ -9319,6 +9512,7 @@ mod tests {
             album: Some("Night Drive".into()),
             cover_art_id: Some("al-9".into()),
             duration_secs: Some(215),
+            starred: true,
             ..Default::default()
         };
         let mut active_state = PlayerState::default();
@@ -9329,6 +9523,7 @@ mod tests {
             42.5,
             215.0,
             Some("https://music.example.test/"),
+            None,
         );
         let active_json: serde_json::Value =
             serde_json::to_value(&active).expect("serialize active payload");
@@ -9338,6 +9533,8 @@ mod tests {
                 "type": "soulbeet-embed-player-state",
                 "active": true,
                 "playing": true,
+                "track_id": "song-42",
+                "starred": true,
                 "title": "Midnight Signal",
                 "artist": "Test Artist",
                 "album": "Night Drive",
@@ -9347,13 +9544,70 @@ mod tests {
             })
         );
 
+        let overridden = build_embed_player_state_payload(
+            &active_state,
+            42.5,
+            215.0,
+            Some("https://music.example.test/"),
+            Some(false),
+        );
+        assert!(!overridden.starred);
+
         assert_eq!(parse_embed_player_cmd("toggle"), Some(EmbedPlayerCmd::Toggle));
         assert_eq!(parse_embed_player_cmd("play"), Some(EmbedPlayerCmd::Play));
         assert_eq!(parse_embed_player_cmd("pause"), Some(EmbedPlayerCmd::Pause));
         assert_eq!(parse_embed_player_cmd("next"), Some(EmbedPlayerCmd::Next));
         assert_eq!(parse_embed_player_cmd("prev"), Some(EmbedPlayerCmd::Prev));
         assert_eq!(parse_embed_player_cmd("cast"), Some(EmbedPlayerCmd::Cast));
-        assert_eq!(parse_embed_player_cmd("seek"), None);
+        assert_eq!(
+            parse_embed_player_cmd("play-track"),
+            Some(EmbedPlayerCmd::PlayTrack)
+        );
+        assert_eq!(parse_embed_player_cmd("seek"), Some(EmbedPlayerCmd::Seek));
+        assert_eq!(
+            parse_embed_player_cmd("favorite"),
+            Some(EmbedPlayerCmd::Favorite)
+        );
+        assert_eq!(
+            parse_embed_player_cmd("toggle-favorite"),
+            Some(EmbedPlayerCmd::Favorite)
+        );
+        assert_eq!(parse_embed_player_cmd("unknown"), None);
+
+        assert_eq!(
+            resolve_embed_seek_secs(Some(42.5), Some(0.1), 200.0),
+            Some(42.5)
+        );
+        assert_eq!(resolve_embed_seek_secs(Some(-5.0), None, 200.0), Some(0.0));
+        assert_eq!(resolve_embed_seek_secs(None, Some(0.5), 200.0), Some(100.0));
+        assert_eq!(resolve_embed_seek_secs(None, Some(1.5), 200.0), Some(200.0));
+        assert_eq!(resolve_embed_seek_secs(None, Some(0.5), 0.0), None);
+        assert_eq!(resolve_embed_seek_secs(None, None, 200.0), None);
+
+        let unstarred_track = PlayerTrack {
+            id: "song-99".into(),
+            ..Default::default()
+        };
+        let starred_list = vec![unstarred_track.clone()];
+        let empty_overrides = HashMap::new();
+        assert!(effective_track_starred(
+            &unstarred_track,
+            &empty_overrides,
+            &starred_list
+        ));
+        let mut unstar_overrides = HashMap::new();
+        unstar_overrides.insert(
+            "song-99".to_string(),
+            TrackCurationOverride {
+                starred: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!effective_track_starred(
+            &unstarred_track,
+            &unstar_overrides,
+            &starred_list
+        ));
 
         assert_eq!(
             format_document_title(active_state.current_track.as_ref(), true),
