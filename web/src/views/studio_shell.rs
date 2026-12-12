@@ -431,7 +431,13 @@ fn StudioShellContent() -> Element {
     let active_section = route_to_section(&route);
     let offline_only = player.offline_only();
     let offline_cached_count = studio.offline_cached_count().min(u32::MAX as usize) as u32;
-    let offline_cache_size = studio.offline_cache_size_label();
+    let offline_cache_bytes = studio.offline_cache_bytes();
+    let (pill_cached_tracks, pill_cache_size) =
+        if offline_cached_count == 0 && offline_cache_bytes == 0 {
+            (Some(0), None)
+        } else {
+            (Some(offline_cached_count), Some(studio.offline_cache_size_label()))
+        };
     let active_transfers = studio.active_transfers_count();
     let needs_attention = studio.needs_attention_count();
     let extra_needs_attention = studio.acquire_needs_attention_count();
@@ -497,8 +503,8 @@ fn StudioShellContent() -> Element {
                     offline_only,
                     on_toggle_offline: move |next| player.set_offline_only(next),
                     show_offline_toggle: true,
-                    cached_tracks: Some(offline_cached_count),
-                    cache_size_label: Some(offline_cache_size.clone()),
+                    cached_tracks: pill_cached_tracks,
+                    cache_size_label: pill_cache_size.clone(),
                     active_transfers_count: active_transfers,
                     needs_attention_count: needs_attention,
                     pinned_seasonal,
@@ -534,8 +540,8 @@ fn StudioShellContent() -> Element {
                         offline_only,
                         on_toggle_offline: move |next| player.set_offline_only(next),
                         show_offline_toggle: true,
-                        cached_tracks: Some(offline_cached_count),
-                        cache_size_label: Some(offline_cache_size),
+                        cached_tracks: pill_cached_tracks,
+                        cache_size_label: pill_cache_size,
                         on_open_palette: move |_| studio.cmdk_open.set(true),
                         on_open_downloads: move |_| studio.downloads_drawer_open.toggle(),
                         on_downloads_toggle_mounted: move |data| {

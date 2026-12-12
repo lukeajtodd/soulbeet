@@ -13,10 +13,12 @@ pub fn format_offline_telemetry(
     }
     let clean_size = cache_size_label.map(str::trim).filter(|s| !s.is_empty());
     match (cached_tracks, clean_size) {
-        (Some(count), Some(size)) => Some(format!("{count} · {size}")),
+        (Some(0), None | Some("0 B")) => None,
+        (Some(0), Some(size)) => Some(size.to_string()),
+        (Some(count), Some(size)) => Some(format!("{count} cached · {size}")),
         (Some(count), None) => Some(format!("{count} cached")),
+        (None, Some("0 B")) | (None, None) => None,
         (None, Some(size)) => Some(size.to_string()),
-        (None, None) => None,
     }
 }
 
@@ -51,6 +53,8 @@ pub fn OfflineTogglePill(
 
     let tooltip = if offline_only {
         "Offline Only mode active - click to go back Online"
+    } else if cached_tracks == Some(0) && telemetry.is_none() {
+        "Online — no tracks cached offline"
     } else {
         "Online mode - click to switch to Offline Only"
     };
@@ -97,12 +101,38 @@ mod tests {
         );
         assert_eq!(
             format_offline_telemetry(Some(42), Some(" 4.2 GB "), false),
-            Some("42 · 4.2 GB".to_string())
+            Some("42 cached · 4.2 GB".to_string())
         );
+        assert_eq!(format_offline_telemetry(Some(0), Some("0 B"), false), None);
+        assert_eq!(format_offline_telemetry(Some(0), None, false), None);
+        assert_eq!(format_offline_telemetry(None, Some("0 B"), false), None);
         assert_eq!(format_offline_telemetry(None, Some("   "), false), None);
         assert_eq!(
             format_offline_telemetry(Some(42), Some("4.2 GB"), true),
             None
+        );
+    }
+
+    #[test]
+    fn hides_telemetry_and_uses_empty_cache_tooltip_when_zero_cached() {
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                OfflineTogglePill {
+                    offline_only: false,
+                    cached_tracks: Some(0),
+                    cache_size_label: Some("0 B".to_string()),
+                    on_toggle: |_| {},
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains(">Online</span>"), "{html}");
+        assert!(!html.contains("0 · 0 B"), "{html}");
+        assert!(!html.contains("border-l border-current/20"), "{html}");
+        assert!(
+            html.contains("Online — no tracks cached offline"),
+            "{html}"
         );
     }
 
