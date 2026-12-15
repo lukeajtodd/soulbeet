@@ -855,7 +855,7 @@ pub async fn start_seed_radio(
         services.musicbrainz,
         services.cache,
     );
-    crate::core::contextual::start_seed_radio_with_fallback_in(
+    let resp = crate::core::contextual::start_seed_radio_fast_in(
         Some(&crate::db::DB),
         &crate::core::index::ServerNavidrome,
         &knowledge,
@@ -864,7 +864,27 @@ pub async fn start_seed_radio(
         &req,
     )
     .await
-    .map_err(failure_error)
+    .map_err(failure_error)?;
+
+    // Warm external similar-artist / top-track caches in the background when owned tracks
+    // are already ready so subsequent radio starts and prefetch requests are instant.
+    if !resp.owned_tracks.is_empty() && resp.prefetch_candidates.is_empty() {
+        let ctx_bg = auth.0.clone();
+        let req_bg = req.clone();
+        tokio::spawn(async move {
+            let _ = crate::core::contextual::start_seed_radio_with_fallback_in(
+                Some(&crate::db::DB),
+                &crate::core::index::ServerNavidrome,
+                &knowledge,
+                deezer.as_ref(),
+                &ctx_bg,
+                &req_bg,
+            )
+            .await;
+        });
+    }
+
+    Ok(resp)
 }
 
 /// Discovery as the running server does it: runs in `DISCOVERY_PROGRESS`, the generation in

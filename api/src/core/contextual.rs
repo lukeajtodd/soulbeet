@@ -54,7 +54,7 @@ use crate::models::playback::{NegativeFeedbackPenalties, PlaybackSessionRow};
 use crate::models::user_settings::UserSettings;
 use crate::services::NavidromeLookupError;
 
-const LIBRARY_SNAPSHOT_TTL: Duration = Duration::from_secs(45);
+const LIBRARY_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHED_LIBRARY_USERS: usize = 64;
 
 struct CachedLibrarySnapshot {
@@ -3694,6 +3694,7 @@ async fn deezer_seed_radio_fallback(
     shuffled_songs: &[&SubsonicSong],
     limit: usize,
     prefetch_cap: usize,
+    include_external_prefetch: bool,
     library_keys: &HashSet<String>,
     excluded_song_ids: &HashSet<String>,
     excluded_keys: &HashSet<String>,
@@ -3775,7 +3776,7 @@ async fn deezer_seed_radio_fallback(
     if related.is_empty() {
         // When Deezer has no artist radio for a niche artist, fall back to the seed artist's
         // unowned top tracks so the queue still gets discovery candidates.
-        if prefetch_candidates.len() < prefetch_cap {
+        if include_external_prefetch && prefetch_candidates.len() < prefetch_cap {
             if let Ok(mut top) = deezer.artist_top_tracks(dz_id, SEED_RADIO_TOP_TRACKS_LIMIT).await {
                 top.shuffle(&mut rand::rng());
                 for tr in top {
@@ -3830,7 +3831,7 @@ async fn deezer_seed_radio_fallback(
             penalties,
         );
 
-        if prefetch_candidates.len() >= prefetch_cap {
+        if !include_external_prefetch || prefetch_candidates.len() >= prefetch_cap {
             continue;
         }
 
@@ -4562,6 +4563,7 @@ async fn populate_similar_and_prefetch_for_artist(
     shuffled_songs: &[&SubsonicSong],
     limit: usize,
     prefetch_cap: usize,
+    include_external_prefetch: bool,
     library_keys: &HashSet<String>,
     excluded_song_ids: &HashSet<String>,
     excluded_keys: &HashSet<String>,
@@ -4634,7 +4636,7 @@ async fn populate_similar_and_prefetch_for_artist(
                 );
             }
 
-            if prefetch_candidates.len() < prefetch_cap {
+            if include_external_prefetch && prefetch_candidates.len() < prefetch_cap {
                 if let Some(ref n_mbid) = neighbour.artist.mbid {
                     if let Ok(mut top) = knowledge
                         .artist_top_tracks(n_mbid, SEED_RADIO_TOP_TRACKS_LIMIT)
@@ -4690,6 +4692,7 @@ async fn populate_similar_and_prefetch_for_artist(
             shuffled_songs,
             limit,
             prefetch_cap,
+            include_external_prefetch,
             library_keys,
             excluded_song_ids,
             excluded_keys,
@@ -4730,6 +4733,64 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
     deezer: Option<&DeezerClient>,
     ctx: &UserCtx,
     req: &SeedRadioRequest,
+) -> Result<SeedRadioResponse, Failure> {
+    start_seed_radio_inner(db, navidrome, knowledge, deezer, ctx, req, true).await
+}
+
+/// Fast Seed Radio builder for interactive `POST /api/radio/start`: avoids blocking
+/// playback on slow rate-limited external `artist_top_tracks` prefetch fetches once
+/// `owned_tracks` are ready.
+pub(crate) async fn start_seed_radio_fast_in(
+    db: Option<&SqlitePool>,
+    navidrome: &dyn NavidromeOf,
+    knowledge: &dyn MusicKnowledge,
+    deezer: Option<&DeezerClient>,
+    ctx: &UserCtx,
+    req: &SeedRadioRequest,
+) -> Result<SeedRadioResponse, Failure> {
+    start_seed_radio_inner(db, navidrome, knowledge, deezer, ctx, req, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_overflow_prefetch(
+    overflow_prefetch: &mut Vec<Candidate>,
+    prefetch_candidates: &mut Vec<Candidate>,
+    prefetch_cap: usize,
+    library_keys: &HashSet<String>,
+    owned_keys: &HashSet<String>,
+    excluded_keys: &HashSet<String>,
+    rejected_keys: &HashSet<String>,
+    penalties: &NegativeFeedbackPenalties,
+    seen_prefetch: &mut HashSet<String>,
+) {
+    if !penalties.is_empty() {
+        overflow_prefetch.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+    for cand in overflow_prefetch.drain(..) {
+        if prefetch_candidates.len() >= prefetch_cap {
+            break;
+        }
+        let key = CandidateSet::key(&cand.artist, &cand.track);
+        if !library_keys.contains(&key)
+            && !owned_keys.contains(&key)
+            && !excluded_keys.contains(&key)
+            && !rejected_keys.contains(&key)
+            && !penalties.is_artist_suppressed(&cand.artist)
+            && seen_prefetch.insert(key)
+        {
+            prefetch_candidates.push(cand);
+        }
+    }
+}
+
+async fn start_seed_radio_inner(
+    db: Option<&SqlitePool>,
+    navidrome: &dyn NavidromeOf,
+    knowledge: &dyn MusicKnowledge,
+    deezer: Option<&DeezerClient>,
+    ctx: &UserCtx,
+    req: &SeedRadioRequest,
+    block_on_external_prefetch: bool,
 ) -> Result<SeedRadioResponse, Failure> {
     let navi = navidrome_for(navidrome, ctx, Stage::LibraryCheck).await?;
     let limit = req.limit.unwrap_or(20).clamp(5, 50);
@@ -4908,51 +4969,78 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
         SeedRadioType::Track | SeedRadioType::Album | SeedRadioType::Artist
     );
 
-    for (artist_name, artist_mbid) in &resolved.seed_artists {
-        populate_similar_and_prefetch_for_artist(
-            knowledge,
-            deezer,
-            artist_name,
-            artist_mbid.clone(),
-            per_artist_similar_limit,
-            collect_owned_similar,
-            &shuffled_songs,
-            limit,
-            prefetch_cap,
-            &library_keys,
-            &resolved.excluded_song_ids,
-            &resolved.excluded_keys,
-            &rejected_keys,
-            &penalties,
-            &mut owned_tracks,
-            &mut owned_keys,
-            &mut similar_artist_keys,
-            &mut prefetch_candidates,
-            &mut overflow_prefetch,
-            &mut seen_prefetch,
-        )
+    if block_on_external_prefetch {
+        for (artist_name, artist_mbid) in &resolved.seed_artists {
+            populate_similar_and_prefetch_for_artist(
+                knowledge,
+                deezer,
+                artist_name,
+                artist_mbid.clone(),
+                per_artist_similar_limit,
+                collect_owned_similar,
+                &shuffled_songs,
+                limit,
+                prefetch_cap,
+                true,
+                &library_keys,
+                &resolved.excluded_song_ids,
+                &resolved.excluded_keys,
+                &rejected_keys,
+                &penalties,
+                &mut owned_tracks,
+                &mut owned_keys,
+                &mut similar_artist_keys,
+                &mut prefetch_candidates,
+                &mut overflow_prefetch,
+                &mut seen_prefetch,
+            )
+            .await;
+        }
+    } else {
+        // Skip blocking artist_top_tracks calls and bound similar-artist resolution so
+        // cached neighbours enrich owned_tracks immediately without stalling playback.
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            for (artist_name, artist_mbid) in &resolved.seed_artists {
+                populate_similar_and_prefetch_for_artist(
+                    knowledge,
+                    deezer,
+                    artist_name,
+                    artist_mbid.clone(),
+                    per_artist_similar_limit,
+                    collect_owned_similar,
+                    &shuffled_songs,
+                    limit,
+                    prefetch_cap,
+                    false,
+                    &library_keys,
+                    &resolved.excluded_song_ids,
+                    &resolved.excluded_keys,
+                    &rejected_keys,
+                    &penalties,
+                    &mut owned_tracks,
+                    &mut owned_keys,
+                    &mut similar_artist_keys,
+                    &mut prefetch_candidates,
+                    &mut overflow_prefetch,
+                    &mut seen_prefetch,
+                )
+                .await;
+            }
+        })
         .await;
     }
 
-    if !penalties.is_empty() {
-        overflow_prefetch.sort_by(|a, b| b.score.total_cmp(&a.score));
-    }
-
-    for cand in overflow_prefetch {
-        if prefetch_candidates.len() >= prefetch_cap {
-            break;
-        }
-        let key = CandidateSet::key(&cand.artist, &cand.track);
-        if !library_keys.contains(&key)
-            && !owned_keys.contains(&key)
-            && !resolved.excluded_keys.contains(&key)
-            && !rejected_keys.contains(&key)
-            && !penalties.is_artist_suppressed(&cand.artist)
-            && seen_prefetch.insert(key)
-        {
-            prefetch_candidates.push(cand);
-        }
-    }
+    drain_overflow_prefetch(
+        &mut overflow_prefetch,
+        &mut prefetch_candidates,
+        prefetch_cap,
+        &library_keys,
+        &owned_keys,
+        &resolved.excluded_keys,
+        &rejected_keys,
+        &penalties,
+        &mut seen_prefetch,
+    );
 
     if resolved.seed_type == SeedRadioType::Playlist {
         let mut rng = rand::rng();
@@ -5143,6 +5231,46 @@ pub(crate) async fn start_seed_radio_with_fallback_in(
             )
             .await;
         }
+    }
+
+    if !block_on_external_prefetch && owned_tracks.is_empty() && artist_best_tracks.is_empty() {
+        for (artist_name, artist_mbid) in &resolved.seed_artists {
+            populate_similar_and_prefetch_for_artist(
+                knowledge,
+                deezer,
+                artist_name,
+                artist_mbid.clone(),
+                per_artist_similar_limit,
+                collect_owned_similar,
+                &shuffled_songs,
+                limit,
+                prefetch_cap,
+                true,
+                &library_keys,
+                &resolved.excluded_song_ids,
+                &resolved.excluded_keys,
+                &rejected_keys,
+                &penalties,
+                &mut owned_tracks,
+                &mut owned_keys,
+                &mut similar_artist_keys,
+                &mut prefetch_candidates,
+                &mut overflow_prefetch,
+                &mut seen_prefetch,
+            )
+            .await;
+        }
+        drain_overflow_prefetch(
+            &mut overflow_prefetch,
+            &mut prefetch_candidates,
+            prefetch_cap,
+            &library_keys,
+            &owned_keys,
+            &resolved.excluded_keys,
+            &rejected_keys,
+            &penalties,
+            &mut seen_prefetch,
+        );
     }
 
     let mut rng = rand::rng();
